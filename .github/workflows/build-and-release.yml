@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Publish a GitHub Release under this tag (e.g. v1.5.0). Leave blank to build only."
+        required: false
+        default: ""
 
 jobs:
   test:
@@ -42,11 +47,13 @@ jobs:
       - name: Build debug APK
         working-directory: mobile/android
         run: ./gradlew assembleDebug --no-daemon
-      - name: Name the APK after the ref
+      - name: Name the APK after the release
         run: |
+          VERSION="${{ github.event.inputs.release_tag || github.ref_name }}"
+          VERSION="${VERSION//\//-}"
           mkdir -p dist
           cp mobile/android/app/build/outputs/apk/debug/app-debug.apk \
-             "dist/boardroom-chaos-companion-${GITHUB_REF_NAME//\//-}-debug.apk"
+             "dist/boardroom-chaos-companion-${VERSION}-debug.apk"
           (cd dist && sha256sum *.apk > SHA256SUMS-android.txt)
       - uses: actions/upload-artifact@v4
         with:
@@ -81,9 +88,11 @@ jobs:
       - name: Package unsigned IPA
         working-directory: mobile/ios/App
         run: |
+          VERSION="${{ github.event.inputs.release_tag || github.ref_name }}"
+          VERSION="${VERSION//\//-}"
           mkdir -p build/Payload
           cp -R build/App.xcarchive/Products/Applications/App.app build/Payload/
-          (cd build && zip -qr "boardroom-chaos-companion-${GITHUB_REF_NAME//\//-}-unsigned.ipa" Payload)
+          (cd build && zip -qr "boardroom-chaos-companion-${VERSION}-unsigned.ipa" Payload)
       - uses: actions/upload-artifact@v4
         with:
           name: ios-unsigned-ipa
@@ -91,10 +100,13 @@ jobs:
           if-no-files-found: error
 
   release:
+    # Publishes when a v* tag is pushed, or when this workflow is run manually with a
+    # release_tag input (the tag is then created from the built commit). The iOS job is
+    # best-effort, so a release still publishes with the APK alone if the archive failed.
     name: Publish GitHub Release
-    # Runs only for v* tags. The iOS job is best-effort, so the release still
-    # publishes with the APK alone when the macOS archive did not produce one.
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.android.result == 'success'
+    if: >-
+      always() && needs.android.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != '')
     needs: [android, ios]
     runs-on: ubuntu-latest
     permissions:
@@ -107,20 +119,24 @@ jobs:
         run: find artifacts -type f -print
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: Boardroom Chaos Companion ${{ github.event.inputs.release_tag || github.ref_name }}
           files: |
             artifacts/android-apk/*
             artifacts/ios-unsigned-ipa/*
           fail_on_unmatched_files: false
           generate_release_notes: true
           body: |
-            **Boardroom Chaos Companion ${{ github.ref_name }}** — a four-player Monopoly companion: banker, exchange, registrar, legal clerk, and ledger on one shared screen.
+            **Boardroom Chaos Companion** — a four-player Monopoly companion: banker, exchange, registrar, legal clerk, and official ledger on one shared screen.
 
             ### Install
 
-            - **Android** — download the `.apk`, open it on the device, and allow installs from that source. Grant the microphone permission the first time you tap Speak. It is debug-signed, which is fine for private use but cannot be uploaded to Google Play.
-            - **iPhone / iPad** — the quickest route is Safari → Share → **Add to Home Screen** on the app's web address. The `-unsigned.ipa` below (when present) installs with AltStore or Sideloadly using an Apple ID; TestFlight and the App Store need an Apple Developer Program membership.
-            - **Laptop** — `npm start`, then open `http://localhost:4173`. No third-party npm packages are required.
+            - **Android** — download the `.apk`, open it on the device, and allow installs from that source when prompted. Grant the microphone permission the first time you tap Speak. The build is debug-signed, which is fine for private use but cannot be uploaded to Google Play.
+            - **iPhone / iPad** — the quickest route is Safari → Share → **Add to Home Screen** on the app's web address. The `-unsigned.ipa` below, when present, installs with AltStore or Sideloadly using an Apple ID; TestFlight and the App Store need an Apple Developer Program membership.
+            - **Laptop** — `npm start`, then open `http://localhost:4173`. Node 20 or newer; no third-party npm packages are required.
 
             ### AI features
 
             Open **Settings → AI provider** and paste your own key for Claude, GPT, Kimi, or DeepSeek. Keys stay on the device and never appear in exported game files. Everything except AI interpretation, approval conditions, and rulings works with no key at all.
+
+            `SHA256SUMS-android.txt` lists the checksum of the attached APK.
