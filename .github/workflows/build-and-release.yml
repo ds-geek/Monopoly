@@ -1,0 +1,126 @@
+name: Build and release
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Checks and tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm run check
+      - run: npm test
+
+  android:
+    name: Android APK (debug, sideloadable)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Install Capacitor
+        working-directory: mobile
+        run: npm ci
+      - name: Copy web assets into the Android project
+        working-directory: mobile
+        run: npx cap sync android
+      - name: Build debug APK
+        working-directory: mobile/android
+        run: ./gradlew assembleDebug --no-daemon
+      - name: Name the APK after the ref
+        run: |
+          mkdir -p dist
+          cp mobile/android/app/build/outputs/apk/debug/app-debug.apk \
+             "dist/boardroom-chaos-companion-${GITHUB_REF_NAME//\//-}-debug.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS-android.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/*
+          if-no-files-found: error
+
+  ios:
+    # Produces an UNSIGNED .ipa. Installing it needs AltStore/Sideloadly with an Apple ID,
+    # or an Apple Developer Program membership for TestFlight and the App Store.
+    name: iOS app (unsigned archive)
+    needs: test
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Capacitor
+        working-directory: mobile
+        run: npm ci
+      - name: Copy web assets into the iOS project
+        working-directory: mobile
+        run: npx cap sync ios
+      - name: Archive without code signing
+        working-directory: mobile/ios/App
+        run: |
+          xcodebuild -workspace App.xcworkspace -scheme App -configuration Release -sdk iphoneos \
+            -archivePath "$PWD/build/App.xcarchive" archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package unsigned IPA
+        working-directory: mobile/ios/App
+        run: |
+          mkdir -p build/Payload
+          cp -R build/App.xcarchive/Products/Applications/App.app build/Payload/
+          (cd build && zip -qr "boardroom-chaos-companion-${GITHUB_REF_NAME//\//-}-unsigned.ipa" Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned-ipa
+          path: mobile/ios/App/build/*.ipa
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    # Runs only for v* tags. The iOS job is best-effort, so the release still
+    # publishes with the APK alone when the macOS archive did not produce one.
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.android.result == 'success'
+    needs: [android, ios]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: List what will be attached
+        run: find artifacts -type f -print
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/android-apk/*
+            artifacts/ios-unsigned-ipa/*
+          fail_on_unmatched_files: false
+          generate_release_notes: true
+          body: |
+            **Boardroom Chaos Companion ${{ github.ref_name }}** — a four-player Monopoly companion: banker, exchange, registrar, legal clerk, and ledger on one shared screen.
+
+            ### Install
+
+            - **Android** — download the `.apk`, open it on the device, and allow installs from that source. Grant the microphone permission the first time you tap Speak. It is debug-signed, which is fine for private use but cannot be uploaded to Google Play.
+            - **iPhone / iPad** — the quickest route is Safari → Share → **Add to Home Screen** on the app's web address. The `-unsigned.ipa` below (when present) installs with AltStore or Sideloadly using an Apple ID; TestFlight and the App Store need an Apple Developer Program membership.
+            - **Laptop** — `npm start`, then open `http://localhost:4173`. No third-party npm packages are required.
+
+            ### AI features
+
+            Open **Settings → AI provider** and paste your own key for Claude, GPT, Kimi, or DeepSeek. Keys stay on the device and never appear in exported game files. Everything except AI interpretation, approval conditions, and rulings works with no key at all.
