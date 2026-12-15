@@ -1,0 +1,291 @@
+/**
+ * The clerk: turns table talk ("Sam pays Alex 200, then Priya buys Boardwalk") into a list of
+ * engine actions the table confirms before anything happens. Common phrases are parsed locally,
+ * for free and offline; anything else — and every rules question — goes to the OpenRouter model.
+ */
+import * as E from "./engine.js";
+import { SQUARES, DEED, findSquare } from "./board.js";
+import { RULES_TEXT } from "./rules.js";
+import { chatJson } from "./ai.js";
+
+export const ACTION_TYPES = Object.freeze([
+  "end_turn", "roll", "pass_go", "transfer", "buy", "move_to", "pay_rent", "mortgage", "unmortgage", "build", "sell_building",
+  "go_to_jail", "collect_pot", "take_loan", "repay_loan", "file_trade", "file_contract", "sign", "note"
+]);
+
+/* ------------------------------------------------------------------ local parser ------------------------------------------------------------------ */
+
+const NUMBER_WORDS = { zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19, twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+
+/** "two hundred fifty" → "250"; leaves digits alone. */
+export function wordsToNumbers(text) {
+  return text.replace(/\b(?:a (?=hundred|thousand))?(?:(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b(?:[\s-]+and(?=[\s-]+(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\b))?[\s-]*)+/g, match => {
+    // "and" only joins after hundred/thousand ("two hundred and fifty"); otherwise it separates ("three and four").
+    const numbers = [];
+    let total = 0, current = 0, last = "";
+    const flush = () => { numbers.push(total + current); total = 0; current = 0; };
+    for (const word of match.trim().split(/[\s-]+/)) {
+      if (word === "and") { if (last !== "hundred" && last !== "thousand") flush(); }
+      else if (word === "a") current = 1;
+      else if (word === "hundred") current = Math.max(current, 1) * 100;
+      else if (word === "thousand") { total += Math.max(current, 1) * 1000; current = 0; }
+      else if (current % 100 === 0 || (current % 10 === 0 && current % 100 >= 20 && NUMBER_WORDS[word] < 10)) current += NUMBER_WORDS[word];
+      else { flush(); current = NUMBER_WORDS[word]; }
+      last = word;
+    }
+    flush();
+    return `${numbers.join(" and ")}${/\s$/.test(match) ? " " : ""}`;
+  });
+}
+
+function normalize(text) {
+  return wordsToNumbers(String(text || "").toLowerCase().replace(/[’']/g, "'").replace(/\$|dollars?|bucks/g, " ").replace(/(\d),(\d{3})/g, "$1$2"))
+    .replace(/[.!?]+$/g, "").replace(/\s+/g, " ").trim();
+}
+
+function playerMatcher(state) {
+  const entries = state.players.filter(E.isActive).flatMap(p => [[p.name.toLowerCase(), p.id], [p.ticker.toLowerCase(), p.id]]);
+  entries.sort((a, b) => b[0].length - a[0].length);
+  const pattern = entries.map(([name]) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return { pattern: `(${pattern})`, id: text => entries.find(([name]) => name === text)?.[1] || null };
+}
+
+const PARTY_WORDS = { "the bank": E.BANK, bank: E.BANK, "free parking": E.POT, "the pot": E.POT, pot: E.POT, "the jackpot": E.POT };
+
+/** Parse one clause into an action, or null when it does not match a known phrase. */
+function parseClause(clause, state, players) {
+  const P = players.pattern, N = "(\\d+)";
+  const party = text => players.id(text) || PARTY_WORDS[text] || null;
+  const square = text => findSquare(text.replace(/^(the|on|to)\s+/, ""));
+  let m;
+  if (/^(end|finish)( (the|my|his|her|their))? turn$|^next( player)?$|^done$|^pass the dice$/.test(clause)) return { type: "end_turn" };
+  if (/^roll( the)?( dice)?$/.test(clause)) return { type: "roll" };
+  if ((m = clause.match(/^(?:i |we )?(?:rolled|roll) (?:a )?([1-6]) and (?:a )?([1-6])$/))) return { type: "roll", d1: Number(m[1]), d2: Number(m[2]) };
+  if ((m = clause.match(new RegExp(`^${P} (?:passed|passes|pass|went past) go$`)))) return { type: "pass_go", player: players.id(m[1]) };
+  if ((m = clause.match(new RegExp(`^${P} (?:pays?|paid|gives?|gave|owes) (${P.slice(1, -1)}|the bank|bank|free parking|the pot|pot) ${N}(?: (?:for|as) (.+))?$`)))) return { type: "transfer", from: players.id(m[1]), to: party(m[2]), amount: Number(m[3]), memo: m[4] || "" };
+  if ((m = clause.match(new RegExp(`^${P} (?:pays?|paid|gives?|gave) ${N} to (${P.slice(1, -1)}|the bank|bank|free parking|the pot)(?: (?:for|as) (.+))?$`)))) return { type: "transfer", from: players.id(m[1]), to: party(m[3]), amount: Number(m[2]), memo: m[4] || "" };
+  if ((m = clause.match(new RegExp(`^(?:the )?bank pays ${P} ${N}(?: (?:for|as) (.+))?$`)))) return { type: "transfer", from: E.BANK, to: players.id(m[1]), amount: Number(m[2]), memo: m[3] || "" };
+  if ((m = clause.match(new RegExp(`^${P} (?:collects?|gets?|receives?|got) ${N}(?: from (?:the )?bank)?(?: (?:for|as) (.+))?$`)))) return { type: "transfer", from: E.BANK, to: players.id(m[1]), amount: Number(m[2]), memo: m[3] || "" };
+  if ((m = clause.match(new RegExp(`^${P} (?:collects?|takes?|wins?|gets?) (?:the )?(?:free parking|jackpot|pot)(?: jackpot)?$`)))) return { type: "collect_pot", player: players.id(m[1]) };
+  if ((m = clause.match(new RegExp(`^${P} (?:goes|go|went|is sent|was sent) to jail$`)))) return { type: "go_to_jail", player: players.id(m[1]) };
+  if ((m = clause.match(new RegExp(`^${P} (?:pays?|paid) (?:the )?rent (?:on|for|at) (.+)$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "pay_rent", player: players.id(m[1]), property: sq.id } : null; }
+  if ((m = clause.match(new RegExp(`^${P} (?:buys?|bought|purchases?|purchased) (.+?)(?: for ${N})?$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "buy", player: players.id(m[1]), property: sq.id, price: m[3] ? Number(m[3]) : null } : null; }
+  if ((m = clause.match(new RegExp(`^${P} (?:landed|lands|is|moves?|moved|goes|went) (?:on|to) (.+)$`)))) { const sq = square(m[2]); return sq ? { type: "move_to", player: players.id(m[1]), square: sq.index } : null; }
+  if ((m = clause.match(/^(un)?mortgage (.+)$/))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: m[1] ? "unmortgage" : "mortgage", property: sq.id } : null; }
+  if ((m = clause.match(/^(?:build|add|buy) (?:a |one )?(?:house|hotel)? ?(?:on|to|for) (.+)$/))) { const sq = square(m[1]); return sq && DEED[sq.id] ? { type: "build", property: sq.id } : null; }
+  if ((m = clause.match(/^sell (?:a |one )?(?:house|hotel) (?:on|from) (.+)$/))) { const sq = square(m[1]); return sq && DEED[sq.id] ? { type: "sell_building", property: sq.id } : null; }
+  return null;
+}
+
+/** Returns a list of actions when every clause is understood, otherwise null (ask the AI). */
+export function parseLocal(text, state) {
+  const clean = normalize(text);
+  if (!clean || clean.endsWith("?") || /^(what|why|how|can|is|are|does|do|should|who|when|rule|ruling|judge)\b/.test(clean)) return null;
+  const players = playerMatcher(state);
+  const clauses = clean.split(/\s*(?:,|;|\band then\b|\bthen\b|\band also\b|\. )\s*/).map(c => c.replace(/^and /, "").trim()).filter(Boolean);
+  const actions = [];
+  for (const clause of clauses) {
+    const action = parseClause(clause, state, players);
+    if (!action || Object.values(action).some(value => value === null && value !== action.price)) return null;
+    actions.push(action);
+  }
+  return actions.length ? actions : null;
+}
+
+/* ------------------------------------------------------------------ action plans ------------------------------------------------------------------ */
+
+const str = (value, max = 200) => String(value ?? "").trim().slice(0, max);
+const num = value => (Number.isFinite(Number(value)) ? Math.round(Number(value)) : null);
+
+function normalizeAssets(list) {
+  return (Array.isArray(list) ? list : []).slice(0, 8).map(a => {
+    if (a?.type === "cash") return { type: "cash", amount: num(a.amount) };
+    if (a?.type === "property") return { type: "property", propertyId: str(a.propertyId ?? a.property, 60), pct: num(a.pct ?? 100) };
+    if (a?.type === "shares") return { type: "shares", companyId: str(a.companyId ?? a.company, 10), shares: num(a.shares), issue: Boolean(a.issue) };
+    if (a?.type === "jail_card") return { type: "jail_card", qty: num(a.qty ?? 1) };
+    return null;
+  }).filter(Boolean);
+}
+
+/** Whitelist one model-proposed action; unknown types and fields are dropped. */
+export function normalizeAction(raw) {
+  const type = str(raw?.type, 30);
+  if (!ACTION_TYPES.includes(type)) return null;
+  const a = { type };
+  const copy = (key, fn) => { if (raw[key] !== undefined && raw[key] !== null && raw[key] !== "") a[key] = fn(raw[key]); };
+  ["player", "from", "to", "property", "filing", "proposer", "counterparty"].forEach(key => copy(key, v => str(v, 60)));
+  ["amount", "price", "square", "d1", "d2", "dice"].forEach(key => copy(key, num));
+  copy("memo", v => str(v, 120));
+  copy("title", v => str(v, 100));
+  copy("terms", v => str(v, 2000));
+  copy("text", v => str(v, 500));
+  if (Array.isArray(raw.parties)) a.parties = raw.parties.map(v => str(v, 10)).slice(0, 6);
+  if (type === "file_trade") { a.proposerGives = normalizeAssets(raw.proposerGives); a.counterpartyGives = normalizeAssets(raw.counterpartyGives); }
+  return a;
+}
+
+const who = (state, id) => (id === E.BANK ? "the bank" : id === E.POT ? "Free Parking" : state.players.find(p => p.id === id)?.name || id);
+const deedName = id => DEED[id]?.name || id;
+const usd = value => E.money(value);
+
+function assetText(state, a) {
+  if (a.type === "cash") return usd(a.amount);
+  if (a.type === "property") return `${a.pct < 100 ? `${a.pct}% of ` : ""}${deedName(a.propertyId)}`;
+  if (a.type === "shares") return `${a.shares} ${a.issue ? "new " : ""}${state.stocks[a.companyId]?.ticker || a.companyId} shares`;
+  return `${a.qty} Jail card${a.qty > 1 ? "s" : ""}`;
+}
+
+export function describeAction(state, a) {
+  switch (a.type) {
+    case "end_turn": return "End the current turn";
+    case "roll": return a.d1 ? `Roll ${a.d1} + ${a.d2} for ${who(state, state.turn.playerId)}` : `Roll the dice for ${who(state, state.turn.playerId)}`;
+    case "pass_go": return `${who(state, a.player)} collects ${usd(state.settings.goSalary)} for passing GO`;
+    case "transfer": return `${capital(who(state, a.from))} pays ${who(state, a.to)} ${usd(a.amount)}${a.memo ? ` (${a.memo})` : ""}`;
+    case "buy": return `${who(state, a.player)} buys ${deedName(a.property)}${a.price ? ` for ${usd(a.price)}` : ""}`;
+    case "move_to": return `Move ${who(state, a.player)} to ${SQUARES[a.square]?.name || "?"}`;
+    case "pay_rent": return `${who(state, a.player)} pays rent on ${deedName(a.property)}`;
+    case "mortgage": return `Mortgage ${deedName(a.property)}`;
+    case "unmortgage": return `Unmortgage ${deedName(a.property)}`;
+    case "build": return `Build a house on ${deedName(a.property)}`;
+    case "sell_building": return `Sell a building on ${deedName(a.property)}`;
+    case "go_to_jail": return `Send ${who(state, a.player)} to Jail`;
+    case "collect_pot": return `${who(state, a.player)} collects the Free Parking jackpot`;
+    case "take_loan": return `${who(state, a.player)} borrows ${usd(a.amount)} from the bank`;
+    case "repay_loan": return `${who(state, a.player)} repays their bank loan`;
+    case "file_trade": return `File trade: ${who(state, a.proposer)} gives ${(a.proposerGives || []).map(x => assetText(state, x)).join(" + ") || "nothing"} ⇄ ${who(state, a.counterparty)} gives ${(a.counterpartyGives || []).map(x => assetText(state, x)).join(" + ") || "nothing"}${a.terms ? `; terms: “${a.terms}”` : ""}`;
+    case "file_contract": return `File contract “${a.title || "Contract"}” between ${(a.parties || []).map(id => who(state, id)).join(", ")}`;
+    case "sign": return `${who(state, a.player)} signs ${state.filings.find(f => f.id === a.filing)?.title || "the filing"}`;
+    case "note": return `Log a note: “${a.text}”`;
+    default: return a.type;
+  }
+}
+const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+
+/** Apply a confirmed plan. All or nothing: the first failing step aborts the whole batch. */
+export function applyActions(state, actions, rng = Math.random) {
+  let s = state;
+  actions.forEach((a, index) => {
+    try { s = applyOne(s, a, rng); }
+    catch (error) { error.message = `Step ${index + 1} (${describeAction(state, a)}): ${error.message}`; throw error; }
+  });
+  return s;
+}
+
+function applyOne(s, a, rng) {
+  switch (a.type) {
+    case "end_turn": return E.endTurn(s, rng);
+    case "roll": { const [d1, d2] = a.d1 && a.d2 ? [a.d1, a.d2] : E.rollTwoDice(rng); return E.rollDice(s, d1, d2); }
+    case "pass_go": return E.passGo(s, a.player);
+    case "transfer": return E.transfer(s, a.from, a.to, a.amount, a.memo || "");
+    case "buy": return E.buyProperty(s, a.player, a.property, a.price || null);
+    case "move_to": return E.moveTo(s, a.player, a.square);
+    case "pay_rent": return E.payRent(s, a.player, a.property, a.dice || (s.turn.dice ? s.turn.dice[0] + s.turn.dice[1] : 0));
+    case "mortgage": return E.setMortgage(s, a.property, true);
+    case "unmortgage": return E.setMortgage(s, a.property, false);
+    case "build": return E.changeBuildings(s, a.property, 1);
+    case "sell_building": return E.changeBuildings(s, a.property, -1);
+    case "go_to_jail": return E.goToJail(s, a.player);
+    case "collect_pot": return E.collectPot(s, a.player);
+    case "take_loan": return E.takeLoan(s, a.player, a.amount);
+    case "repay_loan": { const loan = E.openLoans(s, a.player)[0]; if (!loan) throw new E.GameError("No open bank loan."); return E.repayLoan(s, loan.id); }
+    case "file_trade": return E.fileTrade(s, { proposerId: a.proposer, counterpartyId: a.counterparty, gives: { [a.proposer]: a.proposerGives || [], [a.counterparty]: a.counterpartyGives || [] }, title: a.title, terms: a.terms }, rng);
+    case "file_contract": return E.fileContract(s, { parties: a.parties, title: a.title, terms: a.terms });
+    case "sign": return E.signFiling(s, a.filing, a.player);
+    case "note": return E.addNote(s, a.text);
+    default: throw new E.GameError(`Unknown action ${a.type}.`);
+  }
+}
+
+/* ------------------------------------------------------------------ AI prompts ------------------------------------------------------------------ */
+
+const CLERK_SYSTEM = `You are the clerk for "Boardroom Chaos", a house-rules Monopoly game played around a real board. Players run listed companies; the app is the bank and the official ledger.
+
+Your job: read what a player typed or said and either (a) propose game actions, (b) answer a rules question, or (c) issue a ruling on a dispute. Nothing you propose happens until the table confirms it.
+
+Use only ids from the context (players P1…, property ids, filing ids, square indexes 0–39). Never invent a player, property, amount, or agreement. If something material is missing or ambiguous, propose no action for it and ask in "question". Table chatter that is not a game event is not an instruction.
+
+Action types (flat objects, include only the listed fields):
+end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text}
+Trade assets: {"type":"cash","amount":N} · {"type":"property","propertyId":"...","pct":100} · {"type":"shares","companyId":"P2","shares":N,"issue":false} (issue:true only when the company sells its own new shares) · {"type":"jail_card","qty":1}
+Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer.
+
+Rulings: cite rule ids, rely only on the rules, signed filings, state, and ledger; never enforce unrecorded promises or invent penalties. If facts are missing, say so and suggest the table vote.
+
+Return JSON: {"reply":"one or two friendly sentences","actions":[...],"question":"clarifying question or empty","ruling":null or {"verdict":"short headline","summary":"reasoning in 2-4 sentences","orders":["concrete next step"],"cited":["R-08"],"confidence":0.0}}
+
+HOUSE RULES
+${RULES_TEXT}`;
+
+export function clerkContext(s) {
+  const owned = Object.entries(s.props).filter(([, p]) => p.owners.length).map(([id, p]) => ({ id, name: DEED[id].name, owners: p.owners, mortgaged: p.mortgaged || undefined, buildings: p.buildings || undefined }));
+  return {
+    round: s.round,
+    turn: { player: s.turn.playerId, dice: s.turn.dice, canRoll: s.turn.canRoll, landing: s.turn.landing },
+    players: s.players.map(p => ({ id: p.id, name: p.name, ticker: p.ticker, cash: p.cash, square: p.position, inJail: p.inJail || undefined, jailCards: p.jailCards || undefined, out: p.out || undefined })),
+    owned,
+    unowned: Object.entries(s.props).filter(([, p]) => !p.owners.length).map(([id]) => id),
+    squares: SQUARES.map(sq => `${sq.index}:${sq.id}`).join(" "),
+    stocks: Object.fromEntries(Object.entries(s.stocks).map(([id, st]) => [id, { ticker: st.ticker, price: st.price, holdings: st.holdings, status: st.status }])),
+    filings: s.filings.slice(0, 15).map(f => ({ id: f.id, kind: f.kind, title: f.title, parties: f.parties, status: f.status, terms: f.terms || undefined, condition: f.regulator?.condition?.text, settleRound: f.settleRound || undefined, signed: Object.keys(f.signatures) })),
+    pot: s.pot,
+    recentLedger: s.ledger.slice(-25).map(e => `r${e.round} ${e.text}`)
+  };
+}
+
+/** Ask the AI clerk. Returns { reply, actions, question, ruling, model }. */
+export async function askClerk(state, text) {
+  const { data, model } = await chatJson({
+    system: CLERK_SYSTEM,
+    user: `GAME STATE:\n${JSON.stringify(clerkContext(state))}\n\nPLAYER SAID:\n${str(text, 4000)}`,
+    maxTokens: 1500,
+    timeoutMs: 60_000
+  });
+  const actions = (Array.isArray(data.actions) ? data.actions : []).slice(0, 10).map(normalizeAction).filter(Boolean);
+  const ruling = data.ruling && typeof data.ruling === "object" && data.ruling.verdict ? {
+    verdict: str(data.ruling.verdict, 200), summary: str(data.ruling.summary, 2000),
+    orders: (Array.isArray(data.ruling.orders) ? data.ruling.orders : []).map(o => str(o, 300)).slice(0, 6),
+    cited: (Array.isArray(data.ruling.cited) ? data.ruling.cited : []).map(c => str(c, 10)).slice(0, 8),
+    confidence: Math.max(0, Math.min(1, Number(data.ruling.confidence) || 0)), question: str(text, 1000), model
+  } : null;
+  return { reply: str(data.reply, 600), question: str(data.question, 400), actions, ruling, model };
+}
+
+const CONDITION_SYSTEM = `You are the regulator in a Monopoly house-rules game. The filing below was approved WITH ONE CONDITION. Write exactly one short, measurable, slightly witty condition that a table can track. Pick one mechanic: extra_round (settlement waits one more round), supermajority (shareholder votes need more than 60%), rent_relief (one rent-free landing for the other party within three rounds), disclosure (terms read aloud or shown publicly), asset_lock (named assets cannot be used in other filings until settlement). Never rewrite the bargain or invent real law.
+Return JSON: {"text":"one sentence","mechanic":"extra_round|supermajority|rent_relief|disclosure|asset_lock"}`;
+
+export async function writeCondition(state, filing) {
+  const summary = { kind: filing.kind, title: filing.title, parties: filing.parties.map(id => who(state, id)), gives: Object.fromEntries(Object.entries(filing.gives || {}).map(([id, assets]) => [who(state, id), assets.map(a => assetText(state, a))])), terms: filing.terms };
+  const { data, model } = await chatJson({ system: CONDITION_SYSTEM, user: JSON.stringify(summary), maxTokens: 300, timeoutMs: 30_000, temperature: 0.9 });
+  return { text: str(data.text, 300), mechanic: data.mechanic, source: model };
+}
+
+const NEWS_SYSTEM = `You write the "Boardroom Bulletin" for a Monopoly game where each player runs a listed company. For each stock move below, write one punchy, funny business-news headline (max 90 characters) that invents a plausible silly reason for the move. Mention the ticker. Keep it light; no real companies or people.
+Return JSON: {"headlines":[{"companyId":"P1","text":"..."}]}`;
+
+const NEWS_TEMPLATES = {
+  up: ["{T} rallies {C}% after the CEO is seen confidently pointing at a whiteboard", "{T} up {C}%: analysts upgrade it to 'probably fine'", "{T} climbs {C}% on rumours of a very good snack budget", "Investors pile into {T} (+{C}%) after it finds a coupon for houses"],
+  down: ["{T} slips {C}% as the board admits it does not know what synergy means", "{T} down {C}% after a quarterly report written entirely in crayon", "{T} falls {C}%: CFO spotted counting Monopoly money twice", "Short sellers circle {T} (−{C}%) after a suspicious trip to Jail"],
+  flat: ["{T} flat as traders take a long lunch", "{T} unchanged; the market politely ignores it", "{T} holds steady after a meeting that could have been an email"],
+  shock: ["BREAKING: {T} swings {C}% on a leaked memo titled 'Totally Normal Plans'", "Chaos at {T}! Shares move {C}% after the board votes by coin toss"]
+};
+
+/** House-written headlines for when no key is set (or the AI call fails). */
+export function localHeadlines(moves, rng = Math.random) {
+  return moves.map(m => {
+    const bucket = m.shock ? "shock" : m.change > 0.5 ? "up" : m.change < -0.5 ? "down" : "flat";
+    const pool = NEWS_TEMPLATES[bucket];
+    const text = pool[Math.floor(rng() * pool.length)].replace("{T}", m.ticker).replace("{C}", Math.abs(Math.round(m.change)));
+    return { companyId: m.companyId, text };
+  });
+}
+
+export async function writeHeadlines(state, moves) {
+  const { data } = await chatJson({
+    system: NEWS_SYSTEM,
+    user: JSON.stringify(moves.map(m => ({ companyId: m.companyId, ticker: m.ticker, owner: who(state, m.companyId), from: m.from, to: m.to, changePct: m.change, shock: m.shock }))),
+    maxTokens: 500, timeoutMs: 30_000, temperature: 1
+  });
+  const items = (Array.isArray(data.headlines) ? data.headlines : []).map(h => ({ companyId: str(h.companyId, 10), text: str(h.text, 140) })).filter(h => h.text);
+  if (!items.length) throw new Error("No headlines.");
+  return items;
+}

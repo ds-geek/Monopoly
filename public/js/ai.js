@@ -1,255 +1,151 @@
 /**
- * The app's AI client. Players enter a provider key in Settings; it is stored on this device only
- * (never inside exported game files). Requests go either straight to the provider from the browser
- * ("direct", used by the Android/iOS app) or through the local Node server ("server", which can also
- * fall back to keys set in the server's environment).
+ * OpenRouter client. One key (entered in Settings, stored only on this device) reaches every
+ * model the app uses: the clerk, regulator conditions, market headlines, and audio transcription.
+ * OpenRouter allows direct browser calls, so the installed app and any static host work alike.
  */
-import { AI_PROVIDERS, normalizeAiConfig, isAiConfigured, buildChatRequest, parseChatResponse, extractJson, transcriptionEndpoint, buildTranscriptionForm } from "../ai-providers.js";
-import {
-  normalizeVoicePlan, normalizeCondition, normalizeJudgement,
-  VOICE_SYSTEM_PROMPT, voiceUserPrompt, APPROVAL_SYSTEM_PROMPT, approvalUserPrompt, JUDGE_SYSTEM_PROMPT, judgeUserPrompt,
-  CONNECTION_TEST_SYSTEM_PROMPT, CONNECTION_TEST_USER_PROMPT, clipped
-} from "../ai-prompts.js";
 
-export const AI_SETTINGS_KEY = "boardroom-chaos-ai-settings-v1";
-export { AI_PROVIDERS };
+const SETTINGS_KEY = "boardroom-chaos-ai-v2";
+const ENDPOINT = "https://openrouter.ai/api/v1";
 
-const DEFAULT_SETTINGS = Object.freeze({
-  provider: "",
-  apiKey: "",
-  model: "",
-  baseUrl: "",
-  reasoningEffort: "high",
-  openaiApiKey: "",
-  transcription: "auto",   // auto | openai | browser | off
-  transport: "auto",       // auto | server | direct
-  rememberKeys: true
-});
+export const MODELS = Object.freeze([
+  { id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5", note: "Fast and cheap — recommended" },
+  { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", note: "Sharper rulings, ~20× the cost" },
+  { id: "openai/gpt-5.6-luna", label: "GPT-5.6 Luna", note: "Budget alternative" },
+  { id: "google/gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", note: "Fast, multimodal" },
+  { id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", note: "Cheapest" }
+]);
+export const DEFAULT_MODEL = MODELS[0].id;
+export const AUDIO_MODEL = "google/gemini-3.5-flash-lite";
 
-let settings = { ...DEFAULT_SETTINGS };
-let health = { checked: false, reachable: false, at: 0, data: null };
-let healthPromise = null;
+const DEFAULTS = Object.freeze({ apiKey: "", model: DEFAULT_MODEL, headlines: true, voice: "auto", rememberKey: true });
+
+let settings = { ...DEFAULTS };
+let sessionKey = "";
+let spend = { calls: 0, cost: 0 };
 
 try {
-  const raw = JSON.parse(localStorage.getItem(AI_SETTINGS_KEY) || "null");
-  if (raw && typeof raw === "object") settings = { ...DEFAULT_SETTINGS, ...raw };
-} catch { /* ignore */ }
+  const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
+  if (saved && typeof saved === "object") settings = { ...DEFAULTS, ...saved };
+} catch { /* first run */ }
 
-export function getAiSettings() { return { ...settings }; }
+export function aiSettings() {
+  return { ...settings, apiKey: apiKey() };
+}
 
 export function saveAiSettings(patch) {
   settings = { ...settings, ...patch };
-  if (!AI_PROVIDERS[settings.provider]) settings.provider = "";
-  try {
-    const persisted = settings.rememberKeys ? settings : { ...settings, apiKey: "", openaiApiKey: "" };
-    localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(persisted));
-  } catch { /* ignore */ }
-  return getAiSettings();
+  if (typeof patch.apiKey === "string") sessionKey = patch.apiKey.trim();
+  settings.apiKey = settings.rememberKey ? (sessionKey || settings.apiKey).trim() : "";
+  settings.model = String(settings.model || "").trim() || DEFAULT_MODEL;
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage full or blocked */ }
+  return aiSettings();
 }
 
-export function forgetAiKeys() {
-  return saveAiSettings({ apiKey: "", openaiApiKey: "" });
+export function forgetKey() {
+  sessionKey = "";
+  saveAiSettings({ apiKey: "" });
 }
 
-export function isNativeApp() {
-  return Boolean(globalThis.Capacitor?.isNativePlatform?.());
+const apiKey = () => (sessionKey || settings.apiKey || "").trim();
+export const aiReady = () => Boolean(apiKey());
+export const sessionSpend = () => ({ ...spend });
+export function modelLabel(id = settings.model) {
+  return MODELS.find(m => m.id === id)?.label || id;
 }
 
-/** The device-entered provider config, or null when no key has been typed in. */
-export function deviceAiConfig() {
-  const config = normalizeAiConfig(settings);
-  return isAiConfigured(config) ? config : null;
+export class AiError extends Error {
+  constructor(message, status = 0) { super(message); this.status = status; }
 }
 
-/** Ask the local server what it can do. Cached for 30 seconds; never attempted inside the native app. */
-export async function getServerHealth(force = false) {
-  if (isNativeApp()) return { checked: true, reachable: false, at: Date.now(), data: null };
-  if (!force && health.checked && Date.now() - health.at < 30_000) return health;
-  if (healthPromise && !force) return healthPromise;
-  healthPromise = (async () => {
-    try {
-      const response = await fetch("/api/health", { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error("Server unavailable");
-      const data = await response.json();
-      health = { checked: true, reachable: Boolean(data?.ok), at: Date.now(), data };
-    } catch {
-      health = { checked: true, reachable: false, at: Date.now(), data: null };
-    } finally {
-      healthPromise = null;
-    }
-    return health;
-  })();
-  return healthPromise;
+function friendly(status, payload) {
+  const detail = payload?.error?.message || payload?.message || "";
+  if (status === 401) return "OpenRouter rejected the API key. Check it in Settings.";
+  if (status === 402) return "The OpenRouter account is out of credits.";
+  if (status === 429) return "OpenRouter is rate-limiting requests. Try again in a moment.";
+  if (status === 408 || status === 504) return "The model took too long to answer.";
+  return detail ? `OpenRouter: ${detail}` : `OpenRouter returned HTTP ${status}.`;
 }
 
-export function cachedHealth() { return health; }
-
-/** Which transport a request will use right now, given settings and the last health check. */
-export function activeTransport() {
-  if (settings.transport === "direct" || isNativeApp()) return "direct";
-  if (settings.transport === "server") return "server";
-  return health.reachable ? "server" : "direct";
-}
-
-/** Human-readable summary of where reasoning requests will go. */
-export function aiStatus() {
-  const device = deviceAiConfig();
-  const transport = activeTransport();
-  const serverAi = health.data?.ai;
-  if (device) return { configured: true, source: "device", transport, provider: device.provider, label: AI_PROVIDERS[device.provider].label, model: device.model };
-  if (transport === "server" && serverAi?.configured) return { configured: true, source: "server", transport, provider: serverAi.provider, label: serverAi.label || serverAi.provider, model: serverAi.model };
-  return { configured: false, source: "none", transport, provider: null, label: "No AI provider", model: null };
-}
-
-/** Where audio transcription will go: openai (with a key), browser (on-device speech recognition), or off. */
-export function transcriptionStatus() {
-  const mode = settings.transcription || "auto";
-  const browserAvailable = Boolean(globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition);
-  const openaiKey = openaiKeyForTranscription();
-  const serverHasKey = activeTransport() === "server" && Boolean(health.data?.transcription?.configured);
-  if (mode === "off") return { mode: "off", available: false, reason: "Transcription is switched off in Settings." };
-  if (mode === "browser") return browserAvailable ? { mode: "browser", available: true } : { mode: "off", available: false, reason: "This browser has no built-in speech recognition. Chrome on Android and desktop Chrome support it." };
-  if (mode === "openai" || mode === "auto") {
-    if (openaiKey || serverHasKey) return { mode: "openai", available: true, source: openaiKey ? "device" : "server" };
-    if (mode === "auto" && browserAvailable) return { mode: "browser", available: true };
-    return { mode: "off", available: false, reason: "Add an OpenAI key in Settings for transcription, or choose browser speech recognition." };
-  }
-  return { mode: "off", available: false, reason: "Transcription is not configured." };
-}
-
-function openaiKeyForTranscription() {
-  if (settings.openaiApiKey) return settings.openaiApiKey;
-  if (settings.provider === "openai" && settings.apiKey) return settings.apiKey;
-  return "";
-}
-
-function friendlyNetworkError(error, label) {
-  if (error?.name === "AbortError") return new Error(`${label} took too long to respond.`);
-  if (error instanceof TypeError) return new Error(`The browser could not reach ${label}. In a web browser this is usually a CORS block: run the desktop server and route requests through it, or check the base URL in Settings.`);
-  return error;
-}
-
-async function fetchJsonWithTimeout(url, init, timeoutMs) {
+async function request(path, init, timeoutMs) {
+  const key = apiKey();
+  if (!key) throw new AiError("Add your OpenRouter API key in Settings to use the AI clerk.");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(`${ENDPOINT}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: { Authorization: `Bearer ${key}`, "X-Title": "Boardroom Chaos", ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers }
+    });
     const payload = await response.json().catch(() => ({}));
-    return { response, payload };
+    if (!response.ok || payload?.error) throw new AiError(friendly(response.status || payload?.error?.code, payload), response.status);
+    return payload;
+  } catch (error) {
+    if (error instanceof AiError) throw error;
+    if (error?.name === "AbortError") throw new AiError("The model took too long to answer.");
+    throw new AiError(navigator.onLine === false ? "This device is offline." : "Could not reach OpenRouter. Check the connection.");
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** One JSON chat completion, direct from the browser. */
-async function directChatJson(config, { system, user, maxTokens, timeoutMs }) {
-  const label = AI_PROVIDERS[config.provider].label;
-  const request = buildChatRequest(config, { system, user, maxTokens, browser: true });
-  let result;
-  try {
-    result = await fetchJsonWithTimeout(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(request.body) }, timeoutMs);
-  } catch (error) {
-    throw friendlyNetworkError(error, label);
+function track(payload) {
+  spend.calls += 1;
+  spend.cost += Number(payload?.usage?.cost) || 0;
+}
+
+/** Parse JSON out of model text, tolerating code fences and stray prose around the object. */
+export function extractJson(text) {
+  const clean = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  try { return JSON.parse(clean); } catch { /* fall through */ }
+  const start = clean.indexOf("{"), end = clean.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(clean.slice(start, end + 1)); } catch { /* fall through */ }
   }
-  return extractJson(parseChatResponse(config, result.payload, result.response.status));
+  throw new AiError("The model's answer was not valid JSON.");
 }
 
-/** POST to a local-server endpoint, attaching the device key so the server can proxy it. */
-async function serverPost(path, body, timeoutMs) {
-  const device = deviceAiConfig();
-  let result;
-  try {
-    result = await fetchJsonWithTimeout(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...body, ai: device ? { ...device } : undefined })
-    }, timeoutMs);
-  } catch (error) {
-    throw friendlyNetworkError(error, "the local server");
-  }
-  if (!result.response.ok) throw new Error(result.payload?.error || `The local server returned HTTP ${result.response.status}.`);
-  return result.payload;
+function messageText(payload) {
+  const content = payload?.choices?.[0]?.message?.content;
+  const text = Array.isArray(content) ? content.map(part => part?.text || "").join("") : String(content || "");
+  if (!text.trim()) throw new AiError("The model returned an empty answer.");
+  return text;
 }
 
-function requireDeviceConfig() {
-  const device = deviceAiConfig();
-  if (!device) throw new Error("No AI provider is configured on this device. Open Settings and add an API key for Claude, GPT, Kimi, or DeepSeek.");
-  return device;
+/** One JSON-only chat completion. */
+export async function chatJson({ system, user, maxTokens = 1200, model = settings.model, timeoutMs = 45_000, temperature }) {
+  const body = {
+    model,
+    messages: [{ role: "system", content: `${system}\n\nRespond with one JSON object and nothing else.` }, { role: "user", content: user }],
+    response_format: { type: "json_object" },
+    max_tokens: maxTokens
+  };
+  if (typeof temperature === "number") body.temperature = temperature;
+  const payload = await request("/chat/completions", { method: "POST", body: JSON.stringify(body) }, timeoutMs);
+  track(payload);
+  return { data: extractJson(messageText(payload)), model: payload.model || model };
 }
 
-async function runJob({ path, body, system, user, maxTokens, timeoutMs }) {
-  await getServerHealth();
-  if (activeTransport() === "server") return serverPost(path, body, timeoutMs);
-  const device = requireDeviceConfig();
-  return { direct: await directChatJson(device, { system, user, maxTokens, timeoutMs }), provider: device.provider, model: device.model };
+/** Speech to text: a WAV recording sent to an audio-capable model. */
+export async function transcribeWav(base64Wav, { language = "en" } = {}) {
+  const payload = await request("/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({
+      model: AUDIO_MODEL,
+      max_tokens: 400,
+      messages: [{ role: "user", content: [
+        { type: "text", text: `Transcribe this recording verbatim (language: ${language}). It is table talk from a Monopoly game: player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts. Reply with only the words spoken.` },
+        { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } }
+      ] }]
+    })
+  }, 60_000);
+  track(payload);
+  return messageText(payload).trim().replace(/^"|"$/g, "");
 }
 
-export async function interpretVoice(transcript, context) {
-  const result = await runJob({
-    path: "/api/voice/interpret", body: { transcript, context },
-    system: VOICE_SYSTEM_PROMPT, user: voiceUserPrompt(clipped(transcript, 8000), context), maxTokens: 3500, timeoutMs: 90_000
-  });
-  if (result.direct) return { plan: normalizeVoicePlan(result.direct), model: result.model, provider: result.provider };
-  return result;
-}
-
-export async function defineCondition(kind, record, context) {
-  const result = await runJob({
-    path: "/api/approval-condition", body: { kind, record, context },
-    system: APPROVAL_SYSTEM_PROMPT, user: approvalUserPrompt(kind, record, context), maxTokens: 700, timeoutMs: 45_000
-  });
-  if (result.direct) return { ...normalizeCondition(result.direct), model: result.model, provider: result.provider };
-  return result;
-}
-
-export async function judgeDispute(packet) {
-  const result = await runJob({
-    path: "/api/judge", body: { packet },
-    system: JUDGE_SYSTEM_PROMPT, user: judgeUserPrompt(packet), maxTokens: 4000, timeoutMs: 90_000
-  });
-  if (result.direct) {
-    return {
-      judgement: normalizeJudgement(result.direct), model: result.model, provider: result.provider,
-      evidenceSnapshot: { packetHash: null, gameId: packet.game?.id || null, rulebookVersion: packet.game?.rulebookVersion || null, disputeId: packet.dispute?.id || null, linkedContractId: packet.linkedContract?.id || null, ledgerEventIds: (packet.relevantLedger || []).map(event => event.id), generatedAt: new Date().toISOString(), transport: "direct" }
-    };
-  }
-  return result;
-}
-
-/** A tiny round-trip to prove the key, model, and route work. */
-export async function testConnection() {
-  await getServerHealth(true);
-  if (activeTransport() === "server") return serverPost("/api/ai/test", {}, 30_000);
-  const device = requireDeviceConfig();
-  const result = await directChatJson(device, { system: CONNECTION_TEST_SYSTEM_PROMPT, user: CONNECTION_TEST_USER_PROMPT, maxTokens: 200, timeoutMs: 30_000 });
-  return { ok: true, provider: device.provider, label: AI_PROVIDERS[device.provider].label, model: device.model, greeting: clipped(result?.greeting, 200), transport: "direct" };
-}
-
-/** Send recorded audio to OpenAI, via the server when available or straight from the device. */
-export async function transcribeAudio(blob, { language = "en" } = {}) {
-  if (!(blob instanceof Blob) || !blob.size) throw new Error("The audio recording was empty.");
-  const status = transcriptionStatus();
-  if (status.mode !== "openai") throw new Error(status.reason || "OpenAI transcription is not available. Use browser speech recognition or type the command.");
-  const key = openaiKeyForTranscription();
-  await getServerHealth();
-  if (activeTransport() === "server") {
-    const headers = { "Content-Type": blob.type || "audio/webm", "X-Transcription-Language": String(language).slice(0, 16) };
-    if (key) headers["X-OpenAI-Key"] = key;
-    let response;
-    try { response = await fetch("/api/voice/transcribe", { method: "POST", headers, body: blob }); }
-    catch (error) { throw friendlyNetworkError(error, "the local server"); }
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "OpenAI transcription failed.");
-    return { transcript: String(data.transcript || "").trim(), model: data.model || "OpenAI transcription", provider: "OpenAI" };
-  }
-  if (!key) throw new Error("Add an OpenAI key in Settings to transcribe audio from this device.");
-  const form = buildTranscriptionForm(blob, { model: "gpt-4o-transcribe", language, contentType: blob.type });
-  let response;
-  try { response = await fetch(transcriptionEndpoint(AI_PROVIDERS.openai.defaultBaseUrl), { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form }); }
-  catch (error) { throw friendlyNetworkError(error, "OpenAI"); }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data?.error?.message || `OpenAI transcription failed with HTTP ${response.status}.`);
-  const transcript = String(data.text || "").trim();
-  if (!transcript) throw new Error("No speech was recognized in the recording.");
-  return { transcript, model: "gpt-4o-transcribe", provider: "OpenAI" };
+/** Check the key and report remaining credit. */
+export async function testKey() {
+  const payload = await request("/key", { method: "GET" }, 20_000);
+  const data = payload?.data || {};
+  return { label: data.label || "OpenRouter key", remaining: data.limit_remaining ?? null, limit: data.limit ?? null, usage: data.usage ?? null };
 }

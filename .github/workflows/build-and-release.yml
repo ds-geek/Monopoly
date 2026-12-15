@@ -8,53 +8,77 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Publish a GitHub Release under this tag (e.g. v1.5.0). Leave blank to build only."
+        description: "Publish a GitHub Release under this tag (e.g. v2.0.0). Leave blank to build only."
         required: false
         default: ""
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    name: Checks and tests
+    name: Checks, unit and browser tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - run: npm run check
       - run: npm test
+      - name: Browser smoke test
+        run: |
+          npm install --no-save --no-audit --no-fund playwright
+          npx playwright install --with-deps chromium
+          npm run test:e2e
 
   android:
-    name: Android APK (debug, sideloadable)
+    name: Android APK
     needs: test
     runs-on: ubuntu-latest
+    env:
+      HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
+          cache: gradle
       - uses: android-actions/setup-android@v3
       - name: Install Capacitor
         working-directory: mobile
-        run: npm ci
-      - name: Copy web assets into the Android project
+        run: npm ci --no-audit --no-fund
+      - name: Release keystore from secrets
+        if: env.HAS_KEYSTORE == 'true'
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "BC_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+      - name: Generate and customize the Android project
         working-directory: mobile
-        run: npx cap sync android
-      - name: Build debug APK
+        run: BC_VERSION_CODE=$((20000 + GITHUB_RUN_NUMBER)) node scripts/prepare-android.mjs
+      - name: Build release APK
         working-directory: mobile/android
-        run: ./gradlew assembleDebug --no-daemon
-      - name: Name the APK after the release
+        env:
+          BC_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          BC_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          BC_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./gradlew assembleRelease --no-daemon
+      - name: Name the APK after the build
         run: |
           VERSION="${{ github.event.inputs.release_tag || github.ref_name }}"
           VERSION="${VERSION//\//-}"
+          SUFFIX=$([ "$HAS_KEYSTORE" = "true" ] && echo "" || echo "-debugsigned")
           mkdir -p dist
-          cp mobile/android/app/build/outputs/apk/debug/app-debug.apk \
-             "dist/boardroom-chaos-companion-${VERSION}-debug.apk"
+          cp mobile/android/app/build/outputs/apk/release/app-release.apk "dist/boardroom-chaos-${VERSION}${SUFFIX}.apk"
           (cd dist && sha256sum *.apk > SHA256SUMS-android.txt)
+          ls -la dist
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
@@ -62,8 +86,7 @@ jobs:
           if-no-files-found: error
 
   ios:
-    # Produces an UNSIGNED .ipa. Installing it needs AltStore/Sideloadly with an Apple ID,
-    # or an Apple Developer Program membership for TestFlight and the App Store.
+    # Produces an UNSIGNED .ipa (AltStore/Sideloadly with an Apple ID, or re-sign for TestFlight).
     name: iOS app (unsigned archive)
     needs: test
     runs-on: macos-latest
@@ -72,17 +95,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Install Capacitor
         working-directory: mobile
-        run: npm ci
-      - name: Copy web assets into the iOS project
+        run: npm ci --no-audit --no-fund
+      - name: Generate the iOS project
         working-directory: mobile
-        run: npx cap sync ios
+        run: |
+          npx cap add ios
+          npx cap sync ios
+          PLIST=ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Speak to the game clerk instead of typing.'" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 'Turns what you say at the table into game actions.'" "$PLIST" || true
       - name: Archive without code signing
         working-directory: mobile/ios/App
         run: |
-          xcodebuild -workspace App.xcworkspace -scheme App -configuration Release -sdk iphoneos \
+          if [ -d App.xcworkspace ]; then TARGET="-workspace App.xcworkspace"; else TARGET="-project App.xcodeproj"; fi
+          xcodebuild $TARGET -scheme App -configuration Release -sdk iphoneos \
             -archivePath "$PWD/build/App.xcarchive" archive \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
       - name: Package unsigned IPA
@@ -92,7 +121,7 @@ jobs:
           VERSION="${VERSION//\//-}"
           mkdir -p build/Payload
           cp -R build/App.xcarchive/Products/Applications/App.app build/Payload/
-          (cd build && zip -qr "boardroom-chaos-companion-${VERSION}-unsigned.ipa" Payload)
+          (cd build && zip -qr "boardroom-chaos-${VERSION}-unsigned.ipa" Payload)
       - uses: actions/upload-artifact@v4
         with:
           name: ios-unsigned-ipa
@@ -100,9 +129,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    # Publishes when a v* tag is pushed, or when this workflow is run manually with a
-    # release_tag input (the tag is then created from the built commit). The iOS job is
-    # best-effort, so a release still publishes with the APK alone if the archive failed.
+    # Publishes when a v* tag is pushed, or when run manually with a release_tag. iOS is best-effort.
     name: Publish GitHub Release
     if: >-
       always() && needs.android.result == 'success' &&
@@ -120,23 +147,21 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
-          name: Boardroom Chaos Companion ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: Boardroom Chaos ${{ github.event.inputs.release_tag || github.ref_name }}
           files: |
             artifacts/android-apk/*
             artifacts/ios-unsigned-ipa/*
           fail_on_unmatched_files: false
           generate_release_notes: true
           body: |
-            **Boardroom Chaos Companion** — a four-player Monopoly companion: banker, exchange, registrar, legal clerk, and official ledger on one shared screen.
+            **Boardroom Chaos**: the bank, stock exchange, regulator and AI clerk for a Monopoly game played on a real board.
 
             ### Install
+            - **Android**: download the `.apk`, open it, and allow installs from that source. A `-debugsigned` APK was built without the project's release key: uninstall an older copy before installing it (export your game from Settings first).
+            - **iPhone / iPad**: open the web app in Safari → Share → **Add to Home Screen**. The `-unsigned.ipa`, when present, installs with AltStore or Sideloadly.
+            - **Any computer**: `npm start`, then open http://localhost:8080 (Node 20+, no dependencies).
 
-            - **Android** — download the `.apk`, open it on the device, and allow installs from that source when prompted. Grant the microphone permission the first time you tap Speak. The build is debug-signed, which is fine for private use but cannot be uploaded to Google Play.
-            - **iPhone / iPad** — the quickest route is Safari → Share → **Add to Home Screen** on the app's web address. The `-unsigned.ipa` below, when present, installs with AltStore or Sideloadly using an Apple ID; TestFlight and the App Store need an Apple Developer Program membership.
-            - **Laptop** — `npm start`, then open `http://localhost:4173`. Node 20 or newer; no third-party npm packages are required.
+            ### AI clerk
+            Settings → paste an OpenRouter key (`sk-or-…`). It stays on the device and is only sent to openrouter.ai. Without a key everything works except free-form clerk requests, rulings, AI headlines and cloud voice.
 
-            ### AI features
-
-            Open **Settings → AI provider** and paste your own key for Claude, GPT, Kimi, or DeepSeek. Keys stay on the device and never appear in exported game files. Everything except AI interpretation, approval conditions, and rulings works with no key at all.
-
-            `SHA256SUMS-android.txt` lists the checksum of the attached APK.
+            `SHA256SUMS-android.txt` lists the APK checksum.
