@@ -1,6 +1,6 @@
 /**
  * Voice input with three engines, tried in this order for the "auto" mode:
- *   1. the device recognizer through the native speech plugin (Android/iOS app),
+ *   1. the device recognizer through the native speech plugin (Android app),
  *   2. the browser recognizer (Chrome, Edge, Safari),
  *   3. a short recording sent to OpenRouter for transcription (works anywhere with a key).
  * listen() returns a session { result: Promise<string>, stop(), engine }.

@@ -1,5 +1,5 @@
 /**
- * Persistence. The game and its undo history live in localStorage; on the Android/iOS app they are
+ * Persistence. The game and its undo history live in localStorage; in the Android app they are
  * mirrored to native Preferences too, so a WebView storage wipe does not lose a game in progress.
  */
 import { importGame, exportGame } from "./engine.js";

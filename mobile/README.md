@@ -1,6 +1,6 @@
-# Boardroom Chaos for Android and iOS
+# Boardroom Chaos for Android
 
-The apps are [Capacitor 9](https://capacitorjs.com) shells around `../public`. The native projects are **generated** (`android/` and `ios/` are git-ignored). Everything we customize lives in `scripts/` and `resources/`, so a build is reproducible from a clean checkout.
+The app is a [Capacitor 9](https://capacitorjs.com) shell around `../public`. The native projects are **generated** (`android/` is git-ignored). Everything we customize lives in `scripts/` and `resources/`, so a build is reproducible from a clean checkout.
 
 ## Android APK
 
@@ -37,10 +37,6 @@ gh secret set ANDROID_KEY_PASSWORD          # the key password (often the same)
 Without these secrets CI still produces a working APK named `…-debugsigned.apk`. Each CI machine has its own debug key, so moving between such builds means uninstalling first: export the game from Settings before you do.
 
 Locally: `BC_KEYSTORE=/path/boardroom.jks BC_KEYSTORE_PASSWORD=… BC_KEY_ALIAS=boardroom npm run apk:release`.
-
-## iOS
-
-On a Mac with Xcode: `npm ci && npm run ios:prepare && npm run open:ios`, then add `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription` to `ios/App/App/Info.plist` (CI does this) and run. CI builds an unsigned `.ipa` for AltStore or Sideloadly. The no-tools option is Safari → Share → **Add to Home Screen** on the hosted web app.
 
 ## Icons
 

@@ -90,56 +90,12 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  ios:
-    # Produces an UNSIGNED .ipa (AltStore/Sideloadly with an Apple ID, or re-sign for TestFlight).
-    name: iOS app (unsigned archive)
-    needs: test
-    runs-on: macos-latest
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Install Capacitor
-        working-directory: mobile
-        run: npm ci --no-audit --no-fund
-      - name: Generate the iOS project
-        working-directory: mobile
-        run: |
-          npx cap add ios
-          npx cap sync ios
-          PLIST=ios/App/App/Info.plist
-          /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'Speak to the game clerk instead of typing.'" "$PLIST" || true
-          /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 'Turns what you say at the table into game actions.'" "$PLIST" || true
-      - name: Archive without code signing
-        working-directory: mobile/ios/App
-        run: |
-          if [ -d App.xcworkspace ]; then TARGET="-workspace App.xcworkspace"; else TARGET="-project App.xcodeproj"; fi
-          xcodebuild $TARGET -scheme App -configuration Release -sdk iphoneos \
-            -archivePath "$PWD/build/App.xcarchive" archive \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-      - name: Package unsigned IPA
-        working-directory: mobile/ios/App
-        run: |
-          VERSION="${{ github.event.inputs.release_tag || github.ref_name }}"
-          VERSION="${VERSION//\//-}"
-          mkdir -p build/Payload
-          cp -R build/App.xcarchive/Products/Applications/App.app build/Payload/
-          (cd build && zip -qr "boardroom-chaos-${VERSION}-unsigned.ipa" Payload)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ios-unsigned-ipa
-          path: mobile/ios/App/build/*.ipa
-          if-no-files-found: error
-
   release:
-    # Publishes when a v* tag is pushed, or when run manually with a release_tag. iOS is best-effort.
+    # Publishes when a v* tag is pushed, or when run manually with a release_tag.
     name: Publish GitHub Release
     if: >-
-      always() && needs.android.result == 'success' &&
       (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != '')
-    needs: [android, ios]
+    needs: android
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -155,15 +111,13 @@ jobs:
           name: Boardroom Chaos ${{ github.event.inputs.release_tag || github.ref_name }}
           files: |
             artifacts/android-apk/*
-            artifacts/ios-unsigned-ipa/*
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
             **Boardroom Chaos**: the bank, stock exchange, regulator and AI clerk for a Monopoly game played on a real board.
 
             ### Install
             - **Android**: download the `.apk`, open it, and allow installs from that source. A `-debugsigned` APK was built without the project's release key: uninstall an older copy before installing it (export your game from Settings first).
-            - **iPhone / iPad**: open the web app in Safari → Share → **Add to Home Screen**. The `-unsigned.ipa`, when present, installs with AltStore or Sideloadly.
             - **Any computer**: `npm start`, then open http://localhost:8080 (Node 20+, no dependencies).
 
             ### AI clerk

@@ -8,10 +8,6 @@
     "allowMixedContent": false,
     "captureInput": true
   },
-  "ios": {
-    "backgroundColor": "#0b1020",
-    "contentInset": "never"
-  },
   "plugins": {
     "SplashScreen": {
       "launchShowDuration": 1500,

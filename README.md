@@ -3,7 +3,7 @@
 **The bank, stock exchange, regulator and referee for a Monopoly game played on a real board.**
 Roll real or virtual dice, and the app moves the token and tells you what the square needs. It keeps every balance, deed, share and deal, runs a live stock market between rounds, and has an AI clerk you can talk to: *“Sam pays Alex 200, then Priya buys Boardwalk.”*
 
-Runs in any browser, installs as a web app, and ships as an Android APK (plus an unsigned iOS build). Vanilla JavaScript with no build step and no runtime dependencies.
+Runs in any browser, installs as a web app, and ships as an Android APK. Vanilla JavaScript with no build step and no runtime dependencies.
 
 ## Play
 
@@ -54,7 +54,7 @@ public/            the whole app (served as-is; also the Capacitor web dir)
   js/store.js      persistence (+ native Preferences mirror), undo history
   js/native.js     haptics, synthesized sounds, wake lock, back button, sharing
   js/speech.js     voice: native recognizer → browser recognizer → cloud transcription
-mobile/            Capacitor 9 shell; android/ and ios/ are generated, not committed
+mobile/            Capacitor 9 shell; android/ is generated, not committed
 tests/             node:test suites (engine, clerk) and a Playwright browser test
 server.js          zero-dependency static server
 ```
@@ -67,6 +67,6 @@ npm test             # engine + clerk unit tests
 npm run test:e2e     # plays a game in headless Chromium (needs: npm i --no-save playwright && npx playwright install chromium)
 ```
 
-Android: see [mobile/README.md](mobile/README.md). CI (`.github/workflows/build-and-release.yml`) runs the tests and builds the APK and an unsigned IPA on every push. Pushing a `v*` tag publishes a GitHub Release.
+Android: see [mobile/README.md](mobile/README.md). CI (`.github/workflows/build-and-release.yml`) runs the tests and builds the APK on every push. Pushing a `v*` tag publishes a GitHub Release.
 
 Saves from v1.x can be imported (Settings → Import). Balances, deeds, stocks, the pot and buildings carry over; open deals do not.
