@@ -51,6 +51,9 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: android-actions/setup-android@v3
+        with:
+          # The default list includes the retired "tools" package, which current sdkmanager rejects.
+          packages: platform-tools platforms;android-37.0 build-tools;36.0.0
       - name: Install Capacitor
         working-directory: mobile
         run: npm ci --no-audit --no-fund
