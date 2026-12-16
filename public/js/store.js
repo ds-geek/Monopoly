@@ -82,7 +82,11 @@ export function saveGame(game, undo) {
   }
 }
 
-const DEFAULT_PREFS = Object.freeze({ sound: true, haptics: true, keepAwake: true, lastNames: [] });
+const DEFAULT_PREFS = Object.freeze({
+  sound: true, haptics: true, keepAwake: true, lastNames: [],
+  speakClerk: true, announce: false,                      // voice output
+  liveServer: "", liveRoll: true, liveTalk: true, live: null // live table: server, remote rolls, share table talk, the open room
+});
 export function loadPrefs() {
   try { return { ...DEFAULT_PREFS, ...JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") }; }
   catch { return { ...DEFAULT_PREFS }; }

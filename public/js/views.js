@@ -2,6 +2,8 @@
 import * as E from "./engine.js";
 import { SQUARES, DEEDS, GROUP_COLORS } from "./board.js";
 import { RULES, RULEBOOK_VERSION } from "./rules.js";
+import { renderBoard, tokenLabels, inkOn } from "./boardview.js";
+import { describeAction } from "./clerk.js";
 import {
   esc, usd, usd2, sel, chk, plural, icon, btn, dot, who, groupColor, squareName, ownersLine, buildingsBadge,
   sparkline, changeChip, die, statusChip, assetText, empty, safeColor, playerColor
@@ -343,7 +345,20 @@ export function marketView(s) {
 
 /* ------------------------------------------------------------------ board ------------------------------------------------------------------ */
 
+/** Who is where, with each token as drawn on the board. */
+export function boardLegend(s) {
+  const labels = tokenLabels(s);
+  return `<div class="board-legend">${s.players.map(p => `<span class="${p.out ? "out" : ""}"><i class="tok" style="--c:${safeColor(p.color)};--ink:${inkOn(p.color)}">${esc(labels[p.id])}</i>${esc(p.name)} <span class="muted">${p.out ? (p.out === "merged" ? "merged" : "bankrupt") : `${usd(p.cash)} · ${esc(squareName(p.position))}${p.inJail ? " (in Jail)" : ""}`}</span></span>`).join("")}</div>`;
+}
+
 export function boardView(s, ui) {
+  const mode = ui.boardMode || "board";
+  const seg = `<div class="seg">${[["board", "Board"], ["deeds", "Deeds"]].map(([id, label]) => `<button type="button" class="${mode === id ? "on" : ""}" data-act="board-mode" data-id="${id}">${label}</button>`).join("")}</div>`;
+  if (mode === "board") return `<div class="view-head"><h2>Board</h2></div>${seg}${renderBoard(s)}${boardLegend(s)}<p class="muted small center">Tap a property for its deed, rent and actions.</p>`;
+  return `<div class="view-head"><h2>Deeds</h2></div>${seg}${deedList(s, ui)}`;
+}
+
+function deedList(s, ui) {
   const filter = ui.boardFilter || "all";
   const groups = [...new Set(DEEDS.map(d => d.group))];
   const match = d => filter === "all" || (filter === "unowned" ? !s.props[d.id].owners.length : s.props[d.id].owners.some(o => o.id === filter));
@@ -356,7 +371,6 @@ export function boardView(s, ui) {
     try { return `rent ${usd(E.rentFor(s, d.id, 7).total)}`; } catch { return ""; }
   };
   return `
-  <div class="view-head"><h2>Deeds</h2></div>
   <div class="chips scroll">${chips}</div>
   ${groups.map(g => {
     const list = DEEDS.filter(d => d.group === g && match(d)).map(d => E.prop(s, d.id));
@@ -402,6 +416,24 @@ export function logView(s, ui) {
     body = `<p class="muted small">House rulebook v${RULEBOOK_VERSION}. The clerk cites these ids in its rulings.</p>${cats.map(c => `<section class="card rules"><h3>${esc(c)}</h3>${RULES.filter(r => r.category === c).map(r => `<details><summary><span class="rid">${esc(r.id)}</span> ${esc(r.title)}</summary><p>${esc(r.text)}</p></details>`).join("")}</section>`).join("")}`;
   }
   return `<div class="view-head"><h2>Record</h2></div>${seg}${body}`;
+}
+
+/* ------------------------------------------------------------------ heard at the table ------------------------------------------------------------------ */
+
+/** What the table monitor heard, each waiting for Apply (in the floating tray, or in the clerk while it is open). */
+export function heardCards(s, heard) {
+  if (!s || s.ended) return "";
+  return heard.map(h => `<div class="heard-item" role="group" aria-label="Heard at the table">
+      <div class="heard-head">${icon("wave", "xs")}<b>Heard${h.speaker ? ` · ${esc(h.speaker)}` : ""}</b>${h.quote ? `<q>${esc(h.quote)}</q>` : ""}</div>
+      <ul>${h.actions.map(a => `<li>${esc(describeAction(s, a))}</li>`).join("")}</ul>
+      <div class="row">${btn(`${icon("check")} Apply`, "heard-apply", { id: h.id }, "primary sm grow")}${btn("Dismiss", "heard-dismiss", { id: h.id }, "ghost sm")}</div>
+    </div>`).join("");
+}
+
+/** The floating tray: the latest caption and the heard proposals. Hidden while a sheet is open. */
+export function heardTray(s, heard, caption) {
+  const cap = caption ? `<div class="caption${caption.source === "remote" ? " remote" : ""}">${icon(caption.source === "remote" ? "live" : "wave", "xs")}<b>${esc(caption.speaker || (caption.source === "remote" ? "Remote" : "Table"))}</b><span>${esc(caption.text)}</span></div>` : "";
+  return `${cap}${heardCards(s, heard)}`;
 }
 
 /* ------------------------------------------------------------------ the end ------------------------------------------------------------------ */

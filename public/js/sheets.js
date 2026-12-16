@@ -1,8 +1,9 @@
 /** Bottom sheets: every focused task (paying, trading, building, asking the clerk, settings). */
 import * as E from "./engine.js";
 import { SQUARES, DEEDS } from "./board.js";
-import { MODELS, aiSettings, aiReady, sessionSpend } from "./ai.js";
+import { MODELS, aiSettings, aiReady, sessionSpend, listeningSpend } from "./ai.js";
 import { describeAction } from "./clerk.js";
+import { heardCards } from "./views.js";
 import {
   esc, usd, usd2, sel, chk, plural, pct, icon, btn, dot, who, groupColor, ownersLine, buildingsBadge, sparkline, changeChip,
   assetText, field, partyOptions, empty, safeColor
@@ -70,7 +71,7 @@ function playerSheet(s, sh) {
 
 /* ------------------------------------------------------------------ property ------------------------------------------------------------------ */
 
-function rentTable(d) {
+export function rentTable(d) {
   if (d.kind === "street") {
     const labels = ["Rent", "With colour set", "1 house", "2 houses", "3 houses", "4 houses", "Hotel"];
     const values = [d.rents[0], d.rents[0] * 2, ...d.rents.slice(1)];
@@ -302,7 +303,7 @@ function filingSheet(s, sh) {
 const EXAMPLES = ["Sam pays Alex 200", "Priya buys Boardwalk", "Jo rolled 4 and 3", "Alex goes to jail", "Can I build on a mortgaged group?", "Sam swaps Park Place for Alex's railroads plus 100"];
 
 function clerkMessage(s, m, i) {
-  if (m.role === "user") return `<div class="msg user">${esc(m.text)}</div>`;
+  if (m.role === "user") return `<div class="msg user">${m.by ? `<small class="by">${esc(m.by)}</small>` : ""}${esc(m.text)}</div>`;
   const actions = m.actions?.length ? `<div class="proposal">
       ${m.actions.map((a, k) => `<label class="act-line${m.applied ? " done" : ""}"><input type="checkbox" data-act="toggle-action" data-msg="${i}" data-k="${k}"${chk(m.selected[k])}${m.applied ? " disabled" : ""}><span>${esc(describeAction(s, a))}</span></label>`).join("")}
       ${m.applied ? `<p class="note good">${icon("check", "xs")} Applied — undo is one tap away.</p>` : `<div class="row">${btn(`Apply ${m.selected.filter(Boolean).length > 1 ? `${m.selected.filter(Boolean).length} steps` : ""}`, "clerk-apply", { msg: i }, "primary grow")}${btn("Dismiss", "clerk-dismiss", { msg: i }, "ghost")}</div>`}
@@ -319,9 +320,33 @@ function clerkMessage(s, m, i) {
     <small class="src">${esc(m.source || "")}</small></div>`;
 }
 
-function clerkSheet(s, ui, { hasKey, canVoice }) {
+const LISTEN_LABEL = { starting: "Starting…", listening: "Listening", hearing: "Hearing someone…", transcribing: "Transcribing…", armed: "Go ahead, I'm listening…" };
+
+/** Continuous listening: the switch, what it is doing, the last few lines heard and the voice samples. */
+function listenBar(s, ui, t) {
+  if (!s || s.ended) return "";
+  const on = t.listening;
+  const how = t.engine === "cloud" ? "cloud transcription, names speakers" : "device recognizer";
+  const players = E.activePlayers(s);
+  const status = on
+    ? `<span data-listen="${esc(t.state)}" class="listen-state"><i></i><b class="ls-text">${esc(LISTEN_LABEL[t.state] || "Listening")}</b></span> <span class="muted small">${esc(how)} · $${t.spend.toFixed(3)} of $${t.budget.toFixed(2)}</span>`
+    : `<span class="muted small">${t.available ? "I follow the conversation, offer ledger entries for what happens (you tap Apply), and answer when someone says “clerk, …”." : "Needs an OpenRouter key (cloud) or a device speech recognizer."}</span>`;
+  return `<div class="listen-bar${on ? " on" : ""}">
+    <label class="switch"><input type="checkbox" data-change="listen-switch"${chk(on)}${t.available || on ? "" : " disabled"}><span></span><b>Listen to the table</b></label>
+    <div class="listen-status">${status}</div>
+    ${on && t.lines.length ? `<ol class="talk">${t.lines.map(l => `<li><b>${esc(l.speaker || (l.source === "remote" ? "Remote" : "?"))}</b> ${esc(l.text)}</li>`).join("")}</ol>` : ""}
+    ${heardCards(s, ui.heard || [])}
+    ${on && t.engine === "cloud" ? `<details class="voices"${ui.voicesOpen ? " open" : ""}><summary data-act="toggle-voices">Teach voices <span class="muted">(${t.samples.length} of ${players.length})</span></summary>
+      <p class="muted small">Each player says one sentence (3 seconds) so the transcriber can tell voices apart. Samples stay in memory for this session only.</p>
+      <div class="chips">${players.map(p => `<button type="button" class="chip-btn${t.samples.includes(p.name) ? " on" : ""}" data-act="voice-sample" data-id="${esc(p.id)}"${t.recording ? " disabled" : ""}>${t.recording === p.id ? "Recording…" : `${icon("mic", "xs")} ${esc(p.name)}`}</button>`).join("")}
+      ${t.samples.length ? btn("Clear", "voice-clear", {}, "sm ghost") : ""}</div>
+    </details>` : ""}
+  </div>`;
+}
+
+function clerkSheet(s, ui, { hasKey, canVoice, table }) {
   const c = ui.clerk;
-  const voice = c.voice || "idle";
+  const voice = table?.listening ? (table.state === "armed" ? "armed" : "idle") : c.voice || "idle";
   const thinking = c.thinking ? '<div class="msg clerk thinking"><span class="spinner"></span> Thinking…</div>' : "";
   const log = c.messages.length ? c.messages.map((m, i) => clerkMessage(s, m, i)).join("") : `
     <div class="clerk-intro">
@@ -329,8 +354,9 @@ function clerkSheet(s, ui, { hasKey, canVoice }) {
       <div class="chips">${EXAMPLES.map(e => `<button type="button" class="chip-btn" data-act="clerk-example" data-text="${esc(e)}">${esc(e)}</button>`).join("")}</div>
       ${hasKey ? "" : `<p class="note">Offline mode: simple commands only. ${btn("Add an OpenRouter key", "open-sheet", { sheet: "settings" }, "sm ghost")} for free-form requests, rulings and cloud voice.</p>`}
     </div>`;
-  const micLabel = voice === "listening" || voice === "recording" ? "Stop" : voice === "transcribing" ? "…" : "";
+  const micLabel = voice === "listening" || voice === "recording" ? "Stop" : voice === "transcribing" ? "…" : voice === "armed" ? "Go" : "";
   const body = `
+    ${table ? listenBar(s, ui, table) : ""}
     <div class="chat" id="chat">${log}${thinking}</div>
     <form class="composer" data-form="clerk">
       <textarea name="clerk-text" rows="1" placeholder="“Sam pays Alex 200, then Priya buys Boardwalk”" enterkeyhint="send">${esc(c.draft || "")}</textarea>
@@ -342,7 +368,9 @@ function clerkSheet(s, ui, { hasKey, canVoice }) {
 
 /* ------------------------------------------------------------------ settings ------------------------------------------------------------------ */
 
-function settingsSheet(s, ui, { prefs, version }) {
+const modelSelect = (change, value) => `<select data-change="${change}">${MODELS.map(m => `<option value="${m.id}"${sel(m.id, value)}>${esc(m.label)} — ${esc(m.note)}</option>`).join("")}${MODELS.some(m => m.id === value) ? "" : `<option value="${esc(value)}" selected>${esc(value)}</option>`}</select>`;
+
+function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
   const ai = aiSettings();
   const dr = ui.sheet.draft;
   const spend = sessionSpend();
@@ -350,15 +378,30 @@ function settingsSheet(s, ui, { prefs, version }) {
   const body = `
     <section class="card flat">
       <h3>${icon("spark")} AI clerk · OpenRouter</h3>
-      <p class="muted small">One OpenRouter key powers the clerk, regulator conditions, market headlines and cloud voice. The key stays on this device and is sent only to openrouter.ai. Get one at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">openrouter.ai/keys</a>.</p>
+      <p class="muted small">One OpenRouter key powers the clerk, the table monitor, regulator conditions, market headlines and cloud voice. The key stays on this device and is sent only to openrouter.ai. Get one at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">openrouter.ai/keys</a>.</p>
       <div class="row"><input name="ai-key" type="password" autocomplete="off" spellcheck="false" placeholder="${ai.apiKey ? `sk-or-…${esc(ai.apiKey.slice(-4))} saved` : "sk-or-v1-…"}" value="${esc(dr["ai-key"] || "")}" class="grow">${btn("Save", "ai-save-key", {}, "primary")}</div>
       <label class="switch"><input type="checkbox" data-change="ai-remember"${chk(ai.rememberKey)}><span></span>Remember the key on this device</label>
       ${aiReady() ? `<div class="row">${btn("Test key", "ai-test", {}, "sm")}${btn("Forget key", "ai-forget", {}, "sm ghost danger")}</div>` : ""}
       ${status ? `<p class="note ${status.ok ? "good" : "warn"}">${esc(status.text)}</p>` : ""}
-      ${field("Model", `<select data-change="ai-model">${MODELS.map(m => `<option value="${m.id}"${sel(m.id, ai.model)}>${esc(m.label)} — ${esc(m.note)}</option>`).join("")}</select>`)}
-      ${field("Voice input", `<select data-change="ai-voice">${[["auto", "Automatic (device, else cloud)"], ["device", "Device recognizer only"], ["cloud", "Cloud transcription (OpenRouter)"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.voice)}>${l}</option>`).join("")}</select>`)}
+      ${field("Clerk model", modelSelect("ai-model", ai.model), "Answers when you ask: a tap, the mic, or “clerk, …”. GPT-6 Luna is the best value; Sonnet answers best, for about 1¢ a request.")}
+      ${field("Table monitor model", modelSelect("ai-monitor-model", ai.monitorModel), "Follows table talk while listening, so it runs often: Haiku is fast, accurate and cheap.")}
       <label class="switch"><input type="checkbox" data-change="ai-headlines"${chk(ai.headlines)}><span></span>AI market headlines each round</label>
-      ${spend.calls ? `<p class="muted small">This session: ${plural(spend.calls, "AI call")}, about $${spend.cost.toFixed(4)}.</p>` : ""}
+      ${spend.calls ? `<p class="muted small">This session: ${plural(spend.calls, "AI call")}, about $${spend.cost.toFixed(4)}${listeningSpend() ? ` (listening $${listeningSpend().toFixed(4)})` : ""}.</p>` : ""}
+    </section>
+    <section class="card flat">
+      <h3>${icon("mic")} Voice</h3>
+      ${field("Push to talk", `<select data-change="ai-voice">${[["auto", "Automatic"], ["device", "Device only"], ["cloud", "Cloud (OpenRouter)"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.voice)}>${l}</option>`).join("")}</select>`, "Automatic uses this device's recognizer and falls back to the cloud.")}
+      ${field("Listening to the table", `<select data-change="ai-listen-engine">${[["auto", "Automatic"], ["cloud", "Cloud: tells voices apart"], ["device", "Device: free"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.listenEngine)}>${l}</option>`).join("")}</select>`, "The cloud is more accurate: about 5–10¢ an hour, 15–30¢ once it has learned your voices. The device recognizer is free. Automatic uses the cloud when a key is set.")}
+      ${field("Listening budget per session", `<select data-change="ai-listen-budget">${[0.25, 0.5, 1, 2, 5].map(v => `<option value="${v}"${sel(v, ai.listenBudget)}>$${v.toFixed(2)}</option>`).join("")}</select>`, "Listening stops by itself once the monitor and transcription have spent this much.")}
+      ${field("Read the clerk's answers aloud", `<select data-change="pref-speakClerk">${[["voice", "When asked by voice"], ["always", "Always"], ["off", "Never"]].map(([v, l]) => `<option value="${v}"${sel(v, prefs.speakClerk || "voice")}>${l}</option>`).join("")}</select>`)}
+      <label class="switch"><input type="checkbox" data-change="pref-announce"${chk(prefs.announce)}${canSpeak ? "" : " disabled"}><span></span>Announce rolls, purchases and rent aloud</label>
+      ${canSpeak ? "" : '<p class="muted small">This device has no text-to-speech voice.</p>'}
+    </section>
+    <section class="card flat">
+      <h3>${icon("live")} Live table</h3>
+      <p class="muted small">Share the board with remote players: they open a link in any browser. ${live.native && !live.hasDefault ? "The app needs a relay server: deploy the free Cloudflare Worker in the repository's relay folder and enter its address." : "Leave the server empty to use this page's own server."}</p>
+      <div class="row"><input name="live-server" inputmode="url" autocomplete="off" spellcheck="false" placeholder="${esc(live.server || "your-relay.workers.dev")}" value="${esc(dr["live-server"] ?? prefs.liveServer ?? "")}" class="grow">${btn("Save", "live-server-save", {}, "sm")}</div>
+      ${btn(`${icon("live")} ${live.status === "off" ? "Go live…" : "Live table…"}`, "open-sheet", { sheet: "live" }, "wide")}
     </section>
     <section class="card flat">
       <h3>Table</h3>
@@ -381,6 +424,39 @@ function settingsSheet(s, ui, { prefs, version }) {
   return sheetFrame(`${icon("gear")} Settings`, body, { tall: true });
 }
 
+/* ------------------------------------------------------------------ live table ------------------------------------------------------------------ */
+
+const LIVE_STATUS = { connecting: "Connecting…", retrying: "Reconnecting…", live: "Live", failed: "Stopped", off: "Off" };
+
+function liveSheet(s, ui, { live, prefs }) {
+  const dr = ui.sheet.draft;
+  if (live.status === "off" || live.status === "failed") {
+    const needsServer = live.native && !live.server;
+    const body = `
+      <p>Share this table live. Anyone with the link sees the board, the dice, whose turn it is, the market and the deals as you play, in any browser. They can chat, ask the clerk, and roll for their own seat. Use it alongside a video or voice call.</p>
+      ${live.error ? `<p class="note warn">${esc(live.error)}</p>` : ""}
+      ${field("Live server", `<input name="live-server" inputmode="url" autocomplete="off" spellcheck="false" placeholder="${esc(live.server || "your-relay.workers.dev")}" value="${esc(dr["live-server"] ?? prefs.liveServer ?? "")}">`,
+        needsServer ? "The app needs a relay: deploy the free Cloudflare Worker from the relay folder of the repository, then enter its address." : `Relay: ${esc(live.server)}. Leave empty to keep it.`)}
+      ${btn(`${icon("live")} Go live`, "live-start", {}, "primary xl wide")}
+      ${live.status === "failed" && prefs.live ? btn("Try the same code again", "live-retry", {}, "ghost wide") : ""}`;
+    return sheetFrame(`${icon("live")} Live table`, body);
+  }
+  const viewers = live.peers;
+  const seatName = id => (s && id ? s.players.find(p => p.id === id)?.name : "");
+  const body = `
+    <div class="live-hero ${esc(live.status)}"><span class="live-dot" aria-hidden="true"></span><b>${LIVE_STATUS[live.status] || esc(live.status)}</b><span class="room-code" aria-label="Room code">${esc(live.code)}</span></div>
+    <div class="row"><input readonly value="${esc(live.link)}" class="grow live-link" aria-label="Link for viewers">${btn(icon("copy"), "live-copy", {}, "icon", ' aria-label="Copy link"')}${btn(`${icon("share")} Share`, "live-share", {}, "primary")}</div>
+    <p class="muted small">Send the link to remote players. No account or app needed: it opens in a browser and follows your screen.</p>
+    <h3 class="sec">${icon("users")} Watching (${viewers.length})</h3>
+    ${viewers.length ? viewers.map(p => `<div class="kv"><span>${esc(p.name)}${seatName(p.seat) ? ` <span class="muted">· plays ${esc(seatName(p.seat))}</span>` : ' <span class="muted">· watching</span>'}</span>${btn("Remove", "live-kick", { id: p.id }, "sm ghost")}</div>`).join("") : '<p class="muted">Nobody yet.</p>'}
+    <h3 class="sec">Remote players</h3>
+    <label class="switch"><input type="checkbox" data-change="pref-liveRoll"${chk(prefs.liveRoll !== false)}><span></span>May roll the dice for their own turn</label>
+    <label class="switch"><input type="checkbox" data-change="pref-liveTalk"${chk(prefs.liveTalk !== false)}><span></span>See captions of what the table says (while listening)</label>
+    <p class="muted small">Chat and clerk requests from remote players appear here; anything that changes the ledger still needs your Apply.</p>
+    ${btn("End the live table", "live-end", {}, "ghost danger wide")}`;
+  return sheetFrame(`${icon("live")} Live table`, body);
+}
+
 /* ------------------------------------------------------------------ dispatcher ------------------------------------------------------------------ */
 
 export function renderSheet(s, ui, ctx) {
@@ -389,6 +465,7 @@ export function renderSheet(s, ui, ctx) {
   switch (sh.type) {
     case "settings": return settingsSheet(s, ui, ctx);
     case "clerk": return clerkSheet(s, ui, ctx);
+    case "live": return liveSheet(s, ui, ctx);
     case "confirm": return confirmSheet(s, sh);
   }
   if (!s) return "";

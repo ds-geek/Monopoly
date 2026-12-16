@@ -10,6 +10,8 @@ const { chromium } = require("playwright");
 
 const PORT = 8000 + Math.floor(Math.random() * 1000);
 const shots = process.env.E2E_SHOTS;
+/** main.js loads the app with a dynamic import: wait until it has booted. */
+const ready = page => page.waitForFunction(() => globalThis.__boardroom || globalThis.__boardroomViewer);
 
 (async () => {
   const server = spawn(process.execPath, [join(__dirname, "..", "server.js")], { env: { ...process.env, PORT: String(PORT) }, stdio: "ignore" });
@@ -31,6 +33,7 @@ const shots = process.env.E2E_SHOTS;
     const endTurn = async () => { await tap('[data-act="end-turn"]'); if (await page.locator('#sheet [data-act="end-turn-force"]').count()) await tap('#sheet [data-act="end-turn-force"]'); };
 
     for (let i = 0; i < 20 && !(await page.goto(`http://localhost:${PORT}/`).then(r => r.ok()).catch(() => false)); i += 1) await new Promise(r => setTimeout(r, 150));
+    await ready(page);
     await shot("01-setup");
     for (const [i, name] of ["Sam", "Alex", "Priya", "Jo"].entries()) await page.fill(`[name="setup-name-${i}"]`, name);
     await page.click('[name="setup-regulator"][value="off"] >> xpath=..');
@@ -105,6 +108,7 @@ const shots = process.env.E2E_SHOTS;
 
     // The game and its undo history survive a reload.
     await page.reload();
+    await ready(page);
     assert.equal((await G()).round, 4);
     assert.equal(await page.locator('[data-act="undo"]:not([disabled])').count(), 1);
 
@@ -148,6 +152,8 @@ const shots = process.env.E2E_SHOTS;
     assert.equal((await G()).players[0].position, 5);
     assert.deepEqual(errors, []);
     await nativeChecks(browser, errors);
+    await liveChecks(browser, errors);
+    await voiceChecks(browser, errors);
     assert.deepEqual(errors, []);
     console.log("e2e: ok");
   } finally {
@@ -173,9 +179,166 @@ function fakeBridge(seed) {
       StatusBar: { setStyle: quiet, setBackgroundColor: quiet },
       SplashScreen: { hide: quiet },
       Haptics: { impact: quiet, notification: quiet },
-      KeepAwake: { keepAwake: quiet, allowSleep: quiet }
+      KeepAwake: { keepAwake: quiet, allowSleep: quiet },
+      TextToSpeech: { speak: async opts => { calls.push(["speak", opts.text]); }, stop: quiet },
+      SpeechRecognition: fakeRecognizer(calls)
     }
   };
+  // The device recognizer: __speech.heard("…") plays one utterance into it, as Android delivers it.
+  function fakeRecognizer(log) {
+    const listeners = {};
+    let listening = false;
+    window.__speech = {
+      starts: 0,
+      heard(text) {
+        (listeners.partialResults || []).forEach(fn => fn({ matches: [text] }));
+        listening = false;
+        (listeners.listeningState || []).forEach(fn => fn({ status: "stopped" }));
+      }
+    };
+    return {
+      available: async () => ({ available: true }),
+      checkPermissions: async () => ({ speechRecognition: "granted" }),
+      requestPermissions: async () => ({ speechRecognition: "granted" }),
+      start: async opts => { log.push(["listen", opts.partialResults]); listening = true; window.__speech.starts += 1; },
+      stop: async () => { listening = false; },
+      isListening: async () => ({ listening }),
+      addListener: async (event, fn) => { (listeners[event] = listeners[event] || []).push(fn); return { remove: async () => { listeners[event] = listeners[event].filter(f => f !== fn); } }; }
+    };
+  }
+}
+
+/** A live table: this page hosts, a second browser joins with the link, sees the board, chats, asks the clerk and rolls. */
+async function liveChecks(browser, errors) {
+  const watch = page => { page.on("pageerror", e => errors.push(e.message)); page.on("console", m => { if (m.type() === "error") errors.push(m.text()); }); return page; };
+  const host = watch(await (await browser.newContext({ viewport: { width: 400, height: 860 } })).newPage());
+  await host.goto(`http://localhost:${PORT}/`);
+  await ready(host);
+  for (const [i, name] of ["Sam", "Alex", "Priya"].entries()) await host.fill(`[name="setup-name-${i}"]`, name);
+  await host.click('[data-act="setup-count"][data-delta="-1"]');
+  await host.click('[data-act="start-game"]');
+  await host.click('#top [data-sheet="live"]');
+  await host.click('#sheet [data-act="live-start"]');
+  await host.waitForFunction(() => globalThis.__boardroom.live.status === "live");
+  const { code, link } = await host.evaluate(() => globalThis.__boardroom.live);
+  assert.match(code, /^[A-HJ-NP-Z2-9]{6}$/);
+  assert.equal(link, `http://localhost:${PORT}/?join=${code}`);
+  await host.keyboard.press("Escape");
+
+  const viewer = watch(await (await browser.newContext({ viewport: { width: 1280, height: 820 } })).newPage());
+  await viewer.goto(link);
+  await viewer.waitForSelector(".vw-stage .board .sq");
+  assert.equal(await viewer.locator(".vw-player").count(), 3, "the viewer sees every player");
+  await viewer.fill('#sheet [name="viewer-name"]', "Remote Sam");
+  await viewer.click('#sheet .vw-seat[data-id="P1"]');
+  await host.waitForFunction(() => globalThis.__boardroom.live.peers.some(p => p.name === "Remote Sam" && p.seat === "P1"));
+
+  // Chat reaches the host as a caption and comes back to every viewer.
+  await viewer.click('[data-act="to-clerk"][data-on="0"]');
+  await viewer.fill("#vw-text", "hello from afar");
+  await viewer.press("#vw-text", "Enter");
+  await host.waitForSelector("#heard .caption");
+  assert.match(await host.locator("#heard .caption").innerText(), /Sam\s+hello from afar/);
+  await viewer.waitForSelector(".f-say");
+
+  // Rolling on your own turn: the host rolls the dice and every screen follows.
+  await viewer.click('.vw-turn [data-act="roll"]');
+  await host.waitForFunction(() => globalThis.__boardroom.game.turn.rolled);
+  const dice = await host.evaluate(() => globalThis.__boardroom.game.turn.dice);
+  await viewer.waitForFunction(d => globalThis.__boardroomViewer.game?.turn.dice?.join() === d.join(), dice);
+
+  // A remote clerk request proposes; only the host applies.
+  await viewer.click('[data-act="to-clerk"][data-on="1"]');
+  await viewer.fill("#vw-text", "Alex pays Priya 75");
+  await viewer.press("#vw-text", "Enter");
+  await host.waitForSelector('#sheet [data-act="clerk-apply"]');
+  assert.equal(await host.evaluate(() => globalThis.__boardroom.game.players[2].cash), 1500, "nothing changes before Apply");
+  await host.click('#sheet [data-act="clerk-apply"]');
+  await viewer.waitForFunction(() => globalThis.__boardroomViewer.game.players[2].cash === 1575);
+  await viewer.waitForSelector(".f-clerk");
+
+  // Updates are untrusted: a broken game is ignored, and names are shown as text, never as markup.
+  const round = await viewer.evaluate(() => globalThis.__boardroomViewer.game.round);
+  await viewer.evaluate(() => globalThis.__boardroomViewer.receive({ t: "state", game: { players: "nope" } }));
+  assert.equal(await viewer.evaluate(() => globalThis.__boardroomViewer.game?.round), round);
+  await viewer.evaluate(() => {
+    const v = globalThis.__boardroomViewer;
+    const g = structuredClone(v.game);
+    g.players[1].name = '<img src=x onerror="window.__pwned=1">';
+    v.receive({ t: "state", game: g, view: { tab: "<b>", sheet: { type: "property", id: "<i>" } } });
+    v.receive({ t: "event", kind: "say", name: "<script>", text: "<img src=x onerror=window.__pwned=2>" });
+  });
+  await viewer.waitForTimeout(150);
+  assert.deepEqual(await viewer.evaluate(() => [window.__pwned ?? null, document.querySelectorAll(".vw-body img, .vw-body script").length]), [null, 0]);
+  assert.match(await viewer.locator(".vw-players").innerText(), /<img src=x/);
+  await host.keyboard.press("Escape");
+
+  // Remote rolls can be switched off.
+  await host.click('#top [data-sheet="live"]');
+  await host.click('#sheet [data-change="pref-liveRoll"] + span');
+  await viewer.waitForFunction(() => globalThis.__boardroomViewer.settings.roll === false);
+
+  // Ending the table tells everyone and forgets the room.
+  await host.click('#sheet [data-act="live-end"]');
+  await host.click('#sheet [data-act="live-end-confirm"]');
+  await viewer.waitForSelector(".vw-status.ended");
+  assert.equal(await host.evaluate(() => JSON.parse(localStorage.getItem("boardroom-chaos-prefs-v2")).live), null);
+  await host.context().close();
+  await viewer.context().close();
+
+  // A link without a valid code explains itself.
+  const lost = watch(await browser.newPage());
+  await lost.goto(`http://localhost:${PORT}/?join=nope`);
+  await lost.waitForSelector(".vw-wait h2");
+  assert.match(await lost.locator(".vw-wait h2").innerText(), /no valid table code/);
+  await lost.close();
+}
+
+/** Listening to the table on Android: heard commands become proposals; “clerk, …” and spoken answers apply, undo and dismiss. */
+async function voiceChecks(browser, errors) {
+  const context = await browser.newContext({ viewport: { width: 400, height: 860 } });
+  const page = await context.newPage();
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+  await page.addInitScript(fakeBridge, null);
+  await page.goto(`http://localhost:${PORT}/`);
+  await ready(page);
+  await page.fill('[name="setup-name-0"]', "Ann");
+  await page.fill('[name="setup-name-1"]', "Ben");
+  await page.click('[data-act="setup-count"][data-delta="-1"]');
+  await page.click('[data-act="setup-count"][data-delta="-1"]');
+  await page.click('[data-act="start-game"]');
+  const cash = () => page.evaluate(() => globalThis.__boardroom.game.players.map(p => p.cash));
+  const spoken = () => page.evaluate(() => window.__calls.filter(c => c[0] === "speak").map(c => c[1]));
+  const hear = async text => {
+    await page.waitForFunction(() => window.__speech.starts > 0);
+    await page.evaluate(t => window.__speech.heard(t), text);
+  };
+
+  await page.click('#top [data-sheet="clerk"]');
+  await page.click('#sheet [data-change="listen-switch"] + span');
+  await page.waitForFunction(() => window.__calls.some(c => c[0] === "listen" && c[1] === true));
+
+  await hear("Ann pays Ben 50");
+  await page.waitForSelector("#sheet .heard-item");
+  assert.deepEqual(await cash(), [1500, 1500], "heard is only proposed");
+  await hear("clerk, apply");
+  await page.waitForFunction(() => globalThis.__boardroom.game.players[0].cash === 1450);
+  await page.waitForFunction(() => window.__calls.some(c => c[0] === "speak" && c[1] === "Done."));
+  await hear("okay clerk undo");
+  await page.waitForFunction(() => globalThis.__boardroom.game.players[0].cash === 1500);
+
+  // Asking the clerk by voice: it answers aloud and takes a plain "yes".
+  await hear("clerk, Ben goes to jail");
+  await page.waitForFunction(() => window.__calls.some(c => c[0] === "speak" && /Shall I apply it\?/.test(c[1])));
+  await hear("yes");
+  await page.waitForFunction(() => globalThis.__boardroom.game.players[1].inJail);
+  assert.ok((await spoken()).some(t => t === "Undone."));
+
+  // Turning listening off stops the recognizer.
+  await page.click('#sheet [data-change="listen-switch"] + span');
+  await page.waitForFunction(() => !document.querySelector('#top .clerk-btn')?.dataset.listen || document.querySelector('#top .clerk-btn').dataset.listen === "idle");
+  await context.close();
 }
 
 async function nativeChecks(browser, errors) {
@@ -186,6 +349,7 @@ async function nativeChecks(browser, errors) {
     page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
     await page.addInitScript(fakeBridge, seed);
     await page.goto(`http://localhost:${PORT}/`);
+    await ready(page);
     return { context, page };
   };
   const { context, page } = await open(null);

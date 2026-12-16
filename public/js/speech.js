@@ -1,14 +1,64 @@
 /**
- * Voice input with three engines, tried in this order for the "auto" mode:
+ * Voice in and out.
+ * Input (push to talk) with three engines, tried in this order for the "auto" mode:
  *   1. the device recognizer through the native speech plugin (Android app),
  *   2. the browser recognizer (Chrome, Edge, Safari),
  *   3. a short recording sent to OpenRouter for transcription (works anywhere with a key).
  * listen() returns a session { result: Promise<string>, stop(), engine }.
+ * Output: speak() uses the native text-to-speech plugin in the Android app, else Web Speech.
+ * Continuous listening for the table monitor lives in listener.js.
  */
 import { transcribeWav, aiReady } from "./ai.js";
 
-const nativeSpeech = () => globalThis.Capacitor?.Plugins?.SpeechRecognition;
-const BrowserRecognition = () => globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
+export const nativeSpeech = () => globalThis.Capacitor?.Plugins?.SpeechRecognition;
+export const BrowserRecognition = () => globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
+const nativeTts = () => globalThis.Capacitor?.Plugins?.TextToSpeech;
+
+/* ------------------------------------------------------------------ speaking ------------------------------------------------------------------ */
+
+let speaking = 0;
+const speakingListeners = new Set();
+/** Subscribe to "the app is talking" (the listener pauses so it does not transcribe itself). */
+export function onSpeaking(fn) { speakingListeners.add(fn); return () => speakingListeners.delete(fn); }
+const setSpeaking = delta => {
+  const was = speaking > 0;
+  speaking = Math.max(0, speaking + delta);
+  if (was !== speaking > 0) speakingListeners.forEach(fn => fn(speaking > 0));
+};
+
+export const canSpeak = () => Boolean(nativeTts() || globalThis.speechSynthesis);
+
+/** Say something aloud. Resolves when it has been spoken (or could not be). */
+export async function speak(text, { lang = "en-US", rate = 1.05, interrupt = false } = {}) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  if (!clean || !canSpeak()) return;
+  setSpeaking(1);
+  try {
+    const tts = nativeTts();
+    if (tts) { await tts.speak({ text: clean, lang, rate, queueStrategy: interrupt ? 0 : 1 }); return; }
+    const synth = globalThis.speechSynthesis;
+    if (interrupt) synth.cancel();
+    await new Promise(resolve => {
+      const utterance = new SpeechSynthesisUtterance(clean);
+      utterance.lang = lang;
+      utterance.rate = rate;
+      utterance.onend = utterance.onerror = resolve;
+      synth.speak(utterance);
+      setTimeout(resolve, 4000 + clean.length * 90); // some engines never fire onend
+    });
+  } catch (error) {
+    console.warn("Speech output", error);
+  } finally {
+    setSpeaking(-1);
+  }
+}
+
+export function stopSpeaking() {
+  nativeTts()?.stop().catch(() => {});
+  try { globalThis.speechSynthesis?.cancel(); } catch { /* not supported */ }
+}
+
+/* ------------------------------------------------------------------ push to talk ------------------------------------------------------------------ */
 const MAX_RECORDING_MS = 30_000;
 
 export function voiceEngines() {
@@ -104,7 +154,25 @@ async function toWav16k(blob) {
   source.buffer = decoded;
   source.connect(offline.destination);
   source.start();
-  const samples = (await offline.startRendering()).getChannelData(0);
+  return encodeWav((await offline.startRendering()).getChannelData(0), rate);
+}
+
+/** Mono float samples at any rate → 16 kHz (box-filter decimation, fine for speech). */
+export function downsample(samples, fromRate, toRate = 16000) {
+  if (fromRate === toRate) return samples;
+  const ratio = fromRate / toRate;
+  const out = new Float32Array(Math.floor(samples.length / ratio));
+  for (let i = 0; i < out.length; i += 1) {
+    const start = Math.floor(i * ratio), end = Math.min(samples.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    for (let k = start; k < end; k += 1) sum += samples[k];
+    out[i] = end > start ? sum / (end - start) : 0;
+  }
+  return out;
+}
+
+/** Mono float samples → a 16-bit PCM WAV file, base64-encoded. */
+export function encodeWav(samples, rate) {
   const view = new DataView(new ArrayBuffer(44 + samples.length * 2));
   const text = (offset, str) => [...str].forEach((c, i) => view.setUint8(offset + i, c.charCodeAt(0)));
   text(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true); text(8, "WAVE"); text(12, "fmt ");

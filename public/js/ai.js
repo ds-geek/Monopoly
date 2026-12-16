@@ -7,27 +7,47 @@
 const SETTINGS_KEY = "boardroom-chaos-ai-v2";
 const ENDPOINT = "https://openrouter.ai/api/v1";
 
+/**
+ * Chosen by running the app's own prompts (rulings, trades, rent, table talk, three-voice
+ * recordings) through each candidate and weighing accuracy against speed and price: a game
+ * night should cost cents. The clerk gets a strong, inexpensive general model; the always-on
+ * monitor the fastest accurate one; audio goes to Gemini (see SPEAKER_MODEL).
+ */
 export const MODELS = Object.freeze([
-  { id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5", note: "Fast and cheap — recommended" },
-  { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", note: "Sharper rulings, ~20× the cost" },
-  { id: "openai/gpt-5.6-luna", label: "GPT-5.6 Luna", note: "Budget alternative" },
-  { id: "google/gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite", note: "Fast, multimodal" },
-  { id: "deepseek/deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", note: "Cheapest" }
+  { id: "openai/gpt-6-luna", label: "GPT-6 Luna", note: "best value" },
+  { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", note: "most capable" },
+  { id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5", note: "fastest" }
 ]);
-export const DEFAULT_MODEL = MODELS[0].id;
+/** The clerk answers when asked (a tap or "clerk, …"); the monitor follows table talk continuously. */
+export const DEFAULT_MODEL = "openai/gpt-6-luna";
+export const DEFAULT_MONITOR_MODEL = "anthropic/claude-haiku-5.5";
+/** Plain transcription: push-to-talk, and listening before anyone has taught the app their voice. */
 export const AUDIO_MODEL = "google/gemini-3.5-flash-lite";
+/** Telling voices apart from samples. The lighter model labels speakers by the names it hears; this one, with light reasoning, matches voices. */
+export const SPEAKER_MODEL = "google/gemini-3.8-flash";
+/** 2.0 and 2.1 offered these; a table that picked one moves to the default that replaced them. */
+const RETIRED_MODELS = new Set(["anthropic/claude-haiku-5.5", "openai/gpt-5.6-luna", "google/gemini-3.5-flash-lite", "deepseek/deepseek-v4.1-flash"]);
 
-const DEFAULTS = Object.freeze({ apiKey: "", model: DEFAULT_MODEL, headlines: true, voice: "auto", rememberKey: true });
+const DEFAULTS = Object.freeze({
+  apiKey: "", model: DEFAULT_MODEL, monitorModel: DEFAULT_MONITOR_MODEL, headlines: true, voice: "auto", rememberKey: true,
+  listenEngine: "auto", listenBudget: 1
+});
 
 let settings = { ...DEFAULTS };
 let sessionKey = "";
-let spend = { calls: 0, cost: 0 };
+let spend = { calls: 0, cost: 0, by: {} };
 
 const V1_SETTINGS_KEY = "boardroom-chaos-ai-settings-v1";
 
 try {
   const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
-  if (saved && typeof saved === "object") settings = { ...DEFAULTS, ...saved };
+  if (saved && typeof saved === "object") {
+    // 2.0 and 2.1 had one model and no monitor. The clerk keeps a choice that is still offered
+    // (Sonnet) and otherwise moves to the new default; the monitor starts on its own default.
+    const legacy = !("monitorModel" in saved);
+    settings = { ...DEFAULTS, ...saved };
+    if (legacy && RETIRED_MODELS.has(saved.model)) settings.model = DEFAULT_MODEL;
+  }
   else {
     // Version 1 kept one provider key; an OpenRouter key carries straight over.
     const v1 = JSON.parse(localStorage.getItem(V1_SETTINGS_KEY) || "null");
@@ -51,6 +71,8 @@ export function saveAiSettings(patch) {
   sessionKey = typeof patch.apiKey === "string" ? patch.apiKey.trim() : current;
   settings.apiKey = settings.rememberKey ? sessionKey : "";
   settings.model = String(settings.model || "").trim() || DEFAULT_MODEL;
+  settings.monitorModel = String(settings.monitorModel || "").trim() || DEFAULT_MONITOR_MODEL;
+  settings.listenBudget = Math.max(0.1, Math.min(20, Number(settings.listenBudget) || DEFAULTS.listenBudget));
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage full or blocked */ }
   return aiSettings();
 }
@@ -62,7 +84,9 @@ export function forgetKey() {
 
 const apiKey = () => (sessionKey || settings.apiKey || "").trim();
 export const aiReady = () => Boolean(apiKey());
-export const sessionSpend = () => ({ ...spend });
+export const sessionSpend = () => ({ calls: spend.calls, cost: spend.cost, by: { ...spend.by } });
+/** Spent this session on always-on listening (the monitor and table transcription). */
+export const listeningSpend = () => (spend.by.monitor?.cost || 0) + (spend.by.audio?.cost || 0);
 export function modelLabel(id = settings.model) {
   return MODELS.find(m => m.id === id)?.label || id;
 }
@@ -103,9 +127,13 @@ async function request(path, init, timeoutMs) {
   }
 }
 
-function track(payload) {
+function track(payload, purpose = "other") {
+  const cost = Number(payload?.usage?.cost) || 0;
   spend.calls += 1;
-  spend.cost += Number(payload?.usage?.cost) || 0;
+  spend.cost += cost;
+  const bucket = spend.by[purpose] || (spend.by[purpose] = { calls: 0, cost: 0 });
+  bucket.calls += 1;
+  bucket.cost += cost;
 }
 
 /** Parse JSON out of model text, tolerating code fences and stray prose around the object. */
@@ -127,16 +155,23 @@ function messageText(payload) {
 }
 
 /** One JSON-only chat completion. */
-export async function chatJson({ system, user, maxTokens = 1200, model = settings.model, timeoutMs = 45_000, temperature }) {
+export async function chatJson({ system, user, maxTokens = 1200, model = settings.model, timeoutMs = 45_000, temperature, purpose = "clerk" }) {
+  const instructions = `${system}\n\nRespond with one JSON object and nothing else.`;
   const body = {
     model,
-    messages: [{ role: "system", content: `${system}\n\nRespond with one JSON object and nothing else.` }, { role: "user", content: user }],
+    // Claude models cache the long, unchanging system prompt (the clerk's carries the whole
+    // rulebook), so repeat calls within a few minutes pay a tenth of the price for it. Other
+    // providers cache prefixes automatically.
+    messages: [
+      { role: "system", content: model.startsWith("anthropic/") ? [{ type: "text", text: instructions, cache_control: { type: "ephemeral" } }] : instructions },
+      { role: "user", content: user }
+    ],
     response_format: { type: "json_object" },
     max_tokens: maxTokens
   };
   if (typeof temperature === "number") body.temperature = temperature;
   const payload = await request("/chat/completions", { method: "POST", body: JSON.stringify(body) }, timeoutMs);
-  track(payload);
+  track(payload, purpose);
   return { data: extractJson(messageText(payload)), model: payload.model || model };
 }
 
@@ -153,8 +188,45 @@ export async function transcribeWav(base64Wav, { language = "en" } = {}) {
       ] }]
     })
   }, 60_000);
-  track(payload);
+  track(payload, "voice");
   return messageText(payload).trim().replace(/^"|"$/g, "");
+}
+
+/**
+ * Continuous listening: a clip of table talk → [{ speaker, text }]. Speakers are named only when
+ * the model is confident (a voice sample matches, or they name themselves); otherwise null.
+ * samples: [{ name, wav }] short recordings of each player, kept for this session only.
+ */
+export async function transcribeTable(base64Wav, { players = [], samples = [], language = "en", model } = {}) {
+  const names = players.map(p => p.name);
+  samples = samples.slice(0, 8);
+  model ||= samples.length ? SPEAKER_MODEL : AUDIO_MODEL;
+  const content = [{ type: "text", text: `Transcribe this recording of table talk during a board game (language: ${language}). Players: ${names.join(", ") || "unknown"}. Expect player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${samples.length ? " Short voice samples of some players come first, to help tell voices apart." : ""}
+Return JSON {"lines":[{"speaker":"a player name or ?","text":"the exact words"}]}: one line per speaker turn, in order; start a new line only when the voice changes. Name a speaker only when you are confident: the voice matches a sample, or the speaker says who they are ("it's Sam", "I'm Sam"). A name used in a sentence ("Sam pays Alex 200") does not tell you who is speaking. Otherwise use "?". Leave out silence, noise and unintelligible speech; if nothing was said, return {"lines":[]}.` }];
+  for (const sample of samples) content.push({ type: "text", text: `Voice sample: ${sample.name}` }, { type: "input_audio", input_audio: { data: sample.wav, format: "wav" } });
+  content.push({ type: "text", text: "Table audio:" }, { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } });
+  const payload = await request("/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model, max_tokens: 800, temperature: 0, response_format: { type: "json_object" }, messages: [{ role: "user", content }], ...(model === SPEAKER_MODEL ? { reasoning: { effort: "low" } } : {}) })
+  }, 45_000);
+  track(payload, "audio");
+  const data = extractJson(messageText(payload));
+  const known = new Map(names.map(n => [n.toLowerCase(), n]));
+  return (Array.isArray(data.lines) ? data.lines : []).slice(0, 20).map(line => {
+    const text = String(line?.text || "").replace(/\s+/g, " ").trim().slice(0, 400);
+    let speaker = known.get(String(line?.speaker || "").trim().toLowerCase()) || null;
+    // With no voice samples, a speaker is known only when they say who they are; otherwise
+    // models tend to name whoever is mentioned ("Alex, you owe me" is not Alex talking).
+    if (speaker && !samples.length && !namesSelf(text, speaker)) speaker = null;
+    return { speaker, text };
+  }).filter(line => line.text);
+}
+
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** "I'm Sam", "it's Sam", "this is Sam", "Sam here" (but not "it's Sam's turn"). */
+export function namesSelf(text, name) {
+  const n = escapeRegExp(name);
+  return new RegExp(`(?:\\b(?:i['’]?m|i am|it['’]?s|this is)\\s+${n}|^\\s*${n}\\s+here)(?!['’]s)\\b`, "i").test(text);
 }
 
 /** Check the key and report remaining credit. */

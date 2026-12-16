@@ -1,18 +1,23 @@
 /**
  * Boardroom Chaos app controller: holds the game, turns taps into engine actions (one undo step
- * each), runs the AI side-jobs (regulator conditions, headlines, the clerk) and renders.
+ * each), runs the AI side-jobs (regulator conditions, headlines, the clerk), listens to the table,
+ * hosts the live table and renders.
  */
 import * as E from "./engine.js";
 import * as C from "./clerk.js";
 import * as AI from "./ai.js";
 import { loadGame, loadNativeBackup, loadUndo, saveGame, loadPrefs, savePrefs, UNDO_LIMIT } from "./store.js";
-import { haptic, sound, keepAwake, initNative, isNative, shareFile, configureFeedback } from "./native.js";
-import { listen, canListen } from "./speech.js";
-import { setupView, playView, dealsView, marketView, boardView, logView, endView } from "./views.js";
+import { haptic, sound, keepAwake, initNative, isNative, shareFile, shareLink, copyText, configureFeedback } from "./native.js";
+import { listen, canListen, speak, canSpeak, stopSpeaking, onSpeaking } from "./speech.js";
+import { startListening, pickEngine, listenEngines, recordClip } from "./listener.js";
+import { createMonitor } from "./monitor.js";
+import { narration } from "./narrate.js";
+import { LiveLink, PROTOCOL as LIVE_PROTOCOL, DEFAULT_LIVE_SERVER, isRoomCode, newRoomCode, newHostKey, normalizeServer, liveUrls, stateMessage } from "./live.js";
+import { setupView, playView, dealsView, marketView, boardView, logView, endView, heardTray } from "./views.js";
 import { renderSheet, loanPreview } from "./sheets.js";
 import { icon, esc } from "./ui.js";
 
-export const VERSION = "2.1.0";
+export const VERSION = "2.2.0";
 
 let game = loadGame();
 let undo = game ? loadUndo() : [];
@@ -28,7 +33,8 @@ const freshSetup = () => {
 const ui = {
   tab: "play", sheet: null, setup: freshSetup(), realDice: null, rollFx: false, cardAmount: "", cardSquare: 0,
   clerk: { messages: [], draft: "", thinking: false, voice: "idle" }, toast: null, focus: null,
-  boardFilter: "all", logTab: "ledger", logQuery: "", keyStatus: null, reviewEnded: false, dealsHistory: false, pendingImport: null
+  boardFilter: "all", boardMode: "board", logTab: "ledger", logQuery: "", keyStatus: null, reviewEnded: false, dealsHistory: false, pendingImport: null,
+  heard: [], voicesOpen: false
 };
 
 const $ = id => document.getElementById(id);
@@ -44,6 +50,7 @@ function persist() { saveGame(game, undo); }
 function resetTable() {
   ui.clerk.messages = []; ui.realDice = null; ui.cardAmount = ""; ui.focus = null; ui.reviewEnded = false; ui.dealsHistory = false;
   ui.toast = null; clearTimeout(toastTimer);
+  ui.heard = []; table.samples = []; table.lines = []; table.caption = null;
 }
 
 /** Keep a new game state as one undo step. Starting a round also writes its (local) headlines. */
@@ -56,9 +63,11 @@ function commit(next, label, { undoable = true } = {}) {
     next = E.addNews(next, next.round, C.localHeadlines(next.lastMoves.moves));
     upgradeHeadlines(next.round);
   }
+  const before = game;
   game = next;
   persist();
   afterCommit();
+  announce(before, next);
 }
 
 /** Update the game without an undo step (background AI results attach to the step that caused them). */
@@ -144,46 +153,118 @@ function upgradeHeadlines(round) {
 
 function clerkSay(message) { ui.clerk.messages.push(message); if (ui.clerk.messages.length > 40) ui.clerk.messages.shift(); }
 
-async function clerkSend(raw) {
-  const text = String(raw || "").trim();
-  if (!text || ui.clerk.thinking || !game) return;
-  ui.clerk.draft = "";
-  clerkSay({ role: "user", text });
+const clerkQueue = [];
+
+/**
+ * Ask the clerk. by: who asked (a remote player's seat name, or a voice the listener recognised);
+ * voice: it was spoken (the reply is read aloud); remote: it came from the live table; typed: from the composer.
+ */
+async function clerkSend(raw, { by = null, voice = false, remote = false, typed = false } = {}) {
+  const text = String(raw || "").trim().slice(0, 1000);
+  if (!text || !game) return;
+  const how = { ask: text, by, voice, remote };
+  if (ui.clerk.thinking) { if (clerkQueue.length < 4) clerkQueue.push([text, { by, voice, remote }]); return; }
+  if (typed) ui.clerk.draft = "";
+  clerkSay({ role: "user", text, by });
   const local = C.parseLocal(text, game);
   if (local) {
-    clerkSay({ role: "clerk", text: local.length > 1 ? "Here's the plan:" : "Got it:", actions: local, selected: local.map(() => true), source: "understood offline" });
-    render(); scrollChat();
+    clerkReplied({ role: "clerk", text: local.length > 1 ? "Here's the plan:" : "Got it:", actions: local, selected: local.map(() => true), source: "understood offline" }, how);
     return;
   }
   if (!AI.aiReady()) {
-    clerkSay({ role: "clerk", text: "I can only follow simple commands offline, like “Sam pays Alex 200” or “Priya buys Boardwalk”. Add an OpenRouter key in Settings for anything else.", error: true, source: "offline" });
-    render(); scrollChat();
+    clerkReplied({ role: "clerk", text: "I can only follow simple commands offline, like “Sam pays Alex 200” or “Priya buys Boardwalk”. Add an OpenRouter key in Settings for anything else.", error: true, source: "offline" }, how);
     return;
   }
   ui.clerk.thinking = true;
   render(); scrollChat();
   try {
-    const r = await C.askClerk(game, text);
-    clerkSay({ role: "clerk", text: r.reply, question: r.question, actions: r.actions, selected: r.actions.map(() => true), ruling: r.ruling, source: AI.modelLabel(r.model) });
-    if (!r.reply && !r.actions.length && !r.ruling) clerkSay({ role: "clerk", text: "I couldn't turn that into anything. Try rephrasing.", error: true });
+    // "I", "me" and "my" mean the speaker, so the clerk is told who is talking.
+    const r = await C.askClerk(game, by ? `${by} says: ${text}` : text);
+    const nothing = !r.reply && !r.question && !r.actions.length && !r.ruling;
+    clerkReplied(nothing
+      ? { role: "clerk", text: "I couldn't turn that into anything. Try rephrasing.", error: true }
+      : { role: "clerk", text: r.reply, question: r.question, actions: r.actions, selected: r.actions.map(() => true), ruling: r.ruling, source: AI.modelLabel(r.model) }, how);
   } catch (error) {
-    clerkSay({ role: "clerk", text: error.message, error: true, source: "error" });
+    clerkReplied({ role: "clerk", text: error.message, error: true, source: "error" }, how);
   } finally {
     ui.clerk.thinking = false;
     render(); scrollChat();
     haptic("light");
+    if (clerkQueue.length) { const [next, opts] = clerkQueue.shift(); clerkSend(next, opts); }
+  }
+}
+
+/** A clerk answer: shown, shared with the live table, read aloud when it was asked by voice, and brought into view. */
+function clerkReplied(message, { ask, by, voice, remote }) {
+  if (!game) return;
+  clerkSay(message);
+  liveEvent("clerk", {
+    ask, by: by || (remote ? "A viewer" : "The table"), text: message.text || "", question: message.question || "",
+    actions: (message.actions || []).map(a => C.describeAction(game, a)), ruling: message.ruling?.verdict || "", error: Boolean(message.error)
+  });
+  if (prefs.speakClerk === "always" || (prefs.speakClerk !== "off" && voice)) say(spokenReply(message));
+  if (message.actions?.length && voice && table.listener) monitor.expectAnswer(15_000);
+  if ((voice || remote) && ui.sheet?.type !== "clerk") {
+    if (!ui.sheet) openSheet("clerk");
+    else toast(`The clerk answered${by ? ` ${by}` : ""}.`, { action: { label: "Open", act: "open-sheet", data: { sheet: "clerk" } } });
+  }
+  render(); scrollChat();
+}
+
+function spokenReply(m) {
+  const parts = [m.text, m.question, m.ruling && `Ruling: ${m.ruling.verdict}.`];
+  if (m.actions?.length) {
+    parts.push(`${m.actions.slice(0, 3).map(a => C.describeAction(game, a)).join(". ")}.`);
+    parts.push(table.listener ? "Shall I apply it?" : "Tap Apply to confirm.");
+  }
+  return parts.filter(Boolean).join(" ");
+}
+
+/** The newest clerk proposal that has not been applied or dismissed, or -1. */
+function pendingClerkMessage() {
+  for (let k = ui.clerk.messages.length - 1; k >= 0; k -= 1) {
+    const m = ui.clerk.messages[k];
+    if (m.role === "clerk" && m.actions?.length && !m.applied) return k;
+  }
+  return -1;
+}
+
+function applyClerk(k) {
+  const m = ui.clerk.messages[k];
+  const chosen = m ? m.actions.filter((_, i) => m.selected[i]) : [];
+  if (!chosen.length || m.applied || !game) return false;
+  try {
+    const next = C.applyActions(game, chosen);
+    commit(next, `clerk: ${C.describeAction(game, chosen[0])}${chosen.length > 1 ? ` (+${chosen.length - 1} more)` : ""}`);
+    m.applied = true; m.error = "";
+    sound("cash"); haptic("success");
+    return true;
+  } catch (error) {
+    m.error = error.message;
+    sound("error"); haptic("error");
+    return false;
+  } finally {
+    render();
   }
 }
 
 function scrollChat() { requestAnimationFrame(() => { const chat = $("chat"); if (chat) chat.scrollTop = chat.scrollHeight; }); }
 
+/** The clerk mic. While the table listener runs it only primes the monitor: the next thing said goes to the clerk. */
 async function toggleVoice() {
+  if (table.listener) {
+    monitor.arm(table.engine === "cloud" ? 20_000 : 10_000);
+    haptic("medium");
+    paintListenState();
+    setTimeout(paintListenState, 20_100);
+    return;
+  }
   if (voiceSession) { voiceSession.stop(); return; }
   try {
-    voiceSession = listen({ mode: AI.aiSettings().voice, onState: state => { ui.clerk.voice = state; render(); } });
+    voiceSession = listen({ mode: AI.aiSettings().voice, language: speechLanguage(), onState: state => { ui.clerk.voice = state; render(); } });
     haptic("medium");
     const text = await voiceSession.result;
-    if (text) await clerkSend(text); else toast("I didn't catch that.");
+    if (text) await clerkSend(text, { voice: true }); else toast("I didn't catch that.");
   } catch (error) {
     toast(error.message, { kind: "warn" });
   } finally {
@@ -191,6 +272,366 @@ async function toggleVoice() {
     ui.clerk.voice = "idle";
     render();
   }
+}
+
+/* ------------------------------------------------------------------ voice: speaking and listening to the table ------------------------------------------------------------------ */
+
+const speechLanguage = () => globalThis.navigator?.language || "en-US";
+
+/** Say something aloud, cutting off whatever was being said. */
+function say(text) { if (text && canSpeak()) speak(text, { lang: speechLanguage(), interrupt: true }); }
+
+/** Read out what just happened (Settings → Announce table events). */
+function announce(before, after) {
+  if (!prefs.announce || !canSpeak()) return;
+  const lines = narration(before, after);
+  if (lines.length) say(lines.join(" "));
+}
+
+const HEARD_TTL_MS = 180_000;
+const table = { listener: null, token: null, state: "idle", engine: null, samples: [], lines: [], caption: null, captionTimer: null, lastError: 0, recording: null };
+let heardSeq = 0, heardTimer = null;
+const listenBudgetLeft = () => AI.listeningSpend() < AI.aiSettings().listenBudget;
+
+const monitor = createMonitor({
+  getState: () => game,
+  chatJson: AI.chatJson,
+  aiReady: AI.aiReady,
+  model: () => AI.aiSettings().monitorModel,
+  canSpend: listenBudgetLeft,
+  onProposal: addHeard,
+  onClerk: (text, line) => clerkSend(text, { by: line?.speaker || null, voice: true, remote: line?.source === "remote" }),
+  onCommand: voiceCommand,
+  onError: error => {
+    if (error?.status === 401 || error?.status === 402) { toast(error.message, { kind: "warn" }); stopTableListening(); }
+    else console.warn("Table monitor:", error?.message || error);
+  }
+});
+// The app must not transcribe its own voice.
+onSpeaking(on => table.listener?.pause(on));
+
+function startTableListening() {
+  if (table.token || !game) return;
+  const settings = AI.aiSettings();
+  const engine = pickEngine(settings.listenEngine);
+  if (!engine) {
+    toast(settings.listenEngine === "cloud" ? "Cloud listening needs an OpenRouter key and a microphone." : "This device has no continuous speech recognizer. Add an OpenRouter key to listen through the cloud.", { kind: "warn" });
+    return;
+  }
+  if (!listenBudgetLeft()) { toast(`This session's listening budget ($${settings.listenBudget.toFixed(2)}) is used up. Raise it in Settings to keep listening.`, { kind: "warn" }); return; }
+  voiceSession?.stop();
+  const token = {};
+  Object.assign(table, { token, engine, state: "starting" });
+  table.listener = startListening({
+    engine,
+    language: speechLanguage(),
+    onLine: line => { if (table.token === token) heardLine({ ...line, source: "table" }); },
+    onState: (state, detail) => { if (table.token === token) listenerState(state, detail); },
+    players: () => (game ? E.activePlayers(game) : []),
+    samples: () => table.samples,
+    canSpend: listenBudgetLeft
+  });
+  sound("tap"); haptic("medium");
+  render();
+}
+
+function stopTableListening() {
+  if (table.listener) table.listener.stop();
+  else if (table.token) listenerState("idle");
+}
+
+function listenerState(state, detail) {
+  if (state === "idle") {
+    Object.assign(table, { listener: null, token: null, state: "idle" });
+    monitor.stop();
+    render();
+    return;
+  }
+  if (state === "budget") { toast(`Listening stopped: this session's listening budget ($${AI.aiSettings().listenBudget.toFixed(2)}) is used up. Raise it in Settings.`, { kind: "warn" }); return; }
+  if (state === "error") {
+    if (Date.now() - table.lastError > 20_000) toast(`Listening: ${detail || "something went wrong"}`, { kind: "warn" });
+    table.lastError = Date.now();
+    return;
+  }
+  table.state = state;
+  paintListenState();
+}
+
+/** Listening state changes often: repaint the indicators without re-rendering the page. */
+function listenState() { return !table.token ? "idle" : monitor.armed ? "armed" : table.state; }
+function paintListenState() {
+  const state = listenState();
+  for (const el of document.querySelectorAll("[data-listen]")) el.dataset.listen = state;
+}
+
+/** One line of table talk, from this device's microphone or a remote player's. */
+function heardLine(line) {
+  const text = String(line?.text || "").replace(/\s+/g, " ").trim().slice(0, 400);
+  if (!text) return;
+  const entry = { speaker: line.speaker || null, text, source: line.source || "table", at: Date.now() };
+  table.lines.push(entry);
+  if (table.lines.length > 30) table.lines.shift();
+  if (prefs.liveTalk !== false) liveEvent("say", { name: entry.speaker || (entry.source === "remote" ? "A viewer" : "The table"), text, heard: true });
+  table.caption = entry;
+  clearTimeout(table.captionTimer);
+  table.captionTimer = setTimeout(() => { table.caption = null; renderHeard(); }, 7000);
+  monitor.hear(entry);
+  if (ui.sheet?.type === "clerk") render(); else renderHeard();
+}
+
+/** The monitor (or the offline parser) proposes ledger entries for something that was said. */
+function addHeard(p) {
+  if (!game || game.ended) return;
+  const item = { id: (heardSeq += 1), actions: p.actions, quote: p.text, summary: p.summary, speaker: p.speaker, at: Date.now() };
+  ui.heard = [item, ...ui.heard].slice(0, 2);
+  sound("tap"); haptic("light");
+  liveEvent("heard", { text: item.summary || item.actions.map(a => C.describeAction(game, a)).join(", then "), quote: item.quote || "" });
+  refreshHeard();
+  if (!heardTimer) heardTimer = setInterval(() => {
+    const fresh = ui.heard.filter(h => Date.now() - h.at < HEARD_TTL_MS);
+    if (fresh.length !== ui.heard.length) { ui.heard = fresh; refreshHeard(); }
+    if (!ui.heard.length) { clearInterval(heardTimer); heardTimer = null; }
+  }, 15_000);
+}
+
+function applyHeard(id, { spoken = false } = {}) {
+  const item = ui.heard.find(h => h.id === Number(id));
+  if (!item || !game) return;
+  try {
+    const next = C.applyActions(game, item.actions);
+    commit(next, `heard: ${C.describeAction(game, item.actions[0])}${item.actions.length > 1 ? ` (+${item.actions.length - 1} more)` : ""}`);
+    ui.heard = ui.heard.filter(h => h !== item);
+    sound("cash"); haptic("success");
+    if (spoken && !prefs.announce) say("Done.");
+    render();
+  } catch (error) {
+    failed(error);
+    if (spoken) say("That didn't work.");
+  }
+}
+
+/** "Clerk, apply / cancel / undo", a bare yes or no after a proposal, or the wake word alone. */
+function voiceCommand(kind, line) {
+  if (kind === "budget") { toast(`Listening stopped: this session's listening budget ($${AI.aiSettings().listenBudget.toFixed(2)}) is used up. Raise it in Settings.`, { kind: "warn" }); stopTableListening(); return; }
+  // Changing the ledger by voice is for the table itself; remote players tap or ask the clerk.
+  if (line?.source === "remote" && kind !== "armed") return;
+  if (kind === "armed") {
+    if (line?.source !== "remote") say("Yes?");
+    paintListenState();
+    setTimeout(paintListenState, 8100);
+  } else if (kind === "apply") {
+    if (ui.heard.length) { applyHeard(ui.heard[0].id, { spoken: true }); return; }
+    const k = pendingClerkMessage();
+    if (k < 0) { say("There's nothing to apply."); return; }
+    const ok = applyClerk(k);
+    if (!ok) say("That didn't work."); else if (!prefs.announce) say("Done.");
+  } else if (kind === "dismiss") {
+    if (ui.heard.length) { ui.heard.shift(); refreshHeard(); }
+    else { const k = pendingClerkMessage(); if (k >= 0) actions["clerk-dismiss"]({ msg: k }); }
+    say("Okay.");
+  } else if (kind === "undo") {
+    if (undo.length) { doUndo(); say("Undone."); } else say("There's nothing to undo.");
+  }
+}
+
+/** A short voice sample of one player, to help the cloud transcriber tell voices apart (this session only). */
+async function recordVoiceSample(playerId) {
+  const p = game && E.getPlayer(game, playerId);
+  if (!p || table.recording) return;
+  table.recording = p.id;
+  table.listener?.pause(true);
+  render();
+  try {
+    toast(`${p.name}: say a sentence now…`, { ms: 3500 });
+    const wav = await recordClip(3500);
+    table.samples = [...table.samples.filter(x => x.name !== p.name), { name: p.name, wav }].slice(-8);
+    toast(`Got ${p.name}'s voice.`);
+    haptic("success");
+  } catch (error) {
+    toast(error.message, { kind: "warn" });
+  } finally {
+    table.recording = null;
+    table.listener?.pause(false);
+    render();
+  }
+}
+
+/* ------------------------------------------------------------------ live table: this device hosts ------------------------------------------------------------------ */
+
+const live = { conn: null, status: "off", error: "", room: null, link: "", peers: [], sent: null, timer: null, lastSent: 0 };
+const cleanLine = (value, max) => String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+
+/** The relay this device uses: Settings, else the build's default, else (on the web) the server this page came from. */
+function liveServer() {
+  return prefs.liveServer || DEFAULT_LIVE_SERVER || (isNative() ? "" : globalThis.location?.origin || "");
+}
+
+function goLive() {
+  let server;
+  try { server = normalizeServer(val("live-server") || liveServer()); }
+  catch (error) { toast(error.message, { kind: "warn" }); return; }
+  if (server !== liveServer()) { prefs.liveServer = server; savePrefs(prefs); }
+  const saved = prefs.live;
+  // Going live again from the same device keeps the code, so links already sent keep working.
+  const reuse = saved && saved.server === server && isRoomCode(saved.code) && /^[a-f0-9]{32}$/.test(saved.key || "");
+  connectLive(reuse ? saved : { server, code: newRoomCode(), key: newHostKey() });
+}
+
+function connectLive(room, { fresh = false } = {}) {
+  const old = live.conn;
+  live.conn = null;
+  old?.close();
+  prefs.live = { server: room.server, code: room.code, key: room.key };
+  savePrefs(prefs);
+  let urls;
+  try { urls = liveUrls(room.server, room.code); }
+  catch (error) { Object.assign(live, { status: "failed", error: error.message }); render(); return; }
+  Object.assign(live, { room: { ...room, fresh }, link: urls.link, status: "connecting", error: "", peers: [], sent: null });
+  const conn = new LiveLink({
+    url: urls.socket,
+    hello: () => ({ t: "hello", v: LIVE_PROTOCOL, role: "host", key: room.key, name: "Host" }),
+    onMessage: msg => { if (live.conn === conn) liveMessage(msg); },
+    onStatus: (status, info) => { if (live.conn === conn) liveStatus(status, info); }
+  });
+  live.conn = conn;
+  conn.open();
+  render();
+}
+
+function liveStatus(status, info = {}) {
+  if (status === "open") {
+    live.status = "live"; live.error = ""; live.sent = null;
+    liveSync(true);
+  } else if (status === "connecting" || status === "retrying") {
+    live.status = status;
+  } else if (status === "failed") {
+    live.conn = null;
+    // The code is held by another device (or a server that forgot us): open a new room once.
+    if (info.code === "taken" && !live.room?.fresh) { connectLive({ server: live.room.server, code: newRoomCode(), key: newHostKey() }, { fresh: true }); return; }
+    live.status = "failed";
+    live.error = info.code === "replaced" ? "This table is now hosted from another window or device." : info.message || "The live table stopped.";
+    toast(live.error, { kind: "warn" });
+  } else if (status === "closed") {
+    live.status = "off";
+  }
+  render();
+}
+
+function liveMessage(msg) {
+  switch (msg.t) {
+    case "welcome": live.peers = cleanPeers(msg.peers); break;
+    case "peers": live.peers = cleanPeers(msg.list); break;
+    case "say": remoteSay(msg); return;
+    case "roll": remoteRoll(msg); return;
+    case "error": console.warn("Live table:", cleanLine(msg.message, 200)); return;
+    default: return;
+  }
+  render();
+}
+
+function cleanPeers(list) {
+  return (Array.isArray(list) ? list : []).filter(p => p && p.role === "viewer" && typeof p.id === "string").slice(0, 60)
+    .map(p => ({ id: p.id.slice(0, 64), name: cleanLine(p.name, 24) || "Guest", seat: typeof p.seat === "string" && /^P\d{1,2}$/.test(p.seat) ? p.seat : null }));
+}
+
+/** Who a remote message is from: the seat's player when they claimed one, else their display name. */
+function remoteSpeaker(msg) {
+  const seat = typeof msg.seat === "string" && game?.players.some(p => p.id === msg.seat) ? msg.seat : null;
+  return { seat, name: seat ? E.nameOf(game, seat) : cleanLine(msg.name, 24) || "Guest" };
+}
+
+function notify(peerId, text) {
+  if (typeof peerId === "string") live.conn?.send({ t: "direct", to: peerId, body: { t: "notice", text } });
+}
+
+function remoteSay(msg) {
+  const text = cleanLine(msg.text, 400);
+  if (!text) return;
+  const { name } = remoteSpeaker(msg);
+  if (msg.clerk) {
+    if (!game) { notify(msg.from, "The clerk is available once the game starts."); return; }
+    clerkSend(text, { by: name, remote: true });
+    return;
+  }
+  if (msg.live) {
+    // A remote player's live microphone: part of the table talk while this device listens.
+    if (table.token) heardLine({ text, speaker: name, source: "remote" });
+    return;
+  }
+  liveEvent("say", { name, text });
+  table.caption = { speaker: name, text, source: "remote", at: Date.now() };
+  clearTimeout(table.captionTimer);
+  table.captionTimer = setTimeout(() => { table.caption = null; renderHeard(); }, 9000);
+  renderHeard();
+  sound("tap");
+}
+
+/** A remote player taps Roll: the dice are rolled here, on the host, for their own turn only. */
+function remoteRoll(msg) {
+  const { seat, name } = remoteSpeaker(msg);
+  if (!game || game.ended) { notify(msg.from, "No game is running."); return; }
+  if (prefs.liveRoll === false) { notify(msg.from, "At this table the host rolls the dice."); return; }
+  const p = E.currentPlayer(game), t = game.turn;
+  if (seat !== p.id) { notify(msg.from, `It's ${p.name}'s turn.`); return; }
+  if (!t.canRoll || (t.landing && !t.landing.done)) { notify(msg.from, "Settle the current square first."); return; }
+  const [a, b] = E.rollTwoDice();
+  ui.rollFx = true; ui.realDice = null;
+  run(`roll (${name}, remote)`, g => E.rollDice(g, a, b), { fx: "dice", close: false });
+  ui.rollFx = false;
+}
+
+function liveEvent(kind, data) {
+  if (live.status === "live") live.conn?.send({ t: "event", kind, at: Date.now(), ...data });
+}
+
+function liveView() {
+  const sh = ui.sheet;
+  return {
+    tab: game ? ui.tab : "setup",
+    sheet: sh && ["property", "player", "stock"].includes(sh.type) && sh.id ? { type: sh.type, id: String(sh.id) } : null,
+    listening: Boolean(table.token),
+    thinking: Boolean(ui.clerk.thinking)
+  };
+}
+
+/** Send the game to the room when it (or what the host is looking at) changed: at most four times a second. */
+function liveSync(force = false) {
+  if (live.status !== "live" || !live.conn?.connected) return;
+  const key = JSON.stringify([liveView(), prefs.liveRoll !== false, prefs.liveTalk !== false]);
+  if (!force && live.sent?.game === game && live.sent.key === key) return;
+  if (live.timer) return; // a send is already scheduled and will read the latest state
+  live.timer = setTimeout(() => {
+    live.timer = null;
+    if (live.status !== "live" || !live.conn?.connected) return;
+    const view = liveView();
+    live.sent = { game, key: JSON.stringify([view, prefs.liveRoll !== false, prefs.liveTalk !== false]) };
+    live.lastSent = Date.now();
+    const text = stateMessage(game, { v: VERSION, at: live.lastSent, view, settings: { roll: prefs.liveRoll !== false, talk: prefs.liveTalk !== false } });
+    if (text) live.conn.send(text); else console.warn("Live table: the game is too large to share.");
+  }, force ? 0 : Math.max(0, 250 - (Date.now() - live.lastSent)));
+}
+
+function endLive() {
+  const conn = live.conn;
+  live.conn = null;
+  if (conn?.connected) conn.send({ t: "end" });
+  conn?.close();
+  clearTimeout(live.timer); live.timer = null;
+  prefs.live = null; savePrefs(prefs);
+  Object.assign(live, { status: "off", error: "", room: null, link: "", peers: [], sent: null });
+  render();
+}
+
+function liveInfo() {
+  return { status: live.status, error: live.error, code: live.room?.code || "", link: live.link, peers: live.peers, server: liveServer(), native: isNative(), hasDefault: Boolean(DEFAULT_LIVE_SERVER) };
+}
+
+function tableInfo() {
+  const settings = AI.aiSettings();
+  return {
+    listening: Boolean(table.token), state: listenState(), engine: table.engine, lines: table.lines.slice(-4), samples: table.samples.map(x => x.name),
+    recording: table.recording, spend: AI.listeningSpend(), budget: settings.listenBudget, available: Boolean(pickEngine(settings.listenEngine)), engines: listenEngines()
+  };
 }
 
 /* ------------------------------------------------------------------ helpers ------------------------------------------------------------------ */
@@ -326,7 +767,7 @@ const actions = {
     }
   },
   "confirm-new": () => confirmSheet("Start a new game?", "The current game will be closed. Export it first if you want to keep the record.", "new-game", { confirm: "New game", danger: true }),
-  "new-game": () => { game = null; undo = []; persist(); resetTable(); ui.setup = freshSetup(); ui.sheet = null; ui.tab = "play"; keepAwake(false); render(); },
+  "new-game": () => { stopTableListening(); game = null; undo = []; persist(); resetTable(); ui.setup = freshSetup(); ui.sheet = null; ui.tab = "play"; keepAwake(false); render(); },
   "confirm-end": () => confirmSheet("End the game now?", "The highest net worth wins. You can still review the board afterwards.", "end-game", { confirm: "End game" }),
   "end-game": () => run("end game", g => E.endGame(g), { fx: "jackpot" }),
   "review-ended": () => { ui.reviewEnded = true; render(); },
@@ -415,6 +856,7 @@ const actions = {
 
   // board and log
   "board-filter": d => { ui.boardFilter = d.id; render(); },
+  "board-mode": d => { ui.boardMode = d.id; render(); },
   "log-tab": d => { ui.logTab = d.id; render(); },
   "add-note": () => { const text = val("note-text"); if (run("note", g => E.addNote(g, text))) toast("Note added."); },
   appeal: d => run(`appeal ${d.outcome}`, g => E.appealRuling(g, d.id, d.outcome)),
@@ -423,23 +865,40 @@ const actions = {
   "clerk-example": d => { ui.clerk.draft = d.text; render(); document.querySelector('[name="clerk-text"]')?.focus(); },
   "toggle-action": d => { const m = ui.clerk.messages[Number(d.msg)]; m.selected[Number(d.k)] = !m.selected[Number(d.k)]; render(); },
   "clerk-dismiss": d => { const m = ui.clerk.messages[Number(d.msg)]; m.actions = []; m.text = m.text || "Dismissed."; render(); },
-  "clerk-apply": d => {
-    const m = ui.clerk.messages[Number(d.msg)];
-    const chosen = m.actions.filter((_, k) => m.selected[k]);
-    if (!chosen.length) return;
-    try {
-      const next = C.applyActions(game, chosen);
-      commit(next, `clerk: ${C.describeAction(game, chosen[0])}${chosen.length > 1 ? ` (+${chosen.length - 1} more)` : ""}`);
-      m.applied = true; m.error = "";
-      sound("cash"); haptic("success");
-    } catch (error) {
-      m.error = error.message;
-      sound("error"); haptic("error");
-    }
-    render();
-  },
+  "clerk-apply": d => { applyClerk(Number(d.msg)); },
   "clerk-record": d => { const m = ui.clerk.messages[Number(d.msg)]; if (run("ruling", g => E.recordRuling(g, m.ruling), { close: false, fx: "stamp" })) { m.recorded = true; render(); } },
   "clerk-mic": () => toggleVoice(),
+
+  // listening to the table
+  "heard-apply": d => applyHeard(d.id),
+  "heard-dismiss": d => { ui.heard = ui.heard.filter(h => h.id !== Number(d.id)); refreshHeard(); },
+  "listen-toggle": () => (table.token ? stopTableListening() : startTableListening()),
+  "toggle-voices": () => { ui.voicesOpen = !ui.voicesOpen; },
+  "voice-sample": d => recordVoiceSample(d.id),
+  "voice-clear": () => { table.samples = []; render(); },
+  "stop-speaking": () => stopSpeaking(),
+
+  // live table
+  "live-start": () => goLive(),
+  "live-end": () => confirmSheet("End the live table?", "Everyone watching is disconnected and the link stops working. You can go live again with a new link.", "live-end-confirm", { confirm: "End it", danger: true }),
+  "live-end-confirm": () => { ui.sheet = null; endLive(); toast("The live table has ended."); },
+  "live-retry": () => { if (prefs.live) connectLive(prefs.live); else goLive(); },
+  "live-copy": async () => { toast((await copyText(live.link)) ? "Link copied." : "Could not copy: select the link and copy it.", { kind: "info" }); },
+  "live-share": async () => {
+    const how = await shareLink("Join our Boardroom Chaos table", `Watch the game live (code ${live.room?.code || ""}):`, live.link);
+    if (how === "copied") toast("Link copied."); else if (how === "failed") toast("Could not share: select the link and copy it.", { kind: "warn" });
+  },
+  "live-kick": d => { live.conn?.send({ t: "kick", id: d.id }); toast("Removed from the live table."); },
+  "live-server-save": () => {
+    const text = String(val("live-server") || "").trim();
+    try {
+      prefs.liveServer = text ? normalizeServer(text) : "";
+      savePrefs(prefs);
+      if (ui.sheet?.draft) ui.sheet.draft["live-server"] = prefs.liveServer;
+      toast(text ? `Live server set to ${prefs.liveServer}.` : "Live server reset to the default.");
+      render();
+    } catch (error) { toast(error.message, { kind: "warn" }); }
+  },
 
   // settings
   "ai-save-key": async () => {
@@ -465,8 +924,16 @@ const actions = {
 const changes = {
   "ai-remember": el => AI.saveAiSettings({ rememberKey: el.checked }),
   "ai-model": el => AI.saveAiSettings({ model: el.value }),
+  "ai-monitor-model": el => AI.saveAiSettings({ monitorModel: el.value }),
   "ai-voice": el => AI.saveAiSettings({ voice: el.value }),
+  "ai-listen-engine": el => AI.saveAiSettings({ listenEngine: el.value }),
+  "ai-listen-budget": el => AI.saveAiSettings({ listenBudget: Number(el.value) }),
   "ai-headlines": el => AI.saveAiSettings({ headlines: el.checked }),
+  "pref-speakClerk": el => { prefs.speakClerk = ["voice", "always", "off"].includes(el.value) ? el.value : "voice"; },
+  "pref-announce": el => { prefs.announce = el.checked; if (el.checked) say("I'll announce rolls, purchases and rent."); },
+  "pref-liveRoll": el => { prefs.liveRoll = el.checked; },
+  "pref-liveTalk": el => { prefs.liveTalk = el.checked; },
+  "listen-switch": el => (el.checked ? startTableListening() : stopTableListening()),
   "pref-sound": el => { prefs.sound = el.checked; },
   "pref-haptics": el => { prefs.haptics = el.checked; },
   "pref-keepAwake": el => { prefs.keepAwake = el.checked; keepAwake(el.checked && game && !game.ended); }
@@ -525,11 +992,12 @@ document.addEventListener("submit", event => {
   const form = event.target;
   if (form.dataset.form !== "clerk") return;
   event.preventDefault();
-  clerkSend(form.querySelector("textarea").value);
+  clerkSend(form.querySelector("textarea").value, { typed: true });
 });
 
 document.addEventListener("keydown", event => {
-  if (event.key === "Enter" && !event.shiftKey && event.target.name === "clerk-text") { event.preventDefault(); clerkSend(event.target.value); }
+  if (event.key === "Enter" && !event.shiftKey && event.target.name === "clerk-text") { event.preventDefault(); clerkSend(event.target.value, { typed: true }); }
+  if (event.key === "Enter" && event.target.name === "live-server") { event.preventDefault(); actions[live.status === "off" || live.status === "failed" ? "live-start" : "live-server-save"](); }
   if (event.key === "Enter" && event.target.name === "new-name") { event.preventDefault(); actions["add-player"](); }
   if (event.key === "Escape" && ui.sheet) { ui.sheet = null; render(); }
   if ((event.ctrlKey || event.metaKey) && event.key === "z" && !/INPUT|TEXTAREA/.test(event.target.tagName)) { event.preventDefault(); doUndo(); }
@@ -556,16 +1024,23 @@ function topBar() {
   return `<div class="brand">${icon("coins")}<div><b>${game ? esc(game.name) : "Boardroom Chaos"}</b>${game ? `<small>Round ${game.round}${game.ended ? " · final" : ""}</small>` : ""}</div></div>
     <div class="top-actions">
       ${game ? `<button type="button" class="btn icon ghost" data-act="undo" aria-label="Undo${last ? `: ${esc(last.label)}` : ""}" title="${last ? `Undo ${esc(last.label)}` : "Nothing to undo"}"${last ? "" : " disabled"}>${icon("undo")}</button>` : ""}
-      ${game && !game.ended ? `<button type="button" class="btn icon ghost clerk-btn" data-act="open-sheet" data-sheet="clerk" aria-label="Ask the clerk">${icon("spark")}</button>` : ""}
+      ${game && !game.ended ? `<button type="button" class="btn icon ghost clerk-btn" data-listen="${listenState()}" data-act="open-sheet" data-sheet="clerk" aria-label="Ask the clerk${table.token ? " (listening to the table)" : ""}">${icon("spark")}</button>` : ""}
+      ${liveButton()}
       <button type="button" class="btn icon ghost" data-act="open-sheet" data-sheet="settings" aria-label="Settings">${icon("gear")}</button>
     </div>`;
+}
+
+function liveButton() {
+  const on = live.status !== "off";
+  const label = on ? `Live table: ${live.status === "live" ? `${live.peers.length} watching` : live.status}` : "Go live";
+  return `<button type="button" class="btn icon ghost live-btn${on ? ` live-on ${live.status}` : ""}" data-act="open-sheet" data-sheet="live" aria-label="${esc(label)}" title="${esc(label)}">${icon("live")}${on ? `<b class="live-count">${live.status === "live" ? live.peers.length : "!"}</b>` : ""}</button>`;
 }
 
 function tabBar() {
   if (!game || (game.ended && !ui.reviewEnded)) return "";
   const open = game.filings.filter(f => f.status === "awaiting_signatures" || f.status === "stalled").length;
   const alerts = E.openDues(game).length + game.reviews.filter(r => r.status === "auction_due").length;
-  const tabs = [["play", "dice", "Play", alerts], ["deals", "deals", "Deals", open], ["market", "market", "Market", 0], ["board", "board", "Deeds", 0], ["log", "log", "Record", 0]];
+  const tabs = [["play", "dice", "Play", alerts], ["deals", "deals", "Deals", open], ["market", "market", "Market", 0], ["board", "board", "Board", 0], ["log", "log", "Record", 0]];
   return tabs.map(([id, ic, label, badge]) => `<button type="button" class="${ui.tab === id ? "on" : ""}" data-act="tab" data-id="${id}" aria-label="${label}">${icon(ic)}<span>${label}</span>${badge ? `<b class="badge">${badge}</b>` : ""}</button>`).join("");
 }
 
@@ -580,6 +1055,13 @@ function mainView() {
     default: return game.ended ? `<div class="card ended-banner">${icon("trophy")} The game is over. ${`<button type="button" class="btn sm" data-act="tab" data-id="market">Standings</button>`}</div>` : playView(game, ui);
   }
 }
+
+function renderHeard() {
+  const box = $("heard");
+  if (box) box.innerHTML = heardTray(game, ui.heard, table.caption);
+}
+/** Heard proposals changed: the clerk shows them while it is open, the floating tray otherwise. */
+function refreshHeard() { if (ui.sheet?.type === "clerk") render(); else renderHeard(); }
 
 function renderToast() {
   const t = ui.toast;
@@ -610,10 +1092,13 @@ function render() {
   $("view").innerHTML = mainView();
   $("view").className = `view tab-${game ? ui.tab : "setup"}`;
   $("tabs").innerHTML = tabBar();
-  $("sheet").innerHTML = ui.sheet ? renderSheet(game, ui, { hasKey: AI.aiReady(), canVoice: canListen(AI.aiSettings().voice), prefs, version: VERSION }) : "";
+  $("sheet").innerHTML = ui.sheet ? renderSheet(game, ui, { hasKey: AI.aiReady(), canVoice: canListen(AI.aiSettings().voice) || Boolean(table.token), prefs, version: VERSION, live: liveInfo(), table: tableInfo(), canSpeak: canSpeak() }) : "";
   document.body.classList.toggle("sheet-open", Boolean(ui.sheet));
   document.body.classList.toggle("no-tabs", !tabBar());
   renderToast();
+  renderHeard();
+  paintListenState();
+  liveSync();
 
   const body = document.querySelector("#sheet .sheet-body");
   if (body && sheetScroll) body.scrollTop = sheetScroll;
@@ -635,9 +1120,13 @@ initNative({
     if (game && ui.tab !== "play") { ui.tab = "play"; render(); return true; }
     return false;
   },
-  onResume: () => game && keepAwake(prefs.keepAwake && !game.ended)
+  onResume: () => { if (game) keepAwake(prefs.keepAwake && !game.ended); live.conn?.wake(); }
 });
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && game) keepAwake(prefs.keepAwake && !game.ended); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (game) keepAwake(prefs.keepAwake && !game.ended);
+  live.conn?.wake(); // a phone browser may have dropped the socket while the tab was hidden
+});
 
 if (isNative()) $("import-file")?.removeAttribute("accept"); // Android's picker greys out .json files saved by other apps.
 if (!game && isNative()) loadNativeBackup().then(saved => { if (saved && !game) { game = saved; undo = []; persist(); afterCommit(); render(); } });
@@ -646,5 +1135,7 @@ if (!isNative() && "serviceWorker" in navigator && location.protocol.startsWith(
 }
 
 if (game) afterCommit();
+// A live table survives restarts: reconnect with the same code so viewers' links keep working.
+if (prefs.live && isRoomCode(prefs.live.code)) connectLive(prefs.live);
 render();
-globalThis.__boardroom = { get game() { return game; }, ui, VERSION };
+globalThis.__boardroom = { get game() { return game; }, ui, VERSION, get live() { return { ...liveInfo(), room: live.room }; }, hear: line => heardLine({ source: "table", ...line }) };

@@ -1,0 +1,19 @@
+# Hosted live tables: the web app plus a WebSocket relay, on Cloudflare Workers.
+#   cd relay && npx wrangler deploy
+# The deploy prints the address (https://boardroom-chaos.<your-subdomain>.workers.dev). Viewers
+# open that address with ?join=CODE; in the Android app, Settings → Live table → Live server.
+name = "boardroom-chaos"
+main = "worker.mjs"
+compatibility_date = "2026-11-01"
+
+[assets]
+directory = "../public"
+binding = "ASSETS"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]

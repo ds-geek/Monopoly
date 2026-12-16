@@ -86,6 +86,31 @@ export function initNative({ onBack, onResume }) {
   app?.addListener?.("resume", () => onResume?.());
 }
 
+/** Copy text to the clipboard (with a fallback for older WebViews). Resolves to true when it worked. */
+export async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* fall back */ }
+  const area = Object.assign(document.createElement("textarea"), { value: text, readOnly: true });
+  area.style.cssText = "position:fixed;opacity:0;top:0";
+  document.body.append(area);
+  area.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { /* unsupported */ }
+  area.remove();
+  return ok;
+}
+
+/** Share a link through the system share sheet (app) or Web Share, else copy it. Resolves to "shared", "copied", "cancelled" or "failed". */
+export async function shareLink(title, text, url) {
+  const share = plugin("Share");
+  try {
+    if (isNative() && share) { await share.share({ title, text, url, dialogTitle: title }); return "shared"; }
+    if (navigator.share) { await navigator.share({ title, text, url }); return "shared"; }
+  } catch (error) {
+    if (/cancel|abort/i.test(`${error?.name || ""} ${error?.message || error}`)) return "cancelled";
+  }
+  return (await copyText(url)) ? "copied" : "failed";
+}
+
 /**
  * Save or share a text file. In the Android app the file is written to the app cache and handed
  * to the system share sheet (Drive, Files, messaging…), because a WebView ignores download links.
