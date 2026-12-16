@@ -18,8 +18,9 @@ npm run apk:release        # → android/app/build/outputs/apk/release/app-relea
 - installs the launcher icons (legacy, round and adaptive with a themed-icon layer) and a navy splash screen;
 - adds microphone permission plus speech-service visibility for voice, and haptics;
 - disables Android backup, so the OpenRouter key never leaves the device;
+- exports saved games through the system share sheet (Capacitor Filesystem + Share: Drive, Files, messaging…), because an Android WebView ignores download links; the import picker accepts any file type so `.json` files saved by other apps are not greyed out;
 - locks portrait and resizes the layout for the keyboard;
-- sets `versionName` from `package.json` and `versionCode` from `BC_VERSION_CODE` (CI uses 20000 + run number, so every build installs over the previous one);
+- sets `versionName` from `package.json` and `versionCode` from `BC_VERSION_CODE` (CI uses 20000 + run number, so every build is newer than the last; with stable signing, below, each one installs over the previous one);
 - signs release builds with your keystore when `BC_KEYSTORE` is set, otherwise with the debug key so the APK still installs.
 
 ### Stable signing (recommended)

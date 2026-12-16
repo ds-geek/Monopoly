@@ -1,6 +1,6 @@
 {
   "name": "boardroom-chaos",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "Monopoly companion: bank, stock exchange, regulator and AI clerk for a real-board game. Vanilla JS, no build step.",

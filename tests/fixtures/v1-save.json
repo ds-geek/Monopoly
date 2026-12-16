@@ -1,0 +1,1111 @@
+{
+  "schemaVersion": 4,
+  "rulebookVersion": "1.4.0",
+  "id": "game_mxpe63o8_tnaqlu",
+  "name": "Friday night",
+  "createdAt": "2026-12-16T00:28:00.920Z",
+  "updatedAt": "2026-12-16T00:28:00.932Z",
+  "round": 2,
+  "activePlayerIndex": 1,
+  "freeParkingPot": 0,
+  "bankSupply": {
+    "houses": 29,
+    "hotels": 12
+  },
+  "bank": {
+    "cash": 15780,
+    "initialCash": 14580,
+    "reserveFloor": 1000,
+    "emergencyCredit": 0,
+    "lending": {
+      "currentRatePercent": 9,
+      "baseRatePercent": 7,
+      "randomSpreadPercent": 2,
+      "lastUpdatedRound": 2,
+      "history": [
+        {
+          "round": 1,
+          "cash": 14580,
+          "liquidityRatio": 1,
+          "baseRatePercent": 8,
+          "randomSpreadPercent": 0,
+          "ratePercent": 8
+        },
+        {
+          "round": 2,
+          "cash": 15780,
+          "emergencyCredit": 0,
+          "liquidityRatio": 1.08,
+          "baseRatePercent": 7,
+          "randomSpreadPercent": 2,
+          "ratePercent": 9
+        }
+      ]
+    }
+  },
+  "settings": {
+    "freeParkingJackpot": true,
+    "judgeMode": "advisory",
+    "localAutosave": true,
+    "voiceReadback": true,
+    "voicePreferLocal": true,
+    "voiceLanguage": "en-US",
+    "legalFee": 25,
+    "mergerFee": 200,
+    "dealSettlementLagRounds": 2,
+    "stockDividendRate": 0.2,
+    "taxIntervalRounds": 5,
+    "bankLoanMaximum": 500,
+    "bankLoanMinimum": 50,
+    "bankLoanTermRounds": 3
+  },
+  "players": [
+    {
+      "id": "P1",
+      "name": "Alex",
+      "color": "#ef4444",
+      "cash": 750,
+      "jailFreeCards": 0,
+      "inJail": false,
+      "bankrupt": false,
+      "mergedInto": null,
+      "antitrustHalfRentUntilRound": 0,
+      "constructionFreezeUntilRound": 0,
+      "companyName": "Alex Holdings",
+      "ticker": "ALE1"
+    },
+    {
+      "id": "P2",
+      "name": "Sam",
+      "color": "#3b82f6",
+      "cash": 800,
+      "jailFreeCards": 0,
+      "inJail": false,
+      "bankrupt": false,
+      "mergedInto": null,
+      "antitrustHalfRentUntilRound": 0,
+      "constructionFreezeUntilRound": 0,
+      "companyName": "Sam Holdings",
+      "ticker": "SAM2"
+    },
+    {
+      "id": "P3",
+      "name": "Priya",
+      "color": "#22c55e",
+      "cash": 1230,
+      "jailFreeCards": 0,
+      "inJail": false,
+      "bankrupt": false,
+      "mergedInto": null,
+      "antitrustHalfRentUntilRound": 0,
+      "constructionFreezeUntilRound": 0,
+      "companyName": "Priya Holdings",
+      "ticker": "PRI3"
+    },
+    {
+      "id": "P4",
+      "name": "Jo",
+      "color": "#eab308",
+      "cash": 2020,
+      "jailFreeCards": 0,
+      "inJail": false,
+      "bankrupt": false,
+      "mergedInto": null,
+      "antitrustHalfRentUntilRound": 0,
+      "constructionFreezeUntilRound": 0,
+      "companyName": "Jo Holdings",
+      "ticker": "JO4"
+    }
+  ],
+  "market": {
+    "lastUpdatedRound": 2,
+    "stocks": [
+      {
+        "id": "STOCK_P1",
+        "companyId": "P1",
+        "name": "Alex Holdings",
+        "ticker": "ALE1",
+        "status": "active",
+        "mergedInto": null,
+        "price": 10,
+        "previousPrice": 10,
+        "lastChangePercent": 0,
+        "authorizedShares": 150,
+        "outstandingShares": 100,
+        "holdings": [
+          {
+            "entityId": "P1",
+            "shares": 100
+          }
+        ],
+        "history": [
+          {
+            "round": 1,
+            "price": 10,
+            "changePercent": 0
+          },
+          {
+            "round": 2,
+            "price": 10,
+            "changePercent": 0
+          }
+        ]
+      },
+      {
+        "id": "STOCK_P2",
+        "companyId": "P2",
+        "name": "Sam Holdings",
+        "ticker": "SAM2",
+        "status": "active",
+        "mergedInto": null,
+        "price": 10,
+        "previousPrice": 10,
+        "lastChangePercent": 0,
+        "authorizedShares": 150,
+        "outstandingShares": 100,
+        "holdings": [
+          {
+            "entityId": "P2",
+            "shares": 100
+          }
+        ],
+        "history": [
+          {
+            "round": 1,
+            "price": 10,
+            "changePercent": 0
+          },
+          {
+            "round": 2,
+            "price": 10,
+            "changePercent": 0
+          }
+        ]
+      },
+      {
+        "id": "STOCK_P3",
+        "companyId": "P3",
+        "name": "Priya Holdings",
+        "ticker": "PRI3",
+        "status": "active",
+        "mergedInto": null,
+        "price": 10,
+        "previousPrice": 10,
+        "lastChangePercent": 0,
+        "authorizedShares": 150,
+        "outstandingShares": 100,
+        "holdings": [
+          {
+            "entityId": "P3",
+            "shares": 100
+          }
+        ],
+        "history": [
+          {
+            "round": 1,
+            "price": 10,
+            "changePercent": 0
+          },
+          {
+            "round": 2,
+            "price": 10,
+            "changePercent": 0
+          }
+        ]
+      },
+      {
+        "id": "STOCK_P4",
+        "companyId": "P4",
+        "name": "Jo Holdings",
+        "ticker": "JO4",
+        "status": "active",
+        "mergedInto": null,
+        "price": 10,
+        "previousPrice": 10,
+        "lastChangePercent": 0,
+        "authorizedShares": 150,
+        "outstandingShares": 100,
+        "holdings": [
+          {
+            "entityId": "P4",
+            "shares": 100
+          }
+        ],
+        "history": [
+          {
+            "round": 1,
+            "price": 10,
+            "changePercent": 0
+          },
+          {
+            "round": 2,
+            "price": 10,
+            "changePercent": 0
+          }
+        ]
+      }
+    ]
+  },
+  "properties": [
+    {
+      "id": "mediterranean",
+      "name": "Mediterranean Avenue",
+      "type": "street",
+      "group": "Brown",
+      "price": 60,
+      "mortgage": 30,
+      "buildCost": 50,
+      "rents": [
+        2,
+        10,
+        30,
+        90,
+        160,
+        250
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "baltic",
+      "name": "Baltic Avenue",
+      "type": "street",
+      "group": "Brown",
+      "price": 60,
+      "mortgage": 30,
+      "buildCost": 50,
+      "rents": [
+        4,
+        20,
+        60,
+        180,
+        320,
+        450
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "reading-railroad",
+      "name": "Reading Railroad",
+      "type": "railroad",
+      "group": "Railroad",
+      "price": 200,
+      "mortgage": 100,
+      "ownerShares": [
+        {
+          "entityId": "P2",
+          "percent": 100
+        }
+      ],
+      "mortgaged": true,
+      "buildings": 0
+    },
+    {
+      "id": "oriental",
+      "name": "Oriental Avenue",
+      "type": "street",
+      "group": "Light Blue",
+      "price": 100,
+      "mortgage": 50,
+      "buildCost": 50,
+      "rents": [
+        6,
+        30,
+        90,
+        270,
+        400,
+        550
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "vermont",
+      "name": "Vermont Avenue",
+      "type": "street",
+      "group": "Light Blue",
+      "price": 100,
+      "mortgage": 50,
+      "buildCost": 50,
+      "rents": [
+        6,
+        30,
+        90,
+        270,
+        400,
+        550
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "connecticut",
+      "name": "Connecticut Avenue",
+      "type": "street",
+      "group": "Light Blue",
+      "price": 120,
+      "mortgage": 60,
+      "buildCost": 50,
+      "rents": [
+        8,
+        40,
+        100,
+        300,
+        450,
+        600
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "st-charles",
+      "name": "St. Charles Place",
+      "type": "street",
+      "group": "Pink",
+      "price": 140,
+      "mortgage": 70,
+      "buildCost": 100,
+      "rents": [
+        10,
+        50,
+        150,
+        450,
+        625,
+        750
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "electric-company",
+      "name": "Electric Company",
+      "type": "utility",
+      "group": "Utility",
+      "price": 150,
+      "mortgage": 75,
+      "ownerShares": [
+        {
+          "entityId": "P3",
+          "percent": 100
+        }
+      ],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "states",
+      "name": "States Avenue",
+      "type": "street",
+      "group": "Pink",
+      "price": 140,
+      "mortgage": 70,
+      "buildCost": 100,
+      "rents": [
+        10,
+        50,
+        150,
+        450,
+        625,
+        750
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "virginia",
+      "name": "Virginia Avenue",
+      "type": "street",
+      "group": "Pink",
+      "price": 160,
+      "mortgage": 80,
+      "buildCost": 100,
+      "rents": [
+        12,
+        60,
+        180,
+        500,
+        700,
+        900
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "pennsylvania-railroad",
+      "name": "Pennsylvania Railroad",
+      "type": "railroad",
+      "group": "Railroad",
+      "price": 200,
+      "mortgage": 100,
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "st-james",
+      "name": "St. James Place",
+      "type": "street",
+      "group": "Orange",
+      "price": 180,
+      "mortgage": 90,
+      "buildCost": 100,
+      "rents": [
+        14,
+        70,
+        200,
+        550,
+        750,
+        950
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "tennessee",
+      "name": "Tennessee Avenue",
+      "type": "street",
+      "group": "Orange",
+      "price": 180,
+      "mortgage": 90,
+      "buildCost": 100,
+      "rents": [
+        14,
+        70,
+        200,
+        550,
+        750,
+        950
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "new-york",
+      "name": "New York Avenue",
+      "type": "street",
+      "group": "Orange",
+      "price": 200,
+      "mortgage": 100,
+      "buildCost": 100,
+      "rents": [
+        16,
+        80,
+        220,
+        600,
+        800,
+        1000
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "bo-railroad",
+      "name": "B. & O. Railroad",
+      "type": "railroad",
+      "group": "Railroad",
+      "price": 200,
+      "mortgage": 100,
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "kentucky",
+      "name": "Kentucky Avenue",
+      "type": "street",
+      "group": "Red",
+      "price": 220,
+      "mortgage": 110,
+      "buildCost": 150,
+      "rents": [
+        18,
+        90,
+        250,
+        700,
+        875,
+        1050
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "indiana",
+      "name": "Indiana Avenue",
+      "type": "street",
+      "group": "Red",
+      "price": 220,
+      "mortgage": 110,
+      "buildCost": 150,
+      "rents": [
+        18,
+        90,
+        250,
+        700,
+        875,
+        1050
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "illinois",
+      "name": "Illinois Avenue",
+      "type": "street",
+      "group": "Red",
+      "price": 240,
+      "mortgage": 120,
+      "buildCost": 150,
+      "rents": [
+        20,
+        100,
+        300,
+        750,
+        925,
+        1100
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "atlantic",
+      "name": "Atlantic Avenue",
+      "type": "street",
+      "group": "Yellow",
+      "price": 260,
+      "mortgage": 130,
+      "buildCost": 150,
+      "rents": [
+        22,
+        110,
+        330,
+        800,
+        975,
+        1150
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "ventnor",
+      "name": "Ventnor Avenue",
+      "type": "street",
+      "group": "Yellow",
+      "price": 260,
+      "mortgage": 130,
+      "buildCost": 150,
+      "rents": [
+        22,
+        110,
+        330,
+        800,
+        975,
+        1150
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "water-works",
+      "name": "Water Works",
+      "type": "utility",
+      "group": "Utility",
+      "price": 150,
+      "mortgage": 75,
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "marvin-gardens",
+      "name": "Marvin Gardens",
+      "type": "street",
+      "group": "Yellow",
+      "price": 280,
+      "mortgage": 140,
+      "buildCost": 150,
+      "rents": [
+        24,
+        120,
+        360,
+        850,
+        1025,
+        1200
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "short-line",
+      "name": "Short Line",
+      "type": "railroad",
+      "group": "Railroad",
+      "price": 200,
+      "mortgage": 100,
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "pacific",
+      "name": "Pacific Avenue",
+      "type": "street",
+      "group": "Green",
+      "price": 300,
+      "mortgage": 150,
+      "buildCost": 200,
+      "rents": [
+        26,
+        130,
+        390,
+        900,
+        1100,
+        1275
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "north-carolina",
+      "name": "North Carolina Avenue",
+      "type": "street",
+      "group": "Green",
+      "price": 300,
+      "mortgage": 150,
+      "buildCost": 200,
+      "rents": [
+        26,
+        130,
+        390,
+        900,
+        1100,
+        1275
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "pennsylvania-avenue",
+      "name": "Pennsylvania Avenue",
+      "type": "street",
+      "group": "Green",
+      "price": 320,
+      "mortgage": 160,
+      "buildCost": 200,
+      "rents": [
+        28,
+        150,
+        450,
+        1000,
+        1200,
+        1400
+      ],
+      "ownerShares": [],
+      "mortgaged": false,
+      "buildings": 0
+    },
+    {
+      "id": "park-place",
+      "name": "Park Place",
+      "type": "street",
+      "group": "Dark Blue",
+      "price": 350,
+      "mortgage": 175,
+      "buildCost": 200,
+      "rents": [
+        35,
+        175,
+        500,
+        1100,
+        1300,
+        1500
+      ],
+      "ownerShares": [
+        {
+          "entityId": "P1",
+          "percent": 100
+        }
+      ],
+      "mortgaged": false,
+      "buildings": 1
+    },
+    {
+      "id": "boardwalk",
+      "name": "Boardwalk",
+      "type": "street",
+      "group": "Dark Blue",
+      "price": 400,
+      "mortgage": 200,
+      "buildCost": 200,
+      "rents": [
+        50,
+        200,
+        600,
+        1400,
+        1700,
+        2000
+      ],
+      "ownerShares": [
+        {
+          "entityId": "P1",
+          "percent": 100
+        }
+      ],
+      "mortgaged": false,
+      "buildings": 2
+    }
+  ],
+  "deals": [],
+  "contracts": [],
+  "loans": [
+    {
+      "id": "loan_mxpe63oh_jbodu6",
+      "lenderId": "BANK",
+      "borrowerId": "P4",
+      "principal": 200,
+      "ratePercent": 6,
+      "interestAmount": 12,
+      "balance": 212,
+      "createdRound": 1,
+      "dueRound": 4,
+      "status": "active",
+      "createdAt": "2026-12-16T00:28:00.929Z",
+      "delinquentAt": null,
+      "repaidAt": null
+    }
+  ],
+  "organizations": [],
+  "policies": [],
+  "mergers": [],
+  "antitrustReviews": [],
+  "taxBills": [],
+  "disputes": [],
+  "judgements": [],
+  "ledger": [
+    {
+      "id": "evt_mxpe63ok_hzud5y",
+      "at": "2026-12-16T00:28:00.932Z",
+      "round": 2,
+      "type": "turn_advanced",
+      "description": "Turn advanced.",
+      "actorIds": [],
+      "metadata": {}
+    },
+    {
+      "id": "evt_mxpe63oj_fqk4kh",
+      "at": "2026-12-16T00:28:00.931Z",
+      "round": 2,
+      "type": "bank_rate_update",
+      "description": "The bank lending rate reset for round 2.",
+      "actorIds": [],
+      "metadata": {
+        "round": 2,
+        "previousSpread": 0,
+        "randomSpreadPercent": 2
+      }
+    },
+    {
+      "id": "evt_mxpe63oi_womwjd",
+      "at": "2026-12-16T00:28:00.930Z",
+      "round": 2,
+      "type": "market_update",
+      "description": "Stock market prices moved for round 2.",
+      "actorIds": [],
+      "metadata": {
+        "round": 2
+      }
+    },
+    {
+      "id": "evt_mxpe63oi_l76ymj",
+      "at": "2026-12-16T00:28:00.930Z",
+      "round": 2,
+      "type": "turn_advanced",
+      "description": "Turn advanced.",
+      "actorIds": [],
+      "metadata": {}
+    },
+    {
+      "id": "evt_mxpe63oi_f1b3jz",
+      "at": "2026-12-16T00:28:00.930Z",
+      "round": 1,
+      "type": "turn_advanced",
+      "description": "Turn advanced.",
+      "actorIds": [],
+      "metadata": {}
+    },
+    {
+      "id": "evt_mxpe63oh_rr224b",
+      "at": "2026-12-16T00:28:00.929Z",
+      "round": 1,
+      "type": "turn_advanced",
+      "description": "Turn advanced.",
+      "actorIds": [],
+      "metadata": {}
+    },
+    {
+      "id": "evt_mxpe63oh_515nio",
+      "at": "2026-12-16T00:28:00.929Z",
+      "round": 1,
+      "type": "turn_advanced",
+      "description": "Turn advanced.",
+      "actorIds": [],
+      "metadata": {}
+    },
+    {
+      "id": "evt_mxpe63oh_8w56xp",
+      "at": "2026-12-16T00:28:00.929Z",
+      "round": 1,
+      "type": "bank_loan_issued",
+      "description": "Jo borrowed $200 from the bank at a locked 6% rate; $212 is due in round 4.",
+      "actorIds": [
+        "P4"
+      ],
+      "metadata": {
+        "loanId": "loan_mxpe63oh_jbodu6",
+        "borrowerId": "P4",
+        "principal": 200,
+        "ratePercent": 6,
+        "interestAmount": 12,
+        "balance": 212,
+        "dueRound": 4
+      }
+    },
+    {
+      "id": "evt_mxpe63og_exgqei",
+      "at": "2026-12-16T00:28:00.928Z",
+      "round": 1,
+      "type": "passed_go",
+      "description": "Jo passed GO and collected $200.",
+      "actorIds": [
+        "P4"
+      ],
+      "metadata": {
+        "playerId": "P4",
+        "amount": 200
+      }
+    },
+    {
+      "id": "evt_mxpe63og_deujry",
+      "at": "2026-12-16T00:28:00.928Z",
+      "round": 1,
+      "type": "cash_transfer",
+      "description": "Priya paid Jo $120 — side bet.",
+      "actorIds": [
+        "P3",
+        "P4"
+      ],
+      "metadata": {
+        "fromId": "P3",
+        "toId": "P4",
+        "amount": 120,
+        "memo": "side bet"
+      }
+    },
+    {
+      "id": "evt_mxpe63of_u2h56i",
+      "at": "2026-12-16T00:28:00.927Z",
+      "round": 1,
+      "type": "mortgage",
+      "description": "Reading Railroad was mortgaged.",
+      "actorIds": [
+        "P2"
+      ],
+      "metadata": {
+        "propertyId": "reading-railroad",
+        "mortgaged": true
+      }
+    },
+    {
+      "id": "evt_mxpe63of_di9xk8",
+      "at": "2026-12-16T00:28:00.927Z",
+      "round": 1,
+      "type": "rent_paid",
+      "description": "Sam paid $600 rent on Boardwalk; shareholder dividends were distributed automatically.",
+      "actorIds": [
+        "P2",
+        "P1"
+      ],
+      "metadata": {
+        "propertyId": "boardwalk",
+        "visitorId": "P2",
+        "diceTotal": 7,
+        "discountPercent": 0,
+        "baseRent": 600,
+        "total": 600,
+        "explanation": "2-house rent",
+        "antitrustReduced": false,
+        "adjustedDistributions": [
+          {
+            "entityId": "P1",
+            "baseAmount": 600,
+            "antitrustFactor": 1,
+            "amount": 600
+          }
+        ],
+        "dividendRate": 0.2,
+        "revenueAllocations": [
+          {
+            "entityId": "P1",
+            "amount": 480,
+            "kind": "retained_revenue"
+          },
+          {
+            "entityId": "P1",
+            "amount": 120,
+            "kind": "shareholder_dividend",
+            "companyId": "P1"
+          }
+        ]
+      }
+    },
+    {
+      "id": "evt_mxpe63oe_stv75p",
+      "at": "2026-12-16T00:28:00.926Z",
+      "round": 1,
+      "type": "buildings_changed",
+      "description": "Boardwalk changed from 1 to 2 house(s).",
+      "actorIds": [
+        "P1"
+      ],
+      "metadata": {
+        "propertyId": "boardwalk",
+        "previous": 1,
+        "buildings": 2,
+        "grossCost": 200
+      }
+    },
+    {
+      "id": "evt_mxpe63oe_edb442",
+      "at": "2026-12-16T00:28:00.926Z",
+      "round": 1,
+      "type": "buildings_changed",
+      "description": "Park Place changed from 0 to 1 house(s).",
+      "actorIds": [
+        "P1"
+      ],
+      "metadata": {
+        "propertyId": "park-place",
+        "previous": 0,
+        "buildings": 1,
+        "grossCost": 200
+      }
+    },
+    {
+      "id": "evt_mxpe63od_t3762w",
+      "at": "2026-12-16T00:28:00.925Z",
+      "round": 1,
+      "type": "buildings_changed",
+      "description": "Boardwalk changed from 0 to 1 house(s).",
+      "actorIds": [
+        "P1"
+      ],
+      "metadata": {
+        "propertyId": "boardwalk",
+        "previous": 0,
+        "buildings": 1,
+        "grossCost": 200
+      }
+    },
+    {
+      "id": "evt_mxpe63ob_31v0sg",
+      "at": "2026-12-16T00:28:00.923Z",
+      "round": 1,
+      "type": "property_purchase",
+      "description": "Priya purchased Electric Company from the bank for $150.",
+      "actorIds": [
+        "P3"
+      ],
+      "metadata": {
+        "playerId": "P3",
+        "propertyId": "electric-company",
+        "price": 150
+      }
+    },
+    {
+      "id": "evt_mxpe63ob_3bpc3p",
+      "at": "2026-12-16T00:28:00.923Z",
+      "round": 1,
+      "type": "property_purchase",
+      "description": "Sam purchased Reading Railroad from the bank for $200.",
+      "actorIds": [
+        "P2"
+      ],
+      "metadata": {
+        "playerId": "P2",
+        "propertyId": "reading-railroad",
+        "price": 200
+      }
+    },
+    {
+      "id": "evt_mxpe63ob_07xmyo",
+      "at": "2026-12-16T00:28:00.923Z",
+      "round": 1,
+      "type": "property_purchase",
+      "description": "Alex purchased Park Place from the bank for $350.",
+      "actorIds": [
+        "P1"
+      ],
+      "metadata": {
+        "playerId": "P1",
+        "propertyId": "park-place",
+        "price": 350
+      }
+    },
+    {
+      "id": "evt_mxpe63oa_p55boi",
+      "at": "2026-12-16T00:28:00.922Z",
+      "round": 1,
+      "type": "property_purchase",
+      "description": "Alex purchased Boardwalk from the bank for $400.",
+      "actorIds": [
+        "P1"
+      ],
+      "metadata": {
+        "playerId": "P1",
+        "propertyId": "boardwalk",
+        "price": 400
+      }
+    },
+    {
+      "id": "evt_mxpe63o9_dlkex9",
+      "at": "2026-12-16T00:28:00.921Z",
+      "round": 1,
+      "type": "game_created",
+      "description": "Four-company game created for Alex, Sam, Priya, Jo.",
+      "actorIds": [
+        "P1",
+        "P2",
+        "P3",
+        "P4"
+      ],
+      "metadata": {
+        "startingCash": 1500,
+        "bankInitialCash": 14580,
+        "bankInitialRatePercent": 8,
+        "legalFee": 25,
+        "mergerFee": 200,
+        "settlementLagRounds": 2
+      }
+    }
+  ],
+  "undoStack": []
+}

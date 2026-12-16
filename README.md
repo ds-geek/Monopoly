@@ -13,7 +13,7 @@ npm start            # http://localhost:8080 (Node 20+)
 
 Or open the APK from the latest [release](../../releases). Pass one phone or tablet around the table.
 
-1. **Setup**: 3–6 names, starting cash, regulator strictness, Free Parking jackpot on/off.
+1. **Setup**: 2 to 8 players (tap − / + or type names; blank rows play as “Player N”), starting cash, regulator strictness, Free Parking jackpot on/off. Someone arriving late joins mid-game with **Add player** (player strip or Settings): end of the turn order, starting cash from the bank, a freshly listed company.
 2. **Play tab**: tap **Roll dice** (or **Real dice** and tap the faces you rolled). The landing card offers what that square needs: *Buy / Auction*, *Pay rent* (amount pre-computed, antitrust and shared ownership included), *Pay tax*, a **card helper** for Chance and Community Chest, or *Collect jackpot*. Then **End turn**.
 3. **Needs attention** collects everything outstanding: bills, overdue loans, unsigned deals, forced auctions.
 4. **Undo** (top bar) reverts the last action. An end turn, with its settlements, market moves and taxes, is one step. Undo history survives an app restart.
@@ -63,10 +63,10 @@ server.js          zero-dependency static server
 
 ```bash
 npm run check        # syntax-check every module
-npm test             # engine + clerk unit tests
-npm run test:e2e     # plays a game in headless Chromium (needs: npm i --no-save playwright && npx playwright install chromium)
+npm test             # engine, clerk and AI-settings unit tests (tests/fixtures holds a real v1.5 save)
+npm run test:e2e     # plays games in headless Chromium, including a simulated Android bridge (needs: npm i --no-save playwright && npx playwright install chromium)
 ```
 
-Android: see [mobile/README.md](mobile/README.md). CI (`.github/workflows/build-and-release.yml`) runs the tests and builds the APK on every push. Pushing a `v*` tag publishes a GitHub Release.
+Android: see [mobile/README.md](mobile/README.md). CI (`.github/workflows/build-and-release.yml`) runs the tests and builds the APK on every push. Pushing a `v*` tag publishes a GitHub Release. Add a signing key to the repository secrets once ([Stable signing](mobile/README.md#stable-signing-recommended)) so every new APK installs as an update; without it each CI build is signed by a throwaway key and replacing the app means uninstalling first.
 
-Saves from v1.x can be imported (Settings → Import). Balances, deeds, stocks, the pot and buildings carry over; open deals do not.
+Saves from v1.x carry over: a game in progress on the same device is picked up on first launch (the original is kept under a backup key), and exported v1 files load through Settings → Import. Balances, deeds, stocks, loans, the pot and buildings carry over; open deals do not. An OpenRouter key saved in v1 carries over too.

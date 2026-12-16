@@ -65,3 +65,16 @@ test("descriptions and offline headlines read well", () => {
   assert.match(lines[0].text, /SAM.*4%/);
   assert.match(lines[1].text, /ALE.*12%/);
 });
+
+test("late arrivals can be added by voice or text", () => {
+  const s = game();
+  assert.deepEqual(parseLocal("Dana joins the game", s), [{ type: "add_player", name: "Dana" }]);
+  assert.deepEqual(parseLocal("add a new player called mary jane", s), [{ type: "add_player", name: "Mary Jane" }]);
+  assert.deepEqual(parseLocal("Sam pays Alex 20, then Kim wants to join", s), [{ type: "transfer", from: "P1", to: "P2", amount: 20, memo: "" }, { type: "add_player", name: "Kim" }]);
+  const joined = applyActions(s, parseLocal("Dana joins", s));
+  assert.equal(joined.players.at(-1).name, "Dana");
+  assert.equal(describeAction(s, { type: "add_player", name: "Dana" }), "Add Dana to the game with $1,500");
+  assert.throws(() => applyActions(joined, [{ type: "add_player", name: "dana" }]), /Step 1 .*different/);
+  assert.deepEqual(normalizeAction({ type: "add_player", name: "  Zoë the Magnificent Banker  " }), { type: "add_player", name: "Zoë the Magnificent " });
+  assert.equal(normalizeAction({ type: "file_contract", parties: ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"] }).parties.length, 8);
+});

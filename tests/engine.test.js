@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import * as E from "../public/js/engine.js";
 import { SQUARES, JAIL_INDEX } from "../public/js/board.js";
 
@@ -12,7 +13,8 @@ const endRound = (s, rng = seeded()) => { const round = s.round; while (s.round 
 const give = (s, id, ...props) => props.reduce((acc, p) => E.buyProperty(acc, id, p, 1), s);
 
 test("createGame validates the table", () => {
-  assert.throws(() => E.createGame(["A", "B"]), /three to six/);
+  assert.throws(() => E.createGame(["A"]), /2 to 8/);
+  assert.throws(() => E.createGame(["A", "B", "C", "D", "E", "F", "G", "H", "I"]), /2 to 8/);
   assert.throws(() => E.createGame(["A", "a", "B"]), /different/);
   const s = game({ startingCash: 2000 });
   assert.equal(s.players.length, 4);
@@ -46,8 +48,11 @@ test("rolling moves the token, pays GO salary, and opens the landing", () => {
 
 test("three doubles send the player to Jail; three failed jail rolls cost bail", () => {
   let s = game();
-  s = E.rollDice(s, 1, 1);
-  s = E.rollDice(s, 2, 2);
+  s = E.rollDice(s, 1, 1); // Community Chest
+  assert.throws(() => E.rollDice(s, 2, 2), error => error.code === "LANDING_OPEN" && /Settle Community Chest first/.test(error.message), "a doubles re-roll cannot skip the open square");
+  s = E.waiveLanding(s, "card read");
+  s = E.rollDice(s, 2, 2); // Oriental Avenue, unowned
+  s = E.waiveLanding(s, "passed");
   s = E.rollDice(s, 3, 3);
   const p = E.getPlayer(s, "P1");
   assert.equal(p.inJail, true);
@@ -246,4 +251,232 @@ test("card helper handles repairs, movement and jail", () => {
   s = E.moveTo(s, "P1", 22);
   s = E.applyCard(s, { type: "back_three" });
   assert.equal(SQUARES[E.getPlayer(s, "P1").position].id, "new-york");
+});
+
+/* ------------------------------------------------------------------ 2.1: table size ------------------------------------------------------------------ */
+
+test("two to eight players: colours, tickers and turn order work at both ends", () => {
+  let two = E.createGame(["Ann", "Ben"], { regulator: "off" });
+  two = E.endTurn(two);
+  assert.equal(two.turn.playerId, "P2");
+  two = E.endTurn(two);
+  assert.deepEqual([two.round, two.turn.playerId], [2, "P1"]);
+  const eight = E.createGame(["Ann", "Ben", "Cat", "Dan", "Eve", "Fay", "Gus", "Hal"]);
+  assert.equal(new Set(eight.players.map(p => p.color)).size, 8);
+  assert.equal(new Set(eight.players.map(p => p.ticker)).size, 8);
+  assert.throws(() => E.addPlayer(eight, "Ivy"), /at most 8 seats/);
+  assert.ok(E.validate(E.importGame(E.exportGame(eight))));
+});
+
+test("a late arrival joins at the end of the turn order with bank money and a new listing", () => {
+  let s = E.endTurn(game()); // Alex is up
+  const before = totalMoney(s);
+  s = E.addPlayer(s, "  Dana  ");
+  const dana = E.getPlayer(s, "P5");
+  assert.deepEqual([dana.name, dana.cash, dana.position, dana.out], ["Dana", 1500, 0, null]);
+  assert.equal(dana.color, E.PLAYER_COLORS[4]);
+  assert.deepEqual([s.stocks.P5.status, s.stocks.P5.holdings.P5, s.stocks.P5.price], ["listed", 100, 15]);
+  assert.equal(totalMoney(s), before, "the bank pays the newcomer");
+  assert.equal(s.turn.playerId, "P2", "joining does not disturb the turn");
+  assert.throws(() => E.addPlayer(s, "dana"), /different/);
+  assert.throws(() => E.addPlayer(s, "   "), /name/);
+  s = E.endTurn(E.endTurn(s));
+  assert.equal(s.turn.playerId, "P4");
+  s = E.endTurn(s);
+  assert.deepEqual([s.round, s.turn.playerId], [1, "P5"], "the newcomer plays this round");
+  s = E.endTurn(s);
+  assert.deepEqual([s.round, s.turn.playerId], [2, "P1"]);
+  assert.ok(E.validate(E.importGame(E.exportGame(s))));
+});
+
+/* ------------------------------------------------------------------ 2.1: review fixes ------------------------------------------------------------------ */
+
+test("filings add up repeated assets, so the same deed, shares or card cannot be promised twice", () => {
+  let s = give(game(), "P1", "boardwalk");
+  s = E.applyCard(s, { type: "jail_card" });
+  const file = gives => E.fileTrade(s, { proposerId: "P1", counterpartyId: "P2", gives: { P1: gives, P2: [] } });
+  assert.throws(() => file([{ type: "property", propertyId: "boardwalk", pct: 60 }, { type: "property", propertyId: "boardwalk", pct: 60 }]), /does not own 120%/);
+  assert.throws(() => file([{ type: "shares", companyId: "P1", shares: 60 }, { type: "shares", companyId: "P1", shares: 60 }]), /fewer than 120/);
+  assert.throws(() => file([{ type: "jail_card" }, { type: "jail_card" }]), /has 1 Get Out of Jail Free card/);
+  assert.throws(() => file([{ type: "property", propertyId: "toString" }]), /Unknown property/);
+  assert.equal(file([{ type: "property", propertyId: "boardwalk", pct: 50 }, { type: "jail_card" }]).filings.length, 1);
+});
+
+test("an asset-lock condition keeps the traded deed out of other filings until settlement", () => {
+  let s = give(game({ regulator: "classic" }), "P2", "boardwalk");
+  s = E.fileTrade(s, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 100 }], P2: [{ type: "property", propertyId: "boardwalk" }] } }, fixed(0.3));
+  const id = s.filings[0].id;
+  s = E.setCondition(s, id, { text: "Boardwalk is frozen until this closes.", mechanic: "asset_lock" });
+  assert.equal(s.filings[0].regulator.condition.mechanic, "asset_lock");
+  const rival = st => E.fileTrade(st, { proposerId: "P2", counterpartyId: "P3", gives: { P2: [{ type: "property", propertyId: "boardwalk" }], P3: [] } }, fixed(0.05));
+  assert.throws(() => rival(s), /locked by/);
+  s = E.withdrawFiling(s, id);
+  assert.equal(rival(s).filings[0].status, "awaiting_signatures", "withdrawing releases the lock");
+});
+
+test("conditions match the filing: a contract-free policy never gets a trade-only mechanic", () => {
+  let s = game({ regulator: "classic" });
+  s = E.filePolicy(s, { companyId: "P1", title: "Loyalty", terms: "Shareholders pay half rent." }, fixed(0.3));
+  const id = s.filings[0].id;
+  assert.deepEqual(E.conditionMechanics(s.filings[0]), ["extra_round", "disclosure", "supermajority"]);
+  s = E.setCondition(s, id, { text: "Free landing for the counterparty.", mechanic: "rent_relief" });
+  assert.equal(s.filings[0].regulator.condition.mechanic, "extra_round", "an impossible mechanic becomes a house condition");
+  assert.equal(s.filings[0].regulator.condition.source, "house");
+  for (let i = 0; i < 20; i += 1) assert.ok(E.conditionMechanics(s.filings[0]).includes(E.localCondition(seeded(i + 1), s.filings[0]).mechanic));
+});
+
+test("a rent-relief condition grants one rent-free landing after settlement", () => {
+  let s = give(game({ regulator: "classic" }), "P2", "boardwalk");
+  s = E.fileTrade(s, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 10 }], P2: [] } }, fixed(0.3));
+  const id = s.filings[0].id;
+  s = E.setCondition(s, id, { text: "Alex owes Sam one free night on the boardwalk.", mechanic: "rent_relief" });
+  s = E.signFiling(E.signFiling(s, id, "P1"), id, "P2");
+  s = endRound(endRound(s));
+  assert.equal(s.filings[0].status, "settled");
+  assert.equal(s.passes.length, 1);
+  assert.deepEqual([s.passes[0].holderId, s.passes[0].grantorId, s.passes[0].untilRound], ["P1", "P2", s.round + 3]);
+  assert.equal(s.turn.playerId, "P1");
+  s = E.moveTo(s, "P1", 39);
+  assert.equal(s.turn.landing.kind, "rent");
+  const [pass] = E.usablePasses(s, "P1", "boardwalk");
+  assert.ok(pass);
+  assert.equal(E.usablePasses(s, "P3", "boardwalk").length, 0, "only the holder can use it");
+  const before = cash(s, "P1");
+  s = E.payLandingRent(s, { passId: pass.id });
+  assert.equal(cash(s, "P1"), before);
+  assert.equal(s.turn.landing.outcome, "paid with a rent-free pass");
+  assert.equal(E.usablePasses(s, "P1", "boardwalk").length, 0, "a pass works once");
+  assert.throws(() => E.payRent(s, "P1", "boardwalk", 0, { passId: pass.id }), /cannot be used/);
+});
+
+test("a merger that leaves one company ends the game", () => {
+  let s = E.createGame(["Ann", "Ben"], { regulator: "off" });
+  s = E.fileMerger(s, { acquirerId: "P1", targetId: "P2" });
+  s = E.signFiling(s, s.filings[0].id, "P2");
+  s = endRound(endRound(s));
+  assert.equal(s.filings[0].status, "settled");
+  assert.equal(s.ended?.reason, "one company owns the board");
+  assert.equal(s.ended.winnerId, "P1");
+  assert.throws(() => E.endTurn(s), /game is over/);
+  assert.equal(E.addNote(s, "Good game.").ledger.at(-1).text, "Note: Good game.", "notes are still allowed");
+});
+
+test("a bankruptcy on the last seat starts the next round properly", () => {
+  let s = E.endTurn(E.endTurn(E.endTurn(game()))); // Jo is up
+  s = E.declareBankruptcy(s, "P4");
+  assert.deepEqual([s.round, s.turn.playerId], [2, "P1"]);
+  assert.equal(s.lastMoves?.round, 2, "the market moved for the new round");
+  assert.equal(s.bank.rateHistory.length, 2);
+  assert.match(s.ledger.at(-1).text, /Sam is up — round 2 begins/);
+});
+
+test("rolls, jackpots and jail only touch the player whose turn it is", () => {
+  let s = E.rollDice(game(), 1, 2); // Sam lands on Baltic
+  s = E.goToJail(s, "P3");
+  assert.equal(s.turn.landing.done, false, "jailing someone else leaves Sam's square open");
+  assert.throws(() => E.goToJail(s, "P3"), /already in Jail/);
+  s = E.transfer(s, "P2", E.POT, 50);
+  s = E.collectPot(s, "P2");
+  assert.equal(s.turn.landing.done, false);
+  assert.equal(s.pot, 0);
+});
+
+test("antitrust: penalties last a full round, forced sales fall back to a fine, and reviews close when a company leaves", () => {
+  const railroads = ["reading-railroad", "pennsylvania-railroad", "bo-railroad", "short-line"];
+  // Mid-round review (after Sam's turn): half rent through the next round.
+  let s = E.endTurn(give(game(), "P2", ...railroads), fixed(0.5));
+  assert.equal(s.reviews[0].outcome, "half_rent");
+  assert.equal(s.reviews[0].status, "closed");
+  assert.equal(E.getPlayer(s, "P2").halfRentUntil, 2);
+  assert.ok(s.ledger.some(e => /collects half rent through round 2/.test(e.text)));
+  // Review as a round begins: the current round is a full round.
+  let r = E.endTurn(E.endTurn(E.endTurn(game())));
+  r = E.endTurn(give(r, "P3", ...railroads), fixed(0.7));
+  assert.equal(r.round, 2);
+  assert.equal(E.getPlayer(r, "P3").freezeUntil, 2);
+  // Forced sale with nothing left to sell: a $150 fine instead of a stuck review.
+  let d = E.endTurn(give(game(), "P2", ...railroads), fixed(0.9));
+  assert.equal(d.reviews[0].status, "auction_due");
+  for (const id of railroads) d = E.setMortgage(d, id, true);
+  assert.deepEqual(E.divestOptions(d, d.reviews[0]), []);
+  assert.throws(() => E.completeDivestiture(d, d.reviews[0].id, "short-line", "P1", 100), /no longer qualifies/);
+  d = E.endTurn(d, fixed(0.9));
+  assert.equal(d.reviews[0].status, "fined");
+  assert.ok(d.dues.some(due => due.playerId === "P2" && due.amount === 150 && due.status === "due"));
+  // The company goes bankrupt before the auction: the review closes.
+  let b = E.endTurn(give(game(), "P2", ...railroads), fixed(0.9));
+  b = E.declareBankruptcy(b, "P2");
+  assert.equal(b.reviews[0].status, "void");
+  assert.equal(b.turn.playerId, "P3");
+});
+
+test("a company policy in force can be repealed; trade terms and contracts are marked", () => {
+  let s = game();
+  s = E.filePolicy(s, { companyId: "P1", title: "Loyalty", terms: "Shareholders pay half rent." });
+  const id = s.filings[0].id;
+  s = endRound(endRound(s));
+  assert.equal(s.filings[0].status, "active");
+  assert.throws(() => E.setContractStatus(s, id, "breached"), /repealed/);
+  s = E.setContractStatus(s, id, "void");
+  assert.equal(s.filings[0].status, "void");
+  assert.match(s.ledger.at(-1).text, /“Loyalty” repealed/);
+  s = E.fileContract(s, { parties: ["P1", "P2"], title: "Truce", terms: "No trades against each other." });
+  const contract = s.filings[0].id;
+  assert.ok(s.filings[0].signatures.P1, "the filer signs by filing");
+  s = E.signFiling(s, contract, "P2");
+  assert.equal(s.filings[0].status, "active");
+  s = E.setContractStatus(s, contract, "breached");
+  assert.equal(s.filings[0].status, "breached");
+});
+
+test("after the end only notes and rulings are recorded; undo reopens the game", () => {
+  const start = game();
+  let s = E.endGame(start);
+  assert.throws(() => E.transfer(s, "P1", "P2", 10), /game is over/);
+  assert.throws(() => E.addPlayer(s, "Late"), /game is over/);
+  s = E.recordRuling(s, { verdict: "Sam wins fair and square", summary: "Highest net worth." });
+  assert.equal(s.rulings.length, 1);
+  const reopened = E.restore(s, E.snapshot(start), "end game");
+  assert.equal(reopened.ended, null);
+  assert.equal(E.transfer(reopened, "P1", "P2", 10).players[1].cash, 1510);
+});
+
+test("headlines only attach to real companies", () => {
+  let s = E.addNews(game(), 1, [{ companyId: "P1", text: "SAM up" }, { companyId: "NOPE'<b>", text: "fake" }, { companyId: "P2", text: "" }]);
+  assert.deepEqual(s.news[0].items, [{ companyId: "P1", text: "SAM up" }]);
+  assert.deepEqual(E.addNews(s, 1, [{ companyId: "zzz", text: "x" }]).news, s.news, "nothing valid: nothing changes");
+  assert.ok(E.importGame(E.exportGame(s)));
+});
+
+/* ------------------------------------------------------------------ 2.1: saves ------------------------------------------------------------------ */
+
+test("imported saves are untrusted: markup outside free text and prototype keys are rejected", () => {
+  const s = E.transfer(game(), "P1", "P2", 5);
+  const tamper = fn => { const raw = JSON.parse(E.exportGame(s)); fn(raw); return JSON.stringify(raw); };
+  assert.throws(() => E.importGame(tamper(raw => { raw.players[0].color = 'red;"><img src=x onerror=alert(1)>'; })), /never has/);
+  assert.throws(() => E.importGame(tamper(raw => { raw.players[1].color = "red"; })), /colour/);
+  assert.throws(() => E.importGame(tamper(raw => { raw.filings.push({ id: '"><svg onload=alert(1)>', kind: "trade", status: "settled", parties: ["P1"] }); })), /never has/);
+  assert.throws(() => E.importGame(tamper(raw => { raw.players[0].cash = "1500"; })), /cash/);
+  assert.throws(() => E.importGame(tamper(raw => { raw.players[0].id = "P1x"; })), /player id/);
+  assert.throws(() => E.importGame(E.exportGame(s).replace('"players":', '"__proto__":{"polluted":1},"players":')), /field name/);
+  assert.equal({}.polluted, undefined);
+  const named = E.importGame(tamper(raw => { raw.players[0].name = "<b>Sam & Co</b>"; }));
+  assert.equal(named.players[0].name, "<b>Sam & Co</b>", "free text is kept as text (the UI escapes it)");
+});
+
+test("saves from 2.0 (schema 5) and 1.x carry over", () => {
+  const v5 = JSON.parse(E.exportGame(game()));
+  v5.schemaVersion = 5;
+  delete v5.passes;
+  const upgraded = E.importGame(JSON.stringify(v5));
+  assert.deepEqual(upgraded.passes, []);
+  assert.equal(upgraded.schemaVersion, E.SCHEMA_VERSION);
+  const v1 = E.importGame(readFileSync(new URL("./fixtures/v1-save.json", import.meta.url), "utf8"));
+  assert.deepEqual(v1.players.map(p => [p.name, p.cash]), [["Alex", 750], ["Sam", 800], ["Priya", 1230], ["Jo", 2020]]);
+  assert.deepEqual(v1.props.boardwalk, { owners: [{ id: "P1", pct: 100 }], mortgaged: false, buildings: 2 });
+  assert.deepEqual(v1.props["reading-railroad"], { owners: [{ id: "P2", pct: 100 }], mortgaged: true, buildings: 0 });
+  assert.deepEqual(v1.loans.map(l => [l.borrowerId, l.balance]), [["P4", 212]]);
+  assert.deepEqual([v1.round, v1.turn.playerId], [2, "P2"]);
+  const played = E.addPlayer(E.rollDice(v1, 3, 4), "Dana");
+  assert.ok(E.validate(E.importGame(E.exportGame(played))));
 });

@@ -126,6 +126,10 @@ input.w4 { width: 84px; flex: none; } input.w6 { width: 110px; flex: none; }
 .hero h1 { font-size: 1.9rem; letter-spacing: -.02em; }
 .hero p { color: var(--muted); max-width: 440px; margin: 8px auto; }
 .card h2 .muted { font-size: .85rem; font-weight: 500; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.stepper { display: inline-flex; align-items: center; border: 1px solid var(--line2); border-radius: 12px; background: var(--bg2); }
+.stepper b { min-width: 2.2ch; text-align: center; font-size: 1.15rem; font-variant-numeric: tabular-nums; }
+.stepper .btn.icon { border: 0; background: transparent; }
 .names { display: grid; gap: 8px; margin: 10px 0; }
 .name-row { display: flex; align-items: center; gap: 10px; }
 .radio-cards { display: grid; gap: 8px; margin-bottom: 8px; }
@@ -148,6 +152,8 @@ input.w4 { width: 84px; flex: none; } input.w6 { width: 110px; flex: none; }
 .pchip::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 4px; background: var(--c); }
 .pchip.current { border-color: var(--c); box-shadow: 0 0 0 1px var(--c), 0 6px 20px color-mix(in srgb, var(--c) 30%, transparent); }
 .pchip.out { opacity: .45; }
+.pchip.join { flex: 0 0 88px; align-items: center; justify-content: center; gap: 4px; border-style: dashed; background: transparent; color: var(--muted); }
+.pchip.join::before { display: none; }
 .pname { font-weight: 700; font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .pcash { font-size: 1.1rem; font-weight: 800; font-variant-numeric: tabular-nums; }
 .pworth { font-size: .72rem; color: var(--muted); }

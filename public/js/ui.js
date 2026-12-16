@@ -48,7 +48,9 @@ export function btn(label, action, data = {}, cls = "", extra = "") {
   return `<button type="button" class="btn ${cls}" data-act="${esc(action)}"${attrs}${extra}>${label}</button>`;
 }
 
-export const playerColor = (s, id) => s.players.find(p => p.id === id)?.color || "#64748b";
+/** Colours end up inside style attributes, so only a plain hex colour gets through. */
+export const safeColor = color => (/^#[0-9a-f]{6}$/i.test(String(color)) ? color : "#64748b");
+export const playerColor = (s, id) => safeColor(s.players.find(p => p.id === id)?.color);
 export const dot = (s, id, size = "") => `<span class="dot ${size}" style="--c:${playerColor(s, id)}"></span>`;
 export const who = (s, id) => E.nameOf(s, id);
 export const Who = (s, id) => { const n = E.nameOf(s, id); return n.charAt(0).toUpperCase() + n.slice(1); };

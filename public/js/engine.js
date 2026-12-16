@@ -8,8 +8,10 @@ import { RULEBOOK_VERSION } from "./rules.js";
 
 export const BANK = "BANK";
 export const POT = "POT";
-export const SCHEMA_VERSION = 5;
-export const PLAYER_COLORS = ["#ef4444", "#3b82f6", "#22c55e", "#eab308", "#a855f7", "#f97316"];
+export const SCHEMA_VERSION = 6;
+export const MIN_PLAYERS = 2;
+export const MAX_PLAYERS = 8;
+export const PLAYER_COLORS = Object.freeze(["#ef4444", "#3b82f6", "#22c55e", "#eab308", "#a855f7", "#f97316", "#06b6d4", "#f472b6"]);
 export const REGULATOR_MODES = Object.freeze({
   classic: { label: "Classic", approve: 0.10, conditional: 0.40, odds: "10% approved · 40% conditional · 50% rejected" },
   relaxed: { label: "Relaxed", approve: 0.30, conditional: 0.50, odds: "30% approved · 50% conditional · 20% rejected" },
@@ -19,10 +21,11 @@ export const CONDITION_MECHANICS = Object.freeze(["extra_round", "supermajority"
 export const LOCAL_CONDITIONS = Object.freeze([
   { text: "Settlement waits one extra round.", mechanic: "extra_round", value: 1 },
   { text: "Any required shareholder vote must exceed 60% of record-date shares.", mechanic: "supermajority", value: 60 },
-  { text: "The receiving company grants the other party one rent-free landing within three rounds of settlement.", mechanic: "rent_relief", value: null },
+  { text: "The counterparty grants the proposer one rent-free landing on its properties within three rounds of settlement.", mechanic: "rent_relief", value: null },
   { text: "The final terms are read aloud to the whole table before anyone signs.", mechanic: "disclosure", value: null },
   { text: "No property or stock named in this filing may be used in another filing until it settles.", mechanic: "asset_lock", value: null }
 ]);
+const PASS_ROUNDS = 3;
 
 const DEFAULT_SETTINGS = Object.freeze({
   startingCash: 1500,
@@ -70,8 +73,12 @@ function log(s, type, text, meta = {}) {
   if (s.ledger.length > LEDGER_LIMIT) s.ledger.splice(0, s.ledger.length - LEDGER_LIMIT);
 }
 
-/** Run one transaction on a copy of the state and validate the result. */
-export function act(state, mutator) {
+/**
+ * Run one transaction on a copy of the state and validate the result. Once the game is over only
+ * record-keeping (notes, rulings, headlines) is allowed; undo is the way back into play.
+ */
+export function act(state, mutator, { afterEnd = false } = {}) {
+  if (state.ended && !afterEnd) fail("The game is over. Undo the last step to keep playing.");
   const s = clone(state);
   mutator(s);
   s.updatedAt = nowIso();
@@ -86,7 +93,7 @@ export function snapshot(state) {
 }
 
 export function restore(current, snap, label = "last action") {
-  const s = clone(snap);
+  const s = upgrade(clone(snap));
   s.ledger = current.ledger.filter(entry => entry.seq <= snap.ledgerSeq);
   s.ledgerSeq = current.ledgerSeq;
   s.seq = Math.max(current.seq || 0, snap.seq || 0);
@@ -114,6 +121,7 @@ export function nameOf(s, id) {
 
 /** Deed data merged with its live ownership, mortgage, and building state. */
 export function prop(s, id) {
+  if (!Object.hasOwn(s.props, String(id))) fail("Property not found.");
   return { ...deed(id), ...s.props[id] };
 }
 export const props = s => DEEDS.map(d => prop(s, d.id));
@@ -206,32 +214,33 @@ function makeTicker(name, index, taken) {
   return ticker || `CO${index + 1}`;
 }
 
+const cleanName = name => String(name || "").replace(/\s+/g, " ").trim().slice(0, 20);
+const listingPrice = startingCash => clamp(Math.round(startingCash / STOCK.initialShares), STOCK.minPrice, STOCK.maxPrice);
+
+function makePlayer(id, name, color, ticker, cash) {
+  return { id, name, color, ticker, cash, position: 0, inJail: false, jailTries: 0, jailCards: 0, out: null, mergedInto: null, halfRentUntil: 0, freezeUntil: 0 };
+}
+
+function listStock(ticker, companyId, price) {
+  return {
+    ticker, status: "listed", price, prev: price, change: 0,
+    authorized: STOCK.authorizedShares, outstanding: STOCK.initialShares,
+    holdings: { [companyId]: STOCK.initialShares }, history: [price]
+  };
+}
+
 export function createGame(names, options = {}) {
-  const clean = names.map(n => String(n || "").trim().slice(0, 20)).filter(Boolean);
-  if (clean.length < 3 || clean.length > 6) fail("Boardroom Chaos needs three to six players.");
+  const clean = names.map(cleanName).filter(Boolean);
+  if (clean.length < MIN_PLAYERS || clean.length > MAX_PLAYERS) fail(`Boardroom Chaos needs ${MIN_PLAYERS} to ${MAX_PLAYERS} players.`);
   if (new Set(clean.map(n => n.toLowerCase())).size !== clean.length) fail("Player names must be different.");
   const settings = { ...DEFAULT_SETTINGS };
-  if (Number.isFinite(Number(options.startingCash)) && Number(options.startingCash) >= 500) settings.startingCash = whole(options.startingCash);
+  if (Number.isFinite(Number(options.startingCash)) && Number(options.startingCash) >= 500) settings.startingCash = Math.min(10000, whole(options.startingCash));
   if (REGULATOR_MODES[options.regulator]) settings.regulator = options.regulator;
   if (typeof options.freeParking === "boolean") settings.freeParking = options.freeParking;
 
   const tickers = new Set();
-  const players = clean.map((name, index) => ({
-    id: `P${index + 1}`,
-    name,
-    color: PLAYER_COLORS[index],
-    ticker: makeTicker(name, index, tickers),
-    cash: settings.startingCash,
-    position: 0,
-    inJail: false,
-    jailTries: 0,
-    jailCards: 0,
-    out: null,
-    mergedInto: null,
-    halfRentUntil: 0,
-    freezeUntil: 0
-  }));
-  const startPrice = clamp(Math.round(settings.startingCash / STOCK.initialShares), STOCK.minPrice, STOCK.maxPrice);
+  const players = clean.map((name, index) => makePlayer(`P${index + 1}`, name, PLAYER_COLORS[index], makeTicker(name, index, tickers), settings.startingCash));
+  const startPrice = listingPrice(settings.startingCash);
   const bankCash = Math.max(5000, BANK_RULES.totalCash - players.length * settings.startingCash);
   const s = {
     schemaVersion: SCHEMA_VERSION,
@@ -250,15 +259,12 @@ export function createGame(names, options = {}) {
     supply: { houses: 32, hotels: 12 },
     pot: 0,
     bank: { cash: bankCash, initialCash: bankCash, emergency: 0, spread: 0, rateHistory: [] },
-    stocks: Object.fromEntries(players.map(p => [p.id, {
-      ticker: p.ticker, status: "listed", price: startPrice, prev: startPrice, change: 0,
-      authorized: STOCK.authorizedShares, outstanding: STOCK.initialShares,
-      holdings: { [p.id]: STOCK.initialShares }, history: [startPrice]
-    }])),
+    stocks: Object.fromEntries(players.map(p => [p.id, listStock(p.ticker, p.id, startPrice)])),
     loans: [],
     filings: [],
     dues: [],
     reviews: [],
+    passes: [],
     rulings: [],
     news: [],
     ended: null,
@@ -268,6 +274,26 @@ export function createGame(names, options = {}) {
   log(s, "game_created", `New game for ${clean.join(", ")}. Everyone starts with ${money(settings.startingCash)}; regulator: ${REGULATOR_MODES[settings.regulator].label}.`);
   validate(s);
   return s;
+}
+
+/** A late arrival joins at the end of the turn order with starting cash from the bank and a fresh listing. */
+export function addPlayer(state, name) {
+  return act(state, s => {
+    const clean = cleanName(name);
+    if (!clean) fail("Enter the new player's name.");
+    if (s.players.length >= MAX_PLAYERS) fail(`A game has at most ${MAX_PLAYERS} seats, counting players who are out.`);
+    if (s.players.some(p => p.name.toLowerCase() === clean.toLowerCase())) fail("Player names must be different.");
+    let seat = s.players.length + 1;
+    while (s.players.some(p => p.id === `P${seat}`) || s.stocks[`P${seat}`]) seat += 1;
+    const id = `P${seat}`;
+    const color = PLAYER_COLORS.find(c => !s.players.some(p => p.color === c)) || PLAYER_COLORS[s.players.length % PLAYER_COLORS.length];
+    const ticker = makeTicker(clean, s.players.length, new Set(Object.values(s.stocks).map(st => st.ticker)));
+    s.players.push(makePlayer(id, clean, color, ticker, 0));
+    pay(s, BANK, id, s.settings.startingCash);
+    const price = listingPrice(s.settings.startingCash);
+    s.stocks[id] = listStock(ticker, id, price);
+    log(s, "player_joined", `${clean} joined the game with ${money(s.settings.startingCash)} from the bank and lists ${ticker} at ${sharePrice(price)}.`, { playerId: id });
+  });
 }
 
 function freshTurn(playerId) {
@@ -296,11 +322,11 @@ export function rentFor(s, id, diceTotal = 0) {
   return { total: multiplier * dice, note: `${multiplier}× dice (${dice})` };
 }
 
-/** What a specific visitor pays: their own share is excluded, antitrust halves an owner's cut. */
-export function rentQuote(s, visitorId, id, diceTotal = 0) {
+/** What a specific visitor pays: their own share and any exempt owners' shares are excluded, antitrust halves an owner's cut. */
+export function rentQuote(s, visitorId, id, diceTotal = 0, exempt = []) {
   const p = prop(s, id);
   const gross = rentFor(s, id, diceTotal);
-  const shares = ownersOf(p).filter(o => o.id !== visitorId).map(o => {
+  const shares = ownersOf(p).filter(o => o.id !== visitorId && !exempt.includes(o.id)).map(o => {
     const owner = s.players.find(pl => pl.id === o.id);
     const factor = owner && owner.halfRentUntil >= s.round ? 0.5 : 1;
     return { id: o.id, weight: o.pct * factor, factor };
@@ -320,18 +346,34 @@ function collectRevenue(s, companyId, amount) {
   }
 }
 
-function applyRent(s, visitorId, id, diceTotal) {
+function applyRent(s, visitorId, id, diceTotal, pass = null) {
   const visitor = getPlayer(s, visitorId);
-  const quote = rentQuote(s, visitorId, id, diceTotal);
-  if (!quote.total) { log(s, "rent", `${visitor.name} owes no rent on ${deed(id).name} (${quote.note}).`); return quote; }
+  if (!isActive(visitor)) fail(`${visitor.name} is not in the game.`);
+  const quote = rentQuote(s, visitorId, id, diceTotal, pass ? [pass.grantorId] : []);
+  const passNote = pass ? `, rent-free pass from ${nameOf(s, pass.grantorId)}` : "";
+  if (pass) { pass.used = true; pass.usedRound = s.round; }
+  if (!quote.total) { log(s, "rent", `${visitor.name} owes no rent on ${deed(id).name} (${quote.note}${passNote}).`, { visitorId, propertyId: id, total: 0 }); return quote; }
   debit(s, visitorId, quote.total);
   for (const split of quote.splits) if (split.amount) collectRevenue(s, split.id, split.amount);
-  log(s, "rent", `${visitor.name} paid ${money(quote.total)} rent on ${deed(id).name} (${quote.note}${quote.halved ? ", antitrust half rent" : ""}).`, { visitorId, propertyId: id, total: quote.total, splits: quote.splits });
+  log(s, "rent", `${visitor.name} paid ${money(quote.total)} rent on ${deed(id).name} (${quote.note}${quote.halved ? ", antitrust half rent" : ""}${passNote}).`, { visitorId, propertyId: id, total: quote.total, splits: quote.splits });
   return quote;
 }
 
-export function payRent(state, visitorId, id, diceTotal = 0) {
-  return act(state, s => applyRent(s, visitorId, id, diceTotal));
+/** Unused rent-free passes (from a rent-relief condition) the visitor could spend on this property. */
+export function usablePasses(s, visitorId, id) {
+  const owners = ownersOf(prop(s, id)).map(o => o.id);
+  return (s.passes || []).filter(pass => !pass.used && pass.holderId === visitorId && pass.untilRound >= s.round && owners.includes(pass.grantorId) && isActive(s.players.find(p => p.id === pass.grantorId)));
+}
+
+function takePass(s, visitorId, id, passId) {
+  if (!passId) return null;
+  const pass = usablePasses(s, visitorId, id).find(item => item.id === passId);
+  if (!pass) fail("That rent-free pass cannot be used here.");
+  return pass;
+}
+
+export function payRent(state, visitorId, id, diceTotal = 0, { passId = null } = {}) {
+  return act(state, s => applyRent(s, visitorId, id, diceTotal, takePass(s, visitorId, id, passId)));
 }
 
 /* ------------------------------------------------------------------ simple money actions ------------------------------------------------------------------ */
@@ -359,11 +401,12 @@ export function passGo(state, playerId) {
 export function collectPot(state, playerId) {
   return act(state, s => {
     const p = getPlayer(s, playerId);
+    if (!isActive(p)) fail(`${p.name} is not in the game.`);
     if (!s.settings.freeParking) fail("The Free Parking jackpot is off in this game.");
     if (s.pot <= 0) fail("The Free Parking pot is empty.");
     const amount = s.pot;
     pay(s, POT, p.id, amount);
-    resolveLanding(s, "collected", ["parking"]);
+    if (s.turn.playerId === p.id) resolveLanding(s, "collected", ["parking"]);
     log(s, "jackpot", `${p.name} hit the Free Parking jackpot: ${money(amount)}!`, { playerId, amount });
   });
 }
@@ -507,6 +550,8 @@ export function rollDice(state, a, b) {
     if (![d1, d2].every(d => d >= 1 && d <= 6)) fail("Each die shows 1 to 6.");
     const p = currentPlayer(s);
     if (!s.turn.canRoll) fail(`${p.name} has already rolled. End the turn first.`);
+    const open = s.turn.landing;
+    if (open && !open.done) fail(`Settle ${SQUARES[open.square].name} first (or skip it), then roll again.`, "LANDING_OPEN");
     const doubles = d1 === d2;
     s.turn.rolled = true;
     s.turn.dice = [d1, d2];
@@ -547,7 +592,7 @@ export function goToJail(state, playerId) {
   return act(state, s => {
     const p = getPlayer(s, playerId);
     if (!isActive(p)) fail(`${p.name} is not in the game.`);
-    resolveLanding(s, "jailed");
+    if (p.inJail) fail(`${p.name} is already in Jail.`);
     sendToJail(s, p, "sent by the table");
   });
 }
@@ -555,7 +600,7 @@ export function goToJail(state, playerId) {
 export function addNote(state, text) {
   const note = String(text || "").trim().slice(0, 500);
   if (!note) fail("The note is empty.");
-  return act(state, s => log(s, "note", `Note: ${note}`));
+  return act(state, s => log(s, "note", `Note: ${note}`), { afterEnd: true });
 }
 
 export function payBail(state, playerId) {
@@ -601,13 +646,14 @@ export function payLandingTax(state) {
   });
 }
 
-export function payLandingRent(state) {
+export function payLandingRent(state, { passId = null } = {}) {
   return act(state, s => {
     const landing = s.turn.landing;
     if (landing?.kind !== "rent" || landing.done) fail("No rent is waiting.");
     const p = currentPlayer(s);
-    applyRent(s, p.id, landing.propertyId, s.turn.dice ? s.turn.dice[0] + s.turn.dice[1] : 0);
-    resolveLanding(s, "paid", ["rent"]);
+    const pass = takePass(s, p.id, landing.propertyId, passId);
+    applyRent(s, p.id, landing.propertyId, s.turn.dice ? s.turn.dice[0] + s.turn.dice[1] : 0, pass);
+    resolveLanding(s, pass ? "paid with a rent-free pass" : "paid", ["rent"]);
   });
 }
 
@@ -757,31 +803,58 @@ export const ASSET_TYPES = Object.freeze(["cash", "property", "shares", "jail_ca
 function normalizeAsset(raw) {
   const type = raw?.type;
   if (type === "cash") return { type, amount: whole(raw.amount) };
-  if (type === "property") return { type, propertyId: String(raw.propertyId), pct: round2(raw.pct ?? 100) };
+  if (type === "property") {
+    const propertyId = String(raw.propertyId);
+    if (!DEEDS.some(d => d.id === propertyId)) fail("Unknown property in this filing.");
+    return { type, propertyId, pct: round2(raw.pct ?? 100) };
+  }
   if (type === "shares") return { type, companyId: String(raw.companyId), shares: whole(raw.shares), issue: Boolean(raw.issue) };
   if (type === "jail_card") return { type, qty: Math.max(1, whole(raw.qty ?? 1)) };
   fail("Unknown asset in this filing.");
 }
 
+/** The open filing (with an asset-lock condition) that already names this asset, if any. */
+function lockingFiling(s, asset) {
+  return s.filings.find(f => ["awaiting_signatures", "scheduled", "stalled"].includes(f.status) && f.regulator?.condition?.mechanic === "asset_lock"
+    && Object.values(f.gives || {}).flat().some(a => (asset.type === "property" && a.type === "property" && a.propertyId === asset.propertyId)
+      || (asset.type === "shares" && a.type === "shares" && a.companyId === asset.companyId)));
+}
+
+/** Check what one side promises, adding up repeats: listing the same deed or card twice cannot overcommit. */
 function checkAssets(s, giverId, assets) {
+  const deeds = {}, held = {}, issued = {};
+  let cards = 0;
   for (const a of assets) {
     if (a.type === "cash" && a.amount <= 0) fail("Cash in a filing must be positive.");
     if (a.type === "property") {
       const p = prop(s, a.propertyId);
-      if (!(a.pct > 0 && a.pct <= 100)) fail("A property share must be between 1% and 100%.");
-      if (ownedPct(p, giverId) + 0.001 < a.pct) fail(`${nameOf(s, giverId)} does not own ${a.pct}% of ${p.name}.`);
+      if (!(a.pct > 0 && a.pct <= 100)) fail("A property share must be more than 0% and at most 100%.");
       if (p.kind === "street" && groupHasBuildings(s, p.group)) fail(`Sell the buildings on the ${p.group} group before trading ${p.name}.`);
+      deeds[a.propertyId] = (deeds[a.propertyId] || 0) + a.pct;
     }
     if (a.type === "shares") {
       const stock = s.stocks[a.companyId];
       if (!stock || stock.status !== "listed") fail("That stock is not listed.");
       if (a.shares <= 0) fail("Share counts must be positive.");
       if (a.issue && a.companyId !== giverId) fail("Only the company itself can issue its new shares.");
-      if (a.issue && stock.outstanding + a.shares > stock.authorized) fail(`${stock.ticker} can issue only ${stock.authorized - stock.outstanding} more shares.`);
-      if (!a.issue && holding(s, a.companyId, giverId) < a.shares) fail(`${nameOf(s, giverId)} holds fewer than ${a.shares} ${stock.ticker} shares.`);
+      const bucket = a.issue ? issued : held;
+      bucket[a.companyId] = (bucket[a.companyId] || 0) + a.shares;
     }
-    if (a.type === "jail_card" && getPlayer(s, giverId).jailCards < a.qty) fail(`${nameOf(s, giverId)} has no Get Out of Jail Free card to give.`);
+    if (a.type === "jail_card") cards += a.qty;
+    const lock = (a.type === "property" || a.type === "shares") && lockingFiling(s, a);
+    if (lock) fail(`${a.type === "property" ? prop(s, a.propertyId).name : `${s.stocks[a.companyId].ticker} stock`} is locked by “${lock.title}” until it settles.`);
   }
+  for (const [id, pct] of Object.entries(deeds)) {
+    if (ownedPct(prop(s, id), giverId) + 0.001 < pct) fail(`${nameOf(s, giverId)} does not own ${round2(pct)}% of ${prop(s, id).name}.`);
+  }
+  for (const [id, shares] of Object.entries(held)) {
+    if (holding(s, id, giverId) < shares) fail(`${nameOf(s, giverId)} holds fewer than ${shares} ${s.stocks[id].ticker} shares.`);
+  }
+  for (const [id, shares] of Object.entries(issued)) {
+    const stock = s.stocks[id];
+    if (stock.outstanding + shares > stock.authorized) fail(`${stock.ticker} can issue only ${stock.authorized - stock.outstanding} more shares.`);
+  }
+  if (cards > getPlayer(s, giverId).jailCards) fail(`${nameOf(s, giverId)} has ${getPlayer(s, giverId).jailCards || "no"} Get Out of Jail Free card${getPlayer(s, giverId).jailCards === 1 ? "" : "s"} to give.`);
 }
 
 function voteBox(s, companyId) {
@@ -897,25 +970,41 @@ function findFiling(s, id) {
   return f;
 }
 
+/**
+ * The condition mechanics that change something for this filing: a higher vote threshold needs a
+ * vote, and rent relief and asset locks need two trading parties with named assets.
+ */
+export function conditionMechanics(f) {
+  const list = ["extra_round", "disclosure"];
+  if (Object.keys(f?.votes || {}).length) list.push("supermajority");
+  if (f?.kind === "trade") list.push("rent_relief", "asset_lock");
+  return list;
+}
+
 /** Regulator condition (written by the AI clerk, or a local fallback). Clears earlier signatures. */
 export function setCondition(state, filingId, condition) {
   return act(state, s => {
     const f = findFiling(s, filingId);
     if (f.status !== "awaiting_condition") fail("This filing is not waiting for a condition.");
-    const mechanic = CONDITION_MECHANICS.includes(condition?.mechanic) ? condition.mechanic : "disclosure";
-    const text = String(condition?.text || "").trim().slice(0, 400) || LOCAL_CONDITIONS.find(c => c.mechanic === mechanic).text;
-    f.regulator.condition = { text, mechanic, source: String(condition?.source || "local").slice(0, 60) };
+    const allowed = conditionMechanics(f);
+    // A mechanic that cannot apply to this filing is replaced by a house condition, so text and effect always match.
+    const usable = allowed.includes(condition?.mechanic) ? condition : { ...LOCAL_CONDITIONS.find(c => c.mechanic === allowed[0]), source: "house" };
+    const mechanic = usable.mechanic;
+    const text = String(usable.text || "").trim().slice(0, 400) || LOCAL_CONDITIONS.find(c => c.mechanic === mechanic).text;
+    f.regulator.condition = { text, mechanic, source: String(usable.source || "house").slice(0, 60) };
     if (mechanic === "extra_round") f.extraRounds = 1;
     if (mechanic === "supermajority") f.threshold = 60;
     f.signatures = {};
     for (const box of Object.values(f.votes)) box.ballots = {};
     f.status = "awaiting_signatures";
     log(s, "condition", `Condition on “${f.title}”: ${text}`, { filingId, mechanic });
-  });
+  }, { afterEnd: true });
 }
 
-export function localCondition(rng = Math.random) {
-  return { ...LOCAL_CONDITIONS[Math.floor(rng() * LOCAL_CONDITIONS.length)], source: "house" };
+export function localCondition(rng = Math.random, filing = null) {
+  const allowed = filing ? conditionMechanics(filing) : CONDITION_MECHANICS;
+  const pool = LOCAL_CONDITIONS.filter(c => allowed.includes(c.mechanic));
+  return { ...pool[Math.floor(clamp(Number(rng()), 0, 0.999999) * pool.length)], source: "house" };
 }
 
 function signInto(s, f, partyId) {
@@ -985,14 +1074,19 @@ export function withdrawFiling(state, filingId, partyId) {
   });
 }
 
+/** Mark binding terms: a contract (fulfilled, breached, void), a trade's written terms, or repeal (void) a policy in force. */
 export function setContractStatus(state, filingId, status) {
   return act(state, s => {
     const f = findFiling(s, filingId);
     if (!["active", "fulfilled", "breached", "void"].includes(status)) fail("Unknown contract status.");
-    if (!["active", "fulfilled", "breached", "void", "settled"].includes(f.status) || (f.kind !== "contract" && !f.terms)) fail("Only binding terms can be marked.");
+    const markable = f.kind === "contract" ? ["active", "fulfilled", "breached", "void"].includes(f.status)
+      : f.kind === "policy" ? f.status === "active" && status === "void"
+      : f.kind === "trade" && f.status === "settled" && Boolean(f.terms);
+    if (!markable) fail(f.kind === "policy" ? "Only a policy in force can be repealed." : "Only binding terms can be marked.");
     f.termsStatus = status;
-    if (f.kind === "contract") f.status = status;
-    log(s, "contract_status", `“${f.title}” marked ${status}.`, { filingId, status });
+    if (f.kind !== "trade") f.status = status;
+    const verb = f.kind === "policy" ? "repealed" : `marked ${status}`;
+    log(s, "contract_status", `“${f.title}” ${verb}.`, { filingId, status });
   });
 }
 
@@ -1008,6 +1102,7 @@ function trySettle(s, f) {
     tf.settledRound = trial.round;
     tf.note = "";
     if (tf.terms && tf.kind === "trade") tf.termsStatus = "active";
+    if (tf.kind === "trade" && tf.regulator?.condition?.mechanic === "rent_relief") grantPass(trial, tf);
     for (const key of Object.keys(s)) delete s[key];
     Object.assign(s, trial);
   } catch (error) {
@@ -1046,6 +1141,14 @@ function executeTrade(s, f) {
   log(s, "settled", `“${f.title}” settled.`, { filingId: f.id });
 }
 
+/** Rent relief: the counterparty owes the proposer one rent-free landing for the next few rounds. */
+function grantPass(s, f) {
+  const [holderId, grantorId] = f.parties;
+  const pass = { id: nextId(s, "pass"), holderId, grantorId, untilRound: s.round + PASS_ROUNDS, filingId: f.id, used: false, usedRound: null };
+  s.passes.push(pass);
+  log(s, "pass", `${nameOf(s, holderId)} holds a rent-free landing on ${nameOf(s, grantorId)}'s properties until round ${pass.untilRound}.`, { passId: pass.id });
+}
+
 function executeMerger(s, f) {
   const [acquirerId, targetId] = f.parties;
   const acquirer = getPlayer(s, acquirerId), target = getPlayer(s, targetId);
@@ -1082,8 +1185,10 @@ function executeMerger(s, f) {
   for (const other of s.filings) {
     if (other.id !== f.id && isOpenFiling(other) && other.parties.includes(targetId)) { other.status = "void"; other.note = "Void: a party merged away."; }
   }
+  closeReviews(s, targetId, `${target.name} merged into ${acquirer.name}`);
   target.out = "merged"; target.mergedInto = acquirerId; target.inJail = false;
   log(s, "merger", `${acquirer.name} absorbed ${target.name}. ${tStock.ticker} shares converted at ${f.ratio} ${aStock.ticker} each; ${target.name} no longer takes turns.`, { filingId: f.id });
+  if (activePlayers(s).length <= 1) finish(s, "one company owns the board");
 }
 
 /* ------------------------------------------------------------------ taxes, dues, antitrust ------------------------------------------------------------------ */
@@ -1137,20 +1242,46 @@ export function antitrustTriggers(s, companyId) {
   return [merged && "completed a merger", railroads === 4 && "owns all four railroads", groups >= 3 && "owns three colour groups"].filter(Boolean);
 }
 
-function antitrustSweep(s, rng) {
+/** A deed the company could be forced to auction: wholly its own, unmortgaged, with no buildings. */
+const divestible = (s, companyId, id) => soleOwner(prop(s, id), companyId) && !s.props[id].mortgaged && !s.props[id].buildings;
+
+/** The deeds an open forced-sale review can still use. */
+export function divestOptions(s, review) {
+  return (review.eligible || []).filter(id => divestible(s, review.companyId, id));
+}
+
+function closeReviews(s, companyId, why) {
+  for (const r of s.reviews) {
+    if (r.companyId === companyId && r.status === "auction_due") { r.status = "void"; r.note = why; }
+  }
+}
+
+/**
+ * Reviews run after every turn. A penalty lasts at least one full round: a review at the start of a
+ * round covers that round, one later in a round covers the rest of it and all of the next.
+ */
+function antitrustSweep(s, rng, roundStart) {
+  const until = roundStart ? s.round : s.round + 1;
+  for (const r of s.reviews.filter(item => item.status === "auction_due")) {
+    if (!isActive(s.players.find(p => p.id === r.companyId))) { r.status = "void"; continue; }
+    if (divestOptions(s, r).length) continue;
+    r.status = "fined";
+    s.dues.push({ id: nextId(s, "due"), kind: "fine", playerId: r.companyId, amount: 150, round: s.round, status: "due", label: "Antitrust fine (nothing left to divest)" });
+    log(s, "antitrust", `${nameOf(s, r.companyId)} no longer has an unimproved property to auction and was fined $150 instead.`, { reviewId: r.id });
+  }
   for (const p of activePlayers(s)) {
     if (s.reviews.some(r => r.companyId === p.id)) continue;
     const reasons = antitrustTriggers(s, p.id);
     if (!reasons.length) continue;
     const draw = clamp(Number(rng()), 0, 0.999999);
     const outcome = ["cleared", "fine", "half_rent", "freeze", "divest"][Math.floor(draw * 5)];
-    const review = { id: nextId(s, "AT"), companyId: p.id, round: s.round, reasons, outcome };
+    const review = { id: nextId(s, "AT"), companyId: p.id, round: s.round, reasons, outcome, status: "closed" };
     let text = `${p.name} was cleared`;
     if (outcome === "fine") { s.dues.push({ id: nextId(s, "due"), kind: "fine", playerId: p.id, amount: 200, round: s.round, status: "due", label: "Antitrust fine" }); text = `${p.name} was fined $200`; }
-    if (outcome === "half_rent") { p.halfRentUntil = s.round; text = `${p.name} collects half rent for round ${s.round}`; }
-    if (outcome === "freeze") { p.freezeUntil = s.round; text = `${p.name} cannot build during round ${s.round}`; }
+    if (outcome === "half_rent") { p.halfRentUntil = until; text = `${p.name} collects half rent through round ${until}`; }
+    if (outcome === "freeze") { p.freezeUntil = until; text = `${p.name} cannot build through round ${until}`; }
     if (outcome === "divest") {
-      const eligible = DEEDS.filter(d => soleOwner(prop(s, d.id), p.id) && !s.props[d.id].mortgaged && !s.props[d.id].buildings).map(d => d.id);
+      const eligible = DEEDS.filter(d => divestible(s, p.id, d.id)).map(d => d.id);
       if (eligible.length) { review.eligible = eligible; review.status = "auction_due"; text = `${p.name} must auction one unimproved property`; }
       else { s.dues.push({ id: nextId(s, "due"), kind: "fine", playerId: p.id, amount: 150, round: s.round, status: "due", label: "Antitrust fine (nothing to divest)" }); text = `${p.name} had nothing to divest and was fined $150`; }
     }
@@ -1165,10 +1296,11 @@ export function completeDivestiture(state, reviewId, propertyId, buyerId, price)
     if (!review || review.status !== "auction_due") fail("No forced sale is waiting.");
     if (!review.eligible.includes(propertyId)) fail("That property is not eligible.");
     if (buyerId === review.companyId) fail("The company cannot buy its own forced sale.");
+    if (!isActive(getPlayer(s, buyerId))) fail("The winner must be an active company.");
     const amount = whole(price);
     if (amount <= 0) fail("Enter the winning bid.");
     const p = prop(s, propertyId);
-    if (!soleOwner(p, review.companyId) || p.buildings || p.mortgaged) fail("That property no longer qualifies.");
+    if (!divestible(s, review.companyId, propertyId)) fail("That property no longer qualifies.");
     pay(s, buyerId, review.companyId, amount);
     setOwners(s, propertyId, [{ id: buyerId, pct: 100 }]);
     review.status = "done";
@@ -1194,38 +1326,55 @@ function onNewRound(s, rng) {
   }
 }
 
+/** Hand the turn to the next active seat. Wrapping past the first seat starts a new round. */
+function passTurn(s, rng) {
+  const order = s.players;
+  let index = order.findIndex(p => p.id === s.turn.playerId);
+  for (let step = 0; step < order.length; step += 1) {
+    index = (index + 1) % order.length;
+    if (index === 0) { s.round += 1; onNewRound(s, rng); }
+    if (isActive(order[index])) break;
+  }
+  s.turn = freshTurn(order[index].id);
+}
+
+function settleDue(s) {
+  const due = s.filings.filter(item => ["scheduled", "stalled"].includes(item.status) && item.settleRound <= s.round).map(item => item.id);
+  for (const id of due) {
+    if (s.ended) return;
+    const live = s.filings.find(item => item.id === id);
+    if (["scheduled", "stalled"].includes(live?.status)) trySettle(s, live);
+  }
+}
+
+/**
+ * Everything between two turns: the next seat, the round-start work when a round begins, due
+ * settlements, and antitrust reviews. A settlement can merge the next player away, so keep going
+ * until an active company is up (or the game is over).
+ */
+function advanceTurn(s, rng) {
+  const before = s.round;
+  for (let guard = 0; guard <= s.players.length; guard += 1) {
+    passTurn(s, rng);
+    settleDue(s);
+    if (s.ended || isActive(currentPlayer(s))) break;
+  }
+  if (!s.ended) antitrustSweep(s, rng, s.round > before);
+}
+
 /** End the current turn: next player, and at a new round the market, taxes, and settlements. */
 export function endTurn(state, rng = Math.random) {
   return act(state, s => {
-    if (s.ended) fail("The game is over.");
     const before = s.round;
-    const count = s.players.length;
-    let index = s.players.findIndex(p => p.id === s.turn.playerId);
-    for (let step = 0; step < count; step += 1) {
-      index = (index + 1) % count;
-      if (index === 0) s.round += 1;
-      if (isActive(s.players[index])) break;
-    }
     const finished = s.turn.playerId;
-    s.turn = freshTurn(s.players[index].id);
-    if (s.round > before) onNewRound(s, rng);
-    const due = s.filings.filter(item => ["scheduled", "stalled"].includes(item.status) && item.settleRound <= s.round).map(item => item.id);
-    for (const id of due) {
-      const live = s.filings.find(item => item.id === id);
-      if (["scheduled", "stalled"].includes(live?.status)) trySettle(s, live);
-    }
-    antitrustSweep(s, rng);
-    if (!isActive(getPlayer(s, s.turn.playerId))) {
-      const next = activePlayers(s)[0];
-      if (next) s.turn = freshTurn(next.id);
-    }
-    log(s, "turn", `${nameOf(s, finished)} ended the turn. ${currentPlayer(s).name} is up${s.round > before ? ` — round ${s.round} begins` : ""}.`);
+    advanceTurn(s, rng);
+    if (!s.ended) log(s, "turn", `${nameOf(s, finished)} ended the turn. ${currentPlayer(s).name} is up${s.round > before ? ` — round ${s.round} begins` : ""}.`);
   });
 }
 
 /* ------------------------------------------------------------------ bankruptcy and the end ------------------------------------------------------------------ */
 
-export function declareBankruptcy(state, debtorId, creditorId = BANK) {
+export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math.random) {
   return act(state, s => {
     const debtor = getPlayer(s, debtorId);
     if (!isActive(debtor)) fail(`${debtor.name} is already out.`);
@@ -1263,14 +1412,14 @@ export function declareBankruptcy(state, debtorId, creditorId = BANK) {
     for (const loan of openLoans(s, debtorId)) loan.status = "written_off";
     for (const due of openDues(s, debtorId)) due.status = "void";
     for (const f of s.filings) if (isOpenFiling(f) && f.parties.includes(debtorId)) { f.status = "void"; f.note = `Void: ${debtor.name} went bankrupt.`; }
+    closeReviews(s, debtorId, `${debtor.name} went bankrupt`);
     log(s, "bankrupt", `${debtor.name} went bankrupt to ${nameOf(s, creditorId)}.`, { debtorId, creditorId });
-    const remaining = activePlayers(s);
-    if (remaining.length === 1) finish(s, "last company standing");
+    if (activePlayers(s).length <= 1) finish(s, "last company standing");
     else if (s.turn.playerId === debtorId) {
-      const order = s.players.map(p => p.id);
-      let index = order.indexOf(debtorId);
-      do { index = (index + 1) % order.length; if (index === 0) s.round += 1; } while (!isActive(s.players[index]));
-      s.turn = freshTurn(s.players[index].id);
+      // The bankrupt player's turn ends here, through the same path as any other turn.
+      const before = s.round;
+      advanceTurn(s, rng);
+      if (!s.ended) log(s, "turn", `${currentPlayer(s).name} is up${s.round > before ? ` — round ${s.round} begins` : ""}.`);
     }
   });
 }
@@ -1328,7 +1477,7 @@ export function recordRuling(state, ruling) {
     };
     s.rulings.unshift(r);
     log(s, "ruling", `Ruling: ${r.verdict}`, { rulingId: r.id });
-  });
+  }, { afterEnd: true });
 }
 
 export function appealRuling(state, rulingId, outcome, note = "") {
@@ -1339,43 +1488,116 @@ export function appealRuling(state, rulingId, outcome, note = "") {
     if (!["upheld", "overturned"].includes(outcome)) fail("An appeal is upheld or overturned.");
     r.appeal = { outcome, note: String(note).slice(0, 500), round: s.round };
     log(s, "appeal", `Appeal ${outcome}: ${r.verdict}${note ? ` — ${note}` : ""}.`, { rulingId });
-  });
+  }, { afterEnd: true });
 }
 
 export function addNews(state, round, items) {
   return act(state, s => {
-    const clean = (items || []).map(item => ({ companyId: String(item.companyId || ""), text: String(item.text || "").slice(0, 200) })).filter(item => item.text).slice(0, 8);
+    // Headlines may come from a model: keep only ones about a real company, so the save always reloads.
+    const clean = (Array.isArray(items) ? items : []).map(item => ({ companyId: String(item?.companyId || ""), text: String(item?.text || "").trim().slice(0, 200) }))
+      .filter(item => item.text && Object.hasOwn(s.stocks, item.companyId)).slice(0, MAX_PLAYERS);
     if (!clean.length) return;
-    s.news = [{ round, items: clean }, ...s.news.filter(n => n.round !== round)].slice(0, 12);
-  });
+    const at = clamp(whole(round), 1, s.round);
+    s.news = [{ round: at, items: clean }, ...s.news.filter(n => n.round !== at)].slice(0, 12);
+  }, { afterEnd: true });
 }
 
 /* ------------------------------------------------------------------ validation and files ------------------------------------------------------------------ */
 
+const FILING_KINDS = new Set(["trade", "contract", "policy", "merger"]);
+const FILING_STATUSES = new Set(["draft", "awaiting_condition", "awaiting_signatures", "scheduled", "stalled", "settled", "active", "rejected", "withdrawn", "void", "fulfilled", "breached"]);
+const OUT_STATES = new Set([null, "merged", "bankrupt"]);
+const invalid = message => fail(message, "INVALID");
+const int = (value, low = -Infinity, high = Infinity) => Number.isInteger(value) && value >= low && value <= high;
+
+/** Structural checks run after every action and on every load: everything the app reads must be there and point somewhere real. */
 export function validate(s) {
-  if (!s || typeof s !== "object" || !Array.isArray(s.players)) fail("This is not a Boardroom Chaos game.", "INVALID");
-  if (s.players.length < 3 || s.players.length > 6) fail("A game needs three to six players.", "INVALID");
-  const ids = new Set(s.players.map(p => p.id));
-  for (const p of s.players) if (!Number.isInteger(p.cash) || p.cash < 0) fail(`Invalid cash for ${p.name}.`, "INVALID");
-  if (!Number.isInteger(s.pot) || s.pot < 0) fail("Invalid Free Parking pot.", "INVALID");
-  if (!Number.isInteger(s.bank.cash) || s.bank.cash < 0 || !Number.isInteger(s.bank.emergency) || s.bank.emergency < 0) fail("Invalid bank balance.", "INVALID");
-  if (s.supply.houses < 0 || s.supply.houses > 32 || s.supply.hotels < 0 || s.supply.hotels > 12) fail("Invalid building supply.", "INVALID");
+  if (!s || typeof s !== "object" || !Array.isArray(s.players)) invalid("This is not a Boardroom Chaos game.");
+  if (s.players.length < MIN_PLAYERS || s.players.length > MAX_PLAYERS) invalid(`A game has ${MIN_PLAYERS} to ${MAX_PLAYERS} players.`);
+  for (const key of ["loans", "filings", "dues", "reviews", "passes", "rulings", "news", "ledger"]) if (!Array.isArray(s[key])) invalid(`The save is missing its ${key}.`);
+  if (!int(s.round, 1)) invalid("Invalid round.");
+  if (!s.settings || !Object.hasOwn(REGULATOR_MODES, String(s.settings.regulator))) invalid("Invalid game settings.");
+  if (!s.stocks || typeof s.stocks !== "object" || !s.props || typeof s.props !== "object") invalid("This is not a Boardroom Chaos game.");
+  const ids = new Set();
+  for (const p of s.players) {
+    if (typeof p?.id !== "string" || !/^P\d{1,2}$/.test(p.id) || ids.has(p.id)) invalid("Invalid player id.");
+    ids.add(p.id);
+    if (typeof p.name !== "string" || !p.name.trim()) invalid("Invalid player name.");
+    if (typeof p.color !== "string" || !/^#[0-9a-f]{6}$/i.test(p.color)) invalid(`Invalid colour for ${p.name}.`);
+    if (!int(p.cash, 0)) invalid(`Invalid cash for ${p.name}.`);
+    if (!int(p.position, 0, BOARD_SIZE - 1)) invalid(`Invalid position for ${p.name}.`);
+    if (!OUT_STATES.has(p.out ?? null)) invalid(`Invalid status for ${p.name}.`);
+    if (!Object.hasOwn(s.stocks, p.id)) invalid(`${p.name} has no stock listing.`);
+  }
+  if (!int(s.pot, 0)) invalid("Invalid Free Parking pot.");
+  if (!int(s.bank?.cash, 0) || !int(s.bank.emergency, 0)) invalid("Invalid bank balance.");
+  if (!int(s.supply?.houses, 0, 32) || !int(s.supply.hotels, 0, 12)) invalid("Invalid building supply.");
   for (const d of DEEDS) {
     const live = s.props[d.id];
-    if (!live) fail(`Missing ${d.name}.`, "INVALID");
+    if (!live || !Array.isArray(live.owners)) invalid(`Missing ${d.name}.`);
     const total = live.owners.reduce((sum, o) => sum + o.pct, 0);
-    if (total > 100.001 || live.owners.some(o => !ids.has(o.id) || o.pct <= 0)) fail(`Invalid ownership of ${d.name}.`, "INVALID");
-    if (live.buildings && (d.kind !== "street" || live.mortgaged)) fail(`Invalid buildings on ${d.name}.`, "INVALID");
+    if (total > 100.001 || live.owners.some(o => !ids.has(o?.id) || !(o.pct > 0))) invalid(`Invalid ownership of ${d.name}.`);
+    if (!int(live.buildings ?? 0, 0, 5) || (live.buildings && (d.kind !== "street" || live.mortgaged))) invalid(`Invalid buildings on ${d.name}.`);
   }
   for (const [companyId, stock] of Object.entries(s.stocks)) {
-    if (!ids.has(companyId)) fail("Unknown listed company.", "INVALID");
+    if (!ids.has(companyId) || !stock?.holdings || typeof stock.holdings !== "object") invalid("Unknown listed company.");
     const held = Object.values(stock.holdings).reduce((sum, n) => sum + n, 0);
-    if (held !== stock.outstanding) fail(`${stock.ticker} holdings do not add up.`, "INVALID");
-    if (stock.outstanding > stock.authorized) fail(`${stock.ticker} exceeds its authorized shares.`, "INVALID");
-    if (Object.keys(stock.holdings).some(id => !ids.has(id))) fail(`Unknown ${stock.ticker} shareholder.`, "INVALID");
+    if (held !== stock.outstanding) invalid(`${stock.ticker} holdings do not add up.`);
+    if (stock.outstanding > stock.authorized) invalid(`${stock.ticker} exceeds its authorized shares.`);
+    if (Object.keys(stock.holdings).some(id => !ids.has(id))) invalid(`Unknown ${stock.ticker} shareholder.`);
   }
-  if (!ids.has(s.turn?.playerId)) fail("Invalid turn.", "INVALID");
+  if (!ids.has(s.turn?.playerId)) invalid("Invalid turn.");
+  if (s.turn.landing && !int(s.turn.landing.square, 0, BOARD_SIZE - 1)) invalid("Invalid landing square.");
+  for (const f of s.filings) {
+    if (typeof f?.id !== "string" || !FILING_KINDS.has(f.kind) || !FILING_STATUSES.has(f.status)) invalid("Invalid filing.");
+    if (!Array.isArray(f.parties) || !f.parties.length || !f.parties.every(id => ids.has(id))) invalid(`Invalid parties on “${f.title}”.`);
+    if (Object.keys(f.votes || {}).some(id => !Object.hasOwn(s.stocks, id))) invalid(`Invalid vote on “${f.title}”.`);
+    for (const [giver, assets] of Object.entries(f.gives || {})) {
+      if (!ids.has(giver) || !Array.isArray(assets)) invalid(`Invalid assets on “${f.title}”.`);
+      for (const a of assets) {
+        if (!ASSET_TYPES.includes(a?.type) || (a.type === "property" && !Object.hasOwn(s.props, String(a.propertyId)))) invalid(`Invalid asset on “${f.title}”.`);
+      }
+    }
+  }
+  if (!s.loans.every(l => ids.has(l?.borrowerId)) || !s.dues.every(d => ids.has(d?.playerId)) || !s.reviews.every(r => ids.has(r?.companyId))
+    || !s.passes.every(p => ids.has(p?.holderId) && ids.has(p.grantorId))) invalid("A loan, bill, review or pass names an unknown company.");
+  if (s.ended && (!Array.isArray(s.ended.standings) || !s.ended.standings.every(row => ids.has(row?.id)))) invalid("Invalid final standings.");
   return true;
+}
+
+/* Imported files are untrusted. Free-text fields are always escaped when shown; every other string must be a plain token. */
+const FREE_TEXT = new Set(["name", "title", "terms", "text", "note", "label", "memo", "question", "verdict", "summary", "orders", "cited", "source", "model", "reason"]);
+const UNSAFE = /[<>"'`&\u0000-\u001f\u007f]/;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function assertSafeData(value, key = "", depth = 0, free = false) {
+  if (depth > 14) invalid("That save file is nested too deeply.");
+  if (typeof value === "string") {
+    const text = free || FREE_TEXT.has(key);
+    if (value.length > (text ? 6000 : 200)) invalid("That save file has an oversized field.");
+    if (!text && UNSAFE.test(value)) invalid("That save file contains characters a saved game never has.");
+    return;
+  }
+  if (value === null || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return;
+  if (typeof value !== "object") invalid("That save file has an unexpected value.");
+  if (Array.isArray(value)) {
+    if (value.length > 5000) invalid("That save file has an oversized list.");
+    for (const item of value) assertSafeData(item, key, depth + 1, free);
+    return;
+  }
+  for (const [k, v] of Object.entries(value)) {
+    if (FORBIDDEN_KEYS.has(k) || !/^[\w.-]{1,64}$/.test(k)) invalid("That save file has an invalid field name.");
+    assertSafeData(v, k, depth + 1, free || k === "meta");
+  }
+}
+
+/** Bring a save from an earlier v2 schema up to date (v2.0.0 saves are schema 5). */
+function upgrade(s) {
+  if (s && s.schemaVersion === 5) {
+    s.passes = Array.isArray(s.passes) ? s.passes : [];
+    s.schemaVersion = SCHEMA_VERSION;
+  }
+  return s;
 }
 
 export function exportGame(state) {
@@ -1384,9 +1606,10 @@ export function exportGame(state) {
 
 export function importGame(text) {
   let raw;
-  try { raw = typeof text === "string" ? JSON.parse(text) : clone(text); } catch { fail("That file is not a saved game (it is not valid JSON).", "INVALID"); }
-  if (!raw || typeof raw !== "object") fail("That file is not a saved game.", "INVALID");
-  const s = raw.schemaVersion === SCHEMA_VERSION ? raw : migrateV4(raw);
+  try { raw = typeof text === "string" ? JSON.parse(text) : clone(text); } catch { invalid("That file is not a saved game (it is not valid JSON)."); }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid("That file is not a saved game.");
+  const s = raw.schemaVersion === SCHEMA_VERSION || raw.schemaVersion === 5 ? upgrade(raw) : migrateV4(raw);
+  assertSafeData(s);
   validate(s);
   return s;
 }
@@ -1395,35 +1618,37 @@ export function importGame(text) {
 function migrateV4(old) {
   if (!Array.isArray(old.players) || !Array.isArray(old.properties)) fail("That file is not a Boardroom Chaos save.", "INVALID");
   const s = createGame(old.players.map(p => p.name), { name: old.name, freeParking: old.settings?.freeParkingJackpot !== false });
-  s.round = Number(old.round) || 1;
+  s.round = Math.max(1, whole(old.round) || 1);
+  const known = id => s.players.some(p => p.id === id);
   old.players.forEach((op, index) => {
     const p = s.players[index];
-    p.cash = whole(op.cash);
-    p.jailCards = whole(op.jailFreeCards);
+    p.cash = Math.max(0, whole(op.cash));
+    p.jailCards = Math.max(0, whole(op.jailFreeCards));
     p.out = op.bankrupt ? "bankrupt" : op.mergedInto ? "merged" : null;
-    p.mergedInto = op.mergedInto || null;
+    p.mergedInto = known(op.mergedInto) ? op.mergedInto : null;
   });
   for (const op of old.properties) {
-    if (!s.props[op.id]) continue;
-    s.props[op.id] = { owners: (op.ownerShares || []).filter(o => s.players.some(p => p.id === o.entityId)).map(o => ({ id: o.entityId, pct: round2(o.percent) })), mortgaged: Boolean(op.mortgaged), buildings: whole(op.buildings) };
+    if (!Object.hasOwn(s.props, String(op.id))) continue;
+    s.props[op.id] = { owners: (op.ownerShares || []).filter(o => known(o.entityId) && Number(o.percent) > 0).map(o => ({ id: o.entityId, pct: round2(o.percent) })), mortgaged: Boolean(op.mortgaged), buildings: clamp(whole(op.buildings), 0, 5) };
   }
   for (const os of old.market?.stocks || []) {
+    if (!Object.hasOwn(s.stocks, String(os.companyId))) continue;
     const stock = s.stocks[os.companyId];
-    if (!stock) continue;
     stock.price = clamp(whole(os.price), 1, 200);
     stock.status = os.status === "active" ? "listed" : "delisted";
     stock.holdings = {};
-    for (const h of os.holdings || []) if (s.players.some(p => p.id === h.entityId)) stock.holdings[h.entityId] = (stock.holdings[h.entityId] || 0) + whole(h.shares);
+    for (const h of os.holdings || []) if (known(h.entityId) && whole(h.shares) > 0) stock.holdings[h.entityId] = (stock.holdings[h.entityId] || 0) + whole(h.shares);
     stock.outstanding = Object.values(stock.holdings).reduce((a, b) => a + b, 0);
     stock.authorized = Math.max(stock.outstanding, whole(os.authorizedShares) || 150);
   }
-  if (old.supply || old.bankSupply) s.supply = { houses: whole((old.bankSupply || old.supply).houses), hotels: whole((old.bankSupply || old.supply).hotels) };
-  s.pot = whole(old.freeParkingPot);
-  if (old.bank) { s.bank.cash = whole(old.bank.cash); s.bank.emergency = whole(old.bank.emergencyCredit); s.bank.spread = whole(old.bank.lending?.randomSpreadPercent); }
-  s.loans = (old.loans || []).filter(l => ["active", "delinquent"].includes(l.status)).map(l => ({ id: nextId(s, "loan"), borrowerId: l.borrowerId, principal: whole(l.principal), rate: whole(l.ratePercent), interest: whole(l.interestAmount), balance: whole(l.balance), createdRound: whole(l.createdRound), dueRound: whole(l.dueRound), status: l.status }));
-  for (const bill of old.taxBills || []) if (bill.status === "due") s.dues.push({ id: nextId(s, "due"), kind: "tax", playerId: bill.playerId, amount: whole(bill.total), round: whole(bill.round), status: "due", label: `Tax Day (round ${bill.round})` });
+  if (old.supply || old.bankSupply) s.supply = { houses: clamp(whole((old.bankSupply || old.supply).houses), 0, 32), hotels: clamp(whole((old.bankSupply || old.supply).hotels), 0, 12) };
+  s.pot = Math.max(0, whole(old.freeParkingPot));
+  if (old.bank) { s.bank.cash = Math.max(0, whole(old.bank.cash)); s.bank.emergency = Math.max(0, whole(old.bank.emergencyCredit)); s.bank.spread = clamp(whole(old.bank.lending?.randomSpreadPercent), -BANK_RULES.maxSpread, BANK_RULES.maxSpread); }
+  s.loans = (old.loans || []).filter(l => ["active", "delinquent"].includes(l.status) && known(l.borrowerId)).map(l => ({ id: nextId(s, "loan"), borrowerId: l.borrowerId, principal: whole(l.principal), rate: whole(l.ratePercent), interest: whole(l.interestAmount), balance: whole(l.balance), createdRound: whole(l.createdRound), dueRound: whole(l.dueRound), status: l.status }));
+  for (const bill of old.taxBills || []) if (bill.status === "due" && known(bill.playerId)) s.dues.push({ id: nextId(s, "due"), kind: "tax", playerId: bill.playerId, amount: whole(bill.total), round: whole(bill.round), status: "due", label: `Tax Day (round ${whole(bill.round)})` });
   const activeIndex = Number(old.activePlayerIndex) || 0;
   const firstActive = s.players.find((p, index) => index >= activeIndex && isActive(p)) || activePlayers(s)[0];
+  if (!firstActive) invalid("That save has no company still in the game.");
   s.turn = freshTurn(firstActive.id);
   log(s, "imported", "Imported from a v1 save. Balances, deeds, stocks, loans, and unpaid taxes carried over; open deals did not.");
   return s;

@@ -86,8 +86,24 @@ export function initNative({ onBack, onResume }) {
   app?.addListener?.("resume", () => onResume?.());
 }
 
-/** Save or share a text file: Web Share with a file where supported, else a download link. */
+/**
+ * Save or share a text file. In the Android app the file is written to the app cache and handed
+ * to the system share sheet (Drive, Files, messaging…), because a WebView ignores download links.
+ * On the web: Web Share with a file where supported, else a download link.
+ * Resolves to "shared", "cancelled" or "downloaded".
+ */
 export async function shareFile(name, text, mime = "application/json") {
+  const files = plugin("Filesystem"), share = plugin("Share");
+  if (isNative() && files && share) {
+    const { uri } = await files.writeFile({ path: name, data: text, directory: "CACHE", encoding: "utf8" });
+    try {
+      await share.share({ title: name, url: uri, dialogTitle: "Save or send the game file" });
+      return "shared";
+    } catch (error) {
+      if (/cancel/i.test(String(error?.message || error))) return "cancelled";
+      throw error;
+    }
+  }
   try {
     const file = new File([text], name, { type: mime });
     if (navigator.canShare?.({ files: [file] })) { await navigator.share({ files: [file], title: name }); return "shared"; }

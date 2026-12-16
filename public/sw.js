@@ -1,10 +1,11 @@
 /* Offline shell: same-origin files are served cache-first and refreshed in the background. AI calls are never cached. */
-const CACHE = "boardroom-chaos-v2.0.0";
+const CACHE = "boardroom-chaos-v2.1.0";
 const SHELL = ["./", "index.html", "styles.css", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/maskable-512.png", "icons/apple-touch-icon.png",
   "js/app.js", "js/engine.js", "js/board.js", "js/rules.js", "js/ai.js", "js/clerk.js", "js/store.js", "js/native.js", "js/speech.js", "js/ui.js", "js/views.js", "js/sheets.js"];
 
 self.addEventListener("install", event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+  // Bypass the HTTP cache so a new version never installs yesterday's files.
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL.map(url => new Request(url, { cache: "reload" })))).then(() => self.skipWaiting()));
 });
 self.addEventListener("activate", event => {
   event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));

@@ -1,4 +1,4 @@
-# Boardroom Chaos house rules (v2.0.0)
+# Boardroom Chaos house rules (v2.1.0)
 
 The app enforces these rules and the AI clerk cites them by id in its rulings. This file is generated from `public/js/rules.js`: edit that file, then run `node mobile/scripts/write-rules-md.mjs`.
 
@@ -6,7 +6,7 @@ The app enforces these rules and the AI clerk cites them by id in its rulings. T
 
 **R-00 · Conventional foundation.** Ordinary Monopoly rules apply unless a numbered rule changes them: movement, rent schedules, auctions, mortgages, even building, the limited supply of 32 houses and 12 hotels, Jail, and bankruptcy.
 
-**R-01 · Player-companies.** Three to six players (four recommended). Each player runs one publicly listed company, starts with $1,500, and owns all of its shares.
+**R-01 · Player-companies.** Two to eight players. Each player runs one publicly listed company, starts with the table's starting cash ($1,500 unless chosen otherwise), and owns all of its shares. A late arrival may join between actions while seats remain: they sit at the end of the turn order, start on GO with the starting cash from the bank, and list a new company.
 
 **R-02 · The ledger is official.** Every payment, purchase, filing, vote, settlement, tax, and ruling is logged. The ledger is the official record. Undo exists for clerical mistakes, not strategic regret.
 
@@ -20,13 +20,13 @@ The app enforces these rules and the AI clerk cites them by id in its rulings. T
 
 **R-06 · The regulator.** Every trade, policy, and merger is reviewed the moment it is filed: approved as written, approved with one condition, or rejected. The odds are fixed for the game when it is created (Classic 10/40/50, Relaxed 30/50/20, or Off). There are no rerolls and no explanations. Standalone contracts are not reviewed.
 
-**R-07 · One condition.** A conditional approval adds exactly one measurable condition: one extra settlement round, a 60% shareholder threshold, a rent-free landing, public disclosure, or an asset lock. A condition is a material change: earlier signatures are cleared and every party must sign again.
+**R-07 · One condition.** A conditional approval adds exactly one measurable condition, which the app enforces: one extra settlement round; a 60% shareholder threshold (only for filings with a vote); public disclosure (the table reads the terms aloud before signing); and, for trades only, a rent-free pass (after settlement the proposer may skip rent once on the counterparty's properties within three rounds) or an asset lock (the traded assets cannot be used in any other filing until this one settles or is withdrawn). A condition is a material change: earlier signatures are cleared and every party must sign again.
 
 **R-08 · Signatures and votes.** A filing binds only when every party signs the same final version. Issuing new shares, policies, and mergers also need the company's shareholders to vote; YES must exceed 50% (or 60% under a condition) of shares held on the filing date, so abstentions count against. A party's signature counts as a YES vote for every share it holds.
 
 **R-09 · Settlement lag.** Approved and fully signed trades, policies, and mergers settle automatically two full rounds later (three with an extra-round condition). If a party no longer has the promised assets at settlement, the filing stalls; it retries each turn until it settles or a party withdraws it. Contracts take effect as soon as the last party signs.
 
-**R-10 · Withdrawal.** Either party may withdraw a filing at any time before it settles. Fees are not refunded.
+**R-10 · Withdrawal and repeal.** Either party may withdraw a filing at any time before it settles. Fees are not refunded. A company may repeal one of its policies in force at any time; the repeal is logged.
 
 ## Market
 
@@ -44,9 +44,9 @@ The app enforces these rules and the AI clerk cites them by id in its rulings. T
 
 ## Mergers
 
-**R-16 · Mergers.** Any two active companies may merge. At settlement the target's cash, properties, and holdings pass to the acquirer, target shares convert at the price ratio locked when filed, the target is delisted and loses its turn, and the target's other open filings are void. Merged owners win or lose together.
+**R-16 · Mergers.** Any two active companies may merge. At settlement the target's cash, properties, and holdings pass to the acquirer, target shares convert at the price ratio locked when filed, the target is delisted and loses its turn, and the target's other open filings and pending antitrust auctions are void. Merged owners win or lose together. If only one company is left, the game ends.
 
-**R-17 · Antitrust.** A company is reviewed once, automatically, when it completes a merger, owns all four railroads, or owns three complete colour groups. The review picks one: cleared, a $200 fine, half rent for one round, a building freeze for one round, or a forced auction of one unimproved property ($150 fine if none qualifies).
+**R-17 · Antitrust.** A company is reviewed once, automatically, when it completes a merger, owns all four railroads, or owns three complete colour groups. The review picks one: cleared, a $200 fine, half rent, a building freeze, or a forced auction of one unimproved, unmortgaged property. Half rent and the freeze last at least one full round: through the current round when the review runs as a round begins, otherwise through the next round. If no property qualifies, or none is left when the auction is due, the company pays a $150 fine instead.
 
 ## Taxes
 
@@ -60,7 +60,7 @@ The app enforces these rules and the AI clerk cites them by id in its rulings. T
 
 **R-21 · Insolvency and bankruptcy.** Cash never goes below zero. A company that cannot pay must mortgage, sell buildings, borrow, or declare bankruptcy to its creditor. A player creditor receives its cash, properties, shares, and Jail cards (buildings are sold back at half price for the creditor). If the bank is the creditor, the properties return unowned and unmortgaged. Either way its own stock is delisted and it leaves the game.
 
-**R-22 · Ending the game.** The last solvent company wins. The table may agree to stop at any time; the highest net worth then wins.
+**R-22 · Ending the game.** The last company standing wins; the game ends as soon as bankruptcy or a merger leaves only one. The table may agree to stop at any time; the highest net worth then wins. After the end only notes, rulings and appeals can be recorded; undo reopens the game.
 
 ## AI
 

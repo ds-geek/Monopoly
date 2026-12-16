@@ -5,7 +5,7 @@ import { MODELS, aiSettings, aiReady, sessionSpend } from "./ai.js";
 import { describeAction } from "./clerk.js";
 import {
   esc, usd, usd2, sel, chk, plural, pct, icon, btn, dot, who, groupColor, ownersLine, buildingsBadge, sparkline, changeChip,
-  assetText, field, partyOptions, empty
+  assetText, field, partyOptions, empty, safeColor
 } from "./ui.js";
 
 const num = v => (v === "" || v === undefined || v === null ? "" : v);
@@ -29,13 +29,15 @@ function playerSheet(s, sh) {
   const flags = [
     p.inJail && `${icon("jail", "xs")} In Jail`,
     p.jailCards && `${p.jailCards} Get Out of Jail card${p.jailCards > 1 ? "s" : ""}`,
-    p.halfRentUntil >= s.round && "Antitrust: half rent this round",
-    p.freezeUntil >= s.round && "Antitrust: building freeze this round",
-    p.out && (p.out === "merged" ? `Merged into ${who(s, p.mergedInto)}` : "Bankrupt")
+    p.halfRentUntil >= s.round && `Antitrust: half rent through round ${p.halfRentUntil}`,
+    p.freezeUntil >= s.round && `Antitrust: no building through round ${p.freezeUntil}`,
+    ...(s.passes || []).filter(pass => pass.holderId === p.id && !pass.used && pass.untilRound >= s.round)
+      .map(pass => `${icon("card", "xs")} Rent-free pass on ${esc(who(s, pass.grantorId))}'s deeds until round ${pass.untilRound}`),
+    p.out && (p.out === "merged" ? `Merged into ${esc(who(s, p.mergedInto))}` : "Bankrupt")
   ].filter(Boolean);
   const dues = E.openDues(s, p.id), loans = E.openLoans(s, p.id);
   const body = `
-    <div class="pcard" style="--c:${p.color}">
+    <div class="pcard" style="--c:${safeColor(p.color)}">
       <div><small>Cash</small><b>${usd(p.cash)}</b></div>
       <div><small>Net worth</small><b>${usd(b.total)}</b></div>
       <div class="muted small">deeds ${usd(b.property)} · shares ${usd(b.stocks)}${b.debts ? ` · debts −${usd(b.debts)}` : ""} · on ${esc(SQUARES[p.position].name)}</div>
@@ -148,9 +150,11 @@ function auctionSheet(s, sh) {
 function divestSheet(s, sh) {
   const r = s.reviews.find(x => x.id === sh.id), dr = sh.draft;
   if (!r || r.status !== "auction_due") return sheetFrame("Antitrust auction", empty("Nothing is waiting."));
+  const options = E.divestOptions(s, r);
+  if (!options.length) return sheetFrame("Antitrust auction", empty(`${esc(who(s, r.companyId))} has no unimproved, unmortgaged deed left to auction. The review becomes a $150 fine at the end of this turn.`));
   const body = `
     <p>${esc(who(s, r.companyId))} must sell one unimproved property to the highest bidder (${esc(r.reasons.join(", "))}).</p>
-    ${field("Property", `<select name="property">${r.eligible.map(id => `<option value="${id}"${sel(id, dr.property)}>${esc(E.prop(s, id).name)}</option>`).join("")}</select>`)}
+    ${field("Property", `<select name="property">${options.map(id => `<option value="${id}"${sel(id, dr.property)}>${esc(E.prop(s, id).name)}</option>`).join("")}</select>`)}
     ${field("Winner", `<select name="winner">${partyOptions(s, dr.winner, { bank: false, exclude: [r.companyId] })}</select>`)}
     ${field("Winning bid", `<input name="price" inputmode="numeric" value="${esc(num(dr.price))}">`)}
     ${btn("Complete the sale", "divest", { id: r.id }, "primary xl wide")}`;
@@ -175,6 +179,20 @@ function loanSheet(s, sh) {
   return sheetFrame("Bank loan", body);
 }
 
+function joinSheet(s, sh) {
+  const dr = sh.draft;
+  const seats = E.MAX_PLAYERS - s.players.length;
+  if (s.ended) return sheetFrame("Add a player", empty("The game is over."));
+  if (seats <= 0) return sheetFrame("Add a player", empty(`The table is full: a game has at most ${E.MAX_PLAYERS} seats, counting players who are out.`));
+  const last = E.activePlayers(s).at(-1);
+  const body = `
+    <p>A late arrival joins at the end of the turn order${last ? `, after ${esc(last.name)}` : ""}. They start on GO with ${usd(s.settings.startingCash)} from the bank and list a company of their own.</p>
+    ${field("Name", `<input name="new-name" value="${esc(dr["new-name"] || "")}" placeholder="Player ${s.players.length + 1}" maxlength="20" autocomplete="off" enterkeyhint="done" autofocus>`)}
+    <p class="muted small">${plural(seats, "seat")} left. Undo removes them again if it was a mistake.</p>
+    ${btn(`${icon("plus")} Add to the game`, "add-player", {}, "primary xl wide")}`;
+  return sheetFrame("Add a player", body);
+}
+
 function bankruptSheet(s, sh) {
   const p = E.getPlayer(s, sh.id), dr = sh.draft;
   const body = `
@@ -196,7 +214,7 @@ function stockSheet(s, sh) {
   if (st.status !== "listed") return sheetFrame(esc(st.ticker), `<p>${esc(st.ticker)} is delisted.</p>`);
   const holders = Object.entries(st.holdings).sort((a, b) => b[1] - a[1]);
   const body = `
-    <div class="stock-hero" style="--c:${owner.color}"><b>${usd2(st.price)}</b>${changeChip(st.change)}<span class="muted">book ${usd2(E.bookValue(s, sh.id))}/sh</span></div>
+    <div class="stock-hero" style="--c:${safeColor(owner.color)}"><b>${usd2(st.price)}</b>${changeChip(st.change)}<span class="muted">book ${usd2(E.bookValue(s, sh.id))}/sh</span></div>
     <div class="bigspark">${sparkline(st.history, { w: 320, h: 70 })}</div>
     <p class="muted small">${st.outstanding} of ${st.authorized} authorized shares outstanding. Prices move each round toward book value, with noise and the occasional shock. Rent revenue pays a ${Math.round(s.settings.dividendRate * 100)}% dividend to shareholders.</p>
     <h3 class="sec">Shareholders</h3>
@@ -354,6 +372,7 @@ function settingsSheet(s, ui, { prefs, version }) {
       <div class="grid2">
         ${btn(`${icon("share")} Export save`, "export")}
         ${btn("Import save", "import")}
+        ${s.ended || s.players.length >= E.MAX_PLAYERS ? "" : btn(`${icon("plus")} Add a player`, "open-sheet", { sheet: "join" })}
         ${s.ended ? "" : btn(`${icon("trophy")} End game now`, "confirm-end")}
         ${btn("New game", "confirm-new", {}, "ghost danger")}
       </div>
@@ -380,6 +399,7 @@ export function renderSheet(s, ui, ctx) {
     case "move": return moveSheet(s, sh);
     case "auction": return auctionSheet(s, sh);
     case "divest": return divestSheet(s, sh);
+    case "join": return joinSheet(s, sh);
     case "loan": return loanSheet(s, sh);
     case "bankrupt": return bankruptSheet(s, sh);
     case "stock": return stockSheet(s, sh);

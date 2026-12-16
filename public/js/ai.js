@@ -23,19 +23,33 @@ let settings = { ...DEFAULTS };
 let sessionKey = "";
 let spend = { calls: 0, cost: 0 };
 
+const V1_SETTINGS_KEY = "boardroom-chaos-ai-settings-v1";
+
 try {
   const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
   if (saved && typeof saved === "object") settings = { ...DEFAULTS, ...saved };
+  else {
+    // Version 1 kept one provider key; an OpenRouter key carries straight over.
+    const v1 = JSON.parse(localStorage.getItem(V1_SETTINGS_KEY) || "null");
+    const key = typeof v1?.apiKey === "string" ? v1.apiKey.trim() : "";
+    if (v1?.provider === "openrouter" && /^sk-or-[\w-]{8,}$/.test(key)) {
+      settings = { ...DEFAULTS, apiKey: key, rememberKey: v1.rememberKeys !== false };
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    }
+  }
 } catch { /* first run */ }
+if (typeof settings.apiKey !== "string") settings.apiKey = "";
 
 export function aiSettings() {
   return { ...settings, apiKey: apiKey() };
 }
 
 export function saveAiSettings(patch) {
+  // Keep the key for this session whatever happens to "remember", unless a new one (or "") is given.
+  const current = apiKey();
   settings = { ...settings, ...patch };
-  if (typeof patch.apiKey === "string") sessionKey = patch.apiKey.trim();
-  settings.apiKey = settings.rememberKey ? (sessionKey || settings.apiKey).trim() : "";
+  sessionKey = typeof patch.apiKey === "string" ? patch.apiKey.trim() : current;
+  settings.apiKey = settings.rememberKey ? sessionKey : "";
   settings.model = String(settings.model || "").trim() || DEFAULT_MODEL;
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage full or blocked */ }
   return aiSettings();

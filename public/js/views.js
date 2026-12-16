@@ -4,19 +4,25 @@ import { SQUARES, DEEDS, GROUP_COLORS } from "./board.js";
 import { RULES, RULEBOOK_VERSION } from "./rules.js";
 import {
   esc, usd, usd2, sel, chk, plural, icon, btn, dot, who, groupColor, squareName, ownersLine, buildingsBadge,
-  sparkline, changeChip, die, statusChip, assetText, empty
+  sparkline, changeChip, die, statusChip, assetText, empty, safeColor, playerColor
 } from "./ui.js";
 
 /* ------------------------------------------------------------------ setup ------------------------------------------------------------------ */
 
 export function setupView(ui, { hasKey }) {
   const st = ui.setup;
+  const count = st.names.length;
   const rows = st.names.map((name, i) => `
     <div class="name-row">
       <span class="dot lg" style="--c:${E.PLAYER_COLORS[i]}"></span>
-      <input name="setup-name-${i}" value="${esc(name)}" placeholder="Player ${i + 1}" maxlength="20" autocomplete="off" enterkeyhint="next" aria-label="Player ${i + 1} name">
-      ${st.names.length > 3 ? btn(icon("close"), "setup-remove", { index: i }, "icon ghost", ' aria-label="Remove player"') : ""}
+      <input name="setup-name-${i}" value="${esc(name)}" placeholder="Player ${i + 1}" maxlength="20" autocomplete="off" enterkeyhint="${i < count - 1 ? "next" : "done"}" aria-label="Player ${i + 1} name">
+      ${count > E.MIN_PLAYERS ? btn(icon("close"), "setup-remove", { index: i }, "icon ghost", ` aria-label="Remove player ${i + 1}"`) : ""}
     </div>`).join("");
+  const stepper = `<div class="stepper" role="group" aria-label="Number of players">
+      ${btn(icon("minus"), "setup-count", { delta: -1 }, "icon ghost", ` aria-label="One fewer player"${count <= E.MIN_PLAYERS ? " disabled" : ""}`)}
+      <b aria-live="polite">${count}</b>
+      ${btn(icon("plus"), "setup-count", { delta: 1 }, "icon ghost", ` aria-label="One more player"${count >= E.MAX_PLAYERS ? " disabled" : ""}`)}
+    </div>`;
   const modes = Object.entries(E.REGULATOR_MODES).map(([id, m]) => `
     <label class="radio-card${st.regulator === id ? " on" : ""}">
       <input type="radio" name="setup-regulator" value="${id}"${chk(st.regulator === id)}>
@@ -30,9 +36,10 @@ export function setupView(ui, { hasKey }) {
       <p>The bank, stock exchange, regulator and referee for your Monopoly table. Play on the real board; let the app keep the books.</p>
     </div>
     <div class="card">
-      <h2>Players <span class="muted">${st.names.length} of 6</span></h2>
+      <div class="card-head"><h2>Players <span class="muted small">${E.MIN_PLAYERS}–${E.MAX_PLAYERS}</span></h2>${stepper}</div>
       <div class="names">${rows}</div>
-      ${st.names.length < 6 ? btn(`${icon("plus")} Add player`, "setup-add", {}, "ghost wide") : ""}
+      ${count < E.MAX_PLAYERS ? btn(`${icon("plus")} Add player`, "setup-add", {}, "ghost wide") : ""}
+      <p class="muted small">Someone arriving late can join mid-game from Settings or the player strip.</p>
     </div>
     <div class="card">
       <h2>House rules</h2>
@@ -56,15 +63,17 @@ export function setupView(ui, { hasKey }) {
 /* ------------------------------------------------------------------ play ------------------------------------------------------------------ */
 
 function playerStrip(s) {
+  const join = !s.ended && s.players.length < E.MAX_PLAYERS
+    ? `<button type="button" role="listitem" class="pchip join" data-act="open-sheet" data-sheet="join" aria-label="Add a player">${icon("plus")}<span class="pworth">Add player</span></button>` : "";
   return `<div class="strip" role="list">${s.players.map(p => {
     const current = s.turn.playerId === p.id && !s.ended;
     const worth = E.netWorth(s, p.id);
-    return `<button type="button" role="listitem" class="pchip${current ? " current" : ""}${p.out ? " out" : ""}" style="--c:${p.color}" data-act="open-sheet" data-sheet="player" data-id="${p.id}">
+    return `<button type="button" role="listitem" class="pchip${current ? " current" : ""}${p.out ? " out" : ""}" style="--c:${safeColor(p.color)}" data-act="open-sheet" data-sheet="player" data-id="${esc(p.id)}"${current ? ' aria-current="true"' : ""}>
       <span class="pname">${esc(p.name)}${p.inJail ? ` ${icon("jail", "xs")}` : ""}</span>
       <span class="pcash">${p.out ? (p.out === "merged" ? "Merged" : "Bankrupt") : usd(p.cash)}</span>
       <span class="pworth">${p.out ? "&nbsp;" : `worth ${usd(worth)}`}</span>
     </button>`;
-  }).join("")}</div>`;
+  }).join("")}${join}</div>`;
 }
 
 function diceBlock(s, ui) {
@@ -74,16 +83,20 @@ function diceBlock(s, ui) {
   const jail = p.inJail ? `
     <div class="jail-box">${icon("jail")} <div><b>${esc(p.name)} is in Jail</b><small>Roll doubles to get out (attempt ${p.jailTries + 1} of 3), or pay first.</small></div></div>
     <div class="row">${btn(`Pay ${usd(s.settings.bail)} bail`, "pay-bail")}${p.jailCards ? btn("Use Jail card", "use-jail-card") : ""}</div>` : "";
-  const real = ui.realDice ? `
+  const waiting = Boolean(t.landing && !t.landing.done);
+  const doubles = t.rolled && t.dice && t.dice[0] === t.dice[1] && !p.inJail;
+  const again = doubles ? `<p class="note good">Doubles — ${waiting ? "settle this square, then roll again." : "roll again!"}</p>`
+    : waiting ? '<p class="note">Settle this square first, then roll.</p>' : "";
+  const realReady = ui.realDice && ui.realDice[0] && ui.realDice[1];
+  const real = ui.realDice && !waiting ? `
     <div class="real-dice">
       ${[0, 1].map(k => `<div class="pick">${[1, 2, 3, 4, 5, 6].map(n => `<button type="button" class="pickdie${ui.realDice[k] === n ? " on" : ""}" data-act="pick-die" data-die="${k}" data-n="${n}" aria-label="Die ${k + 1}: ${n}">${die(n, "sm")}</button>`).join("")}</div>`).join("")}
-      ${btn(ui.realDice[0] && ui.realDice[1] ? `Move ${ui.realDice[0] + ui.realDice[1]} squares` : "Pick both dice", "roll-real", {}, "primary wide", ui.realDice[0] && ui.realDice[1] ? "" : " disabled")}
+      ${btn(realReady ? `Move ${ui.realDice[0] + ui.realDice[1]} squares` : "Pick both dice", "roll-real", {}, "primary wide", realReady ? "" : " disabled")}
     </div>` : "";
-  const again = t.rolled && t.dice && t.dice[0] === t.dice[1] && !p.inJail ? '<p class="note good">Doubles — roll again!</p>' : "";
   return `${shown}${again}${jail}
     <div class="row roll-row">
-      ${btn(`${icon("dice")} Roll dice`, "roll", {}, "primary xl grow")}
-      ${btn(ui.realDice ? "Hide" : "Real dice", "toggle-real-dice", {}, "ghost")}
+      ${btn(`${icon("dice")} ${t.rolled ? "Roll again" : "Roll dice"}`, "roll", {}, "primary xl grow", waiting ? ' disabled title="Settle this square first"' : "")}
+      ${btn(ui.realDice ? "Hide" : "Real dice", "toggle-real-dice", {}, "ghost", waiting ? " disabled" : "")}
     </div>${real}`;
 }
 
@@ -137,9 +150,11 @@ function landingCard(s, ui) {
     case "rent": {
       const d = E.prop(s, l.propertyId);
       const q = rentPreview(s, p, l.propertyId);
+      const passes = l.done ? [] : E.usablePasses(s, p.id, l.propertyId);
       body = l.done ? done : `
         <p>Owned by ${ownersLine(s, d)}${q ? ` · <b>${usd(q.total)}</b> <span class="muted">(${esc(q.note)}${q.halved ? ", antitrust half rent" : ""})</span>` : ""}</p>
-        <div class="row">${btn(q ? `Pay ${usd(q.total)} rent` : "Pay rent", "pay-rent", {}, "primary grow")}${btn("Waive", "waive", { reason: "rent waived" }, "ghost")}</div>`;
+        <div class="row">${btn(q ? `Pay ${usd(q.total)} rent` : "Pay rent", "pay-rent", {}, "primary grow")}${btn("Waive", "waive", { reason: "rent waived" }, "ghost")}</div>
+        ${passes.map(pass => `<div class="row">${btn(`${icon("card")} Use ${esc(who(s, pass.grantorId))}'s rent-free pass`, "pay-rent", { pass: pass.id }, "grow")}</div>`).join("")}`;
       return `<div class="landing">${head(d.name, "", groupColor(d.group))}${body}</div>`;
     }
     case "tax":
@@ -194,7 +209,7 @@ function newsTicker(s) {
   const byCompany = Object.fromEntries((latest?.items || []).map(i => [i.companyId, i.text]));
   return `<div class="card news">
     <div class="news-head">${icon("market")} <b>Boardroom Bulletin</b> <span class="muted">round ${latest?.round ?? s.lastMoves.round}</span></div>
-    ${moves.map(m => `<div class="news-item" data-act="goto" data-tab="market"><span class="tick" style="--c:${s.players.find(p => p.id === m.companyId)?.color}">${esc(m.ticker)}</span><span class="ntext">${esc(byCompany[m.companyId] || `${m.ticker} closed at ${usd2(m.to)}.`)}</span>${changeChip(m.change)}</div>`).join("")}
+    ${moves.map(m => `<div class="news-item" data-act="goto" data-tab="market"><span class="tick" style="--c:${playerColor(s, m.companyId)}">${esc(m.ticker)}</span><span class="ntext">${esc(byCompany[m.companyId] || `${m.ticker} closed at ${usd2(m.to)}.`)}</span>${changeChip(m.change)}</div>`).join("")}
   </div>`;
 }
 
@@ -204,7 +219,7 @@ export function playView(s, ui) {
   const nextName = (() => { const order = s.players; let i = order.findIndex(x => x.id === p.id); for (let k = 0; k < order.length; k += 1) { i = (i + 1) % order.length; if (E.isActive(order[i])) return order[i].name; } return ""; })();
   return `
   ${playerStrip(s)}
-  <section class="turn card" style="--c:${p.color}">
+  <section class="turn card" style="--c:${safeColor(p.color)}">
     <div class="turn-head"><span class="turn-badge">Round ${s.round}</span><h2>${esc(p.name)}'s turn</h2><span class="muted">on ${esc(squareName(p.position))}</span></div>
     ${diceBlock(s, ui)}
     ${landingCard(s, ui)}
@@ -259,8 +274,10 @@ export function filingCard(s, f, { focus = false } = {}) {
   const timing = f.status === "scheduled" ? `<p class="muted small">Settles automatically when round ${f.settleRound} begins.</p>`
     : f.status === "stalled" ? `<p class="note warn">Could not settle: ${esc(f.note)} — retries each turn until fixed or withdrawn.</p>`
     : f.note ? `<p class="muted small">${esc(f.note)}</p>` : "";
-  const termsState = (f.kind === "contract" ? ["active", "fulfilled", "breached"].includes(f.status) : f.terms && f.status === "settled")
-    ? `<div class="row">${["fulfilled", "breached", "void"].map(st => btn(st[0].toUpperCase() + st.slice(1), "contract-status", { id: f.id, status: st }, `sm ${f.termsStatus === st ? "on" : "ghost"}`)).join("")}</div>` : "";
+  const termsState = f.kind === "policy"
+    ? (f.status === "active" ? `<div class="row">${btn("Repeal policy", "contract-status", { id: f.id, status: "void" }, "sm ghost danger")}</div>` : "")
+    : (f.kind === "contract" ? ["active", "fulfilled", "breached"].includes(f.status) : f.kind === "trade" && f.terms && f.status === "settled")
+      ? `<div class="row"><span class="muted small">Terms:</span>${["fulfilled", "breached", "void"].map(st => btn(st[0].toUpperCase() + st.slice(1), "contract-status", { id: f.id, status: st }, `sm ${f.termsStatus === st ? "on" : "ghost"}`)).join("")}</div>` : "";
   return `<article class="filing card${focus ? " focus" : ""}" id="filing-${f.id}">
     <header><span class="kind">${esc(f.kind)}</span><h3>${esc(f.title)}</h3>${statusChip(f.status)}</header>
     ${stamp(f)}
@@ -273,7 +290,7 @@ export function filingCard(s, f, { focus = false } = {}) {
 
 export function dealsView(s, ui) {
   const open = s.filings.filter(E.isOpenFiling);
-  const live = s.filings.filter(f => !E.isOpenFiling(f) && (f.status === "active" || (f.kind === "contract" && f.status === "active")));
+  const live = s.filings.filter(f => f.status === "active");
   const closed = s.filings.filter(f => !E.isOpenFiling(f) && !live.includes(f));
   const mode = E.REGULATOR_MODES[s.settings.regulator];
   return `
@@ -296,8 +313,8 @@ export function marketView(s) {
   <section class="stocks">${stocks.map(([id, st]) => {
     const owner = s.players.find(p => p.id === id);
     const book = st.status === "listed" ? E.bookValue(s, id) : 0;
-    return `<button type="button" class="stock card${st.status !== "listed" ? " delisted" : ""}" data-act="open-sheet" data-sheet="stock" data-id="${id}" style="--c:${owner.color}">
-      <div class="stock-top"><span class="tick" style="--c:${owner.color}">${esc(st.ticker)}</span><span class="muted">${esc(owner.name)}</span></div>
+    return `<button type="button" class="stock card${st.status !== "listed" ? " delisted" : ""}" data-act="open-sheet" data-sheet="stock" data-id="${esc(id)}" style="--c:${safeColor(owner.color)}">
+      <div class="stock-top"><span class="tick" style="--c:${safeColor(owner.color)}">${esc(st.ticker)}</span><span class="muted">${esc(owner.name)}</span></div>
       ${st.status === "listed" ? `<div class="stock-mid"><b class="price">${usd2(st.price)}</b>${changeChip(st.change)}</div>${sparkline(st.history)}
       <div class="muted small">book ${usd2(book)} · ${st.outstanding} sh</div>` : `<div class="muted">Delisted</div>`}
     </button>`;
@@ -395,7 +412,7 @@ export function endView(s) {
   return `<section class="end">
     <div class="confetti" aria-hidden="true">${Array.from({ length: 24 }, (_, i) => `<i style="--i:${i}"></i>`).join("")}</div>
     <div class="hero">${icon("trophy")}<h1>${esc(who(s, s.ended.winnerId))} wins!</h1><p class="muted">Game over after ${plural(s.ended.round, "round")} — ${esc(s.ended.reason)}.</p></div>
-    <div class="podium">${podium.map(r => { const place = st.indexOf(r) + 1; return `<div class="place p${place}" style="--c:${s.players.find(p => p.id === r.id).color}"><b>${esc(r.name)}</b><span>${usd(r.total)}</span><div class="step">${place}</div></div>`; }).join("")}</div>
+    <div class="podium">${podium.map(r => { const place = st.indexOf(r) + 1; return `<div class="place p${place}" style="--c:${playerColor(s, r.id)}"><b>${esc(r.name)}</b><span>${usd(r.total)}</span><div class="step">${place}</div></div>`; }).join("")}</div>
     <div class="card">${st.map((r, i) => `<div class="standing"><span class="rank">${i + 1}</span>${dot(s, r.id)}<span class="grow">${esc(r.name)}</span><span class="muted small">cash ${usd(r.cash)} · deeds ${usd(r.property)} · shares ${usd(r.stocks)}${r.debts ? ` · debts −${usd(r.debts)}` : ""}</span><b>${usd(r.total)}</b></div>`).join("")}</div>
     <div class="setup-actions">${btn("New game", "new-game", {}, "primary xl")}${btn(`${icon("share")} Export the record`, "export", {}, "ghost")}${btn("Back to the board", "review-ended", {}, "ghost")}</div>
   </section>`;

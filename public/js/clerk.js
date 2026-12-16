@@ -10,7 +10,7 @@ import { chatJson } from "./ai.js";
 
 export const ACTION_TYPES = Object.freeze([
   "end_turn", "roll", "pass_go", "transfer", "buy", "move_to", "pay_rent", "mortgage", "unmortgage", "build", "sell_building",
-  "go_to_jail", "collect_pot", "take_loan", "repay_loan", "file_trade", "file_contract", "sign", "note"
+  "go_to_jail", "collect_pot", "take_loan", "repay_loan", "file_trade", "file_contract", "sign", "note", "add_player"
 ]);
 
 /* ------------------------------------------------------------------ local parser ------------------------------------------------------------------ */
@@ -74,8 +74,12 @@ function parseClause(clause, state, players) {
   if ((m = clause.match(/^(un)?mortgage (.+)$/))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: m[1] ? "unmortgage" : "mortgage", property: sq.id } : null; }
   if ((m = clause.match(/^(?:build|add|buy) (?:a |one )?(?:house|hotel)? ?(?:on|to|for) (.+)$/))) { const sq = square(m[1]); return sq && DEED[sq.id] ? { type: "build", property: sq.id } : null; }
   if ((m = clause.match(/^sell (?:a |one )?(?:house|hotel) (?:on|from) (.+)$/))) { const sq = square(m[1]); return sq && DEED[sq.id] ? { type: "sell_building", property: sq.id } : null; }
+  if ((m = clause.match(/^add (?:a )?(?:new )?player(?: called| named)? ([a-z][a-z0-9' -]{0,19})$/))) return { type: "add_player", name: titleCase(m[1]) };
+  if ((m = clause.match(/^([a-z][a-z0-9' -]{0,19}?) (?:joins|is joining|joined|wants to join)(?: the game| us| in)?$/))) return { type: "add_player", name: titleCase(m[1]) };
   return null;
 }
+
+const titleCase = text => text.replace(/(^|[\s'-])([a-z])/g, (_, gap, c) => gap + c.toUpperCase());
 
 /** Returns a list of actions when every clause is understood, otherwise null (ask the AI). */
 export function parseLocal(text, state) {
@@ -86,7 +90,7 @@ export function parseLocal(text, state) {
   const actions = [];
   for (const clause of clauses) {
     const action = parseClause(clause, state, players);
-    if (!action || Object.values(action).some(value => value === null && value !== action.price)) return null;
+    if (!action || Object.entries(action).some(([key, value]) => value === null && key !== "price")) return null;
     actions.push(action);
   }
   return actions.length ? actions : null;
@@ -114,12 +118,13 @@ export function normalizeAction(raw) {
   const a = { type };
   const copy = (key, fn) => { if (raw[key] !== undefined && raw[key] !== null && raw[key] !== "") a[key] = fn(raw[key]); };
   ["player", "from", "to", "property", "filing", "proposer", "counterparty"].forEach(key => copy(key, v => str(v, 60)));
+  copy("name", v => str(v, 20));
   ["amount", "price", "square", "d1", "d2", "dice"].forEach(key => copy(key, num));
   copy("memo", v => str(v, 120));
   copy("title", v => str(v, 100));
   copy("terms", v => str(v, 2000));
   copy("text", v => str(v, 500));
-  if (Array.isArray(raw.parties)) a.parties = raw.parties.map(v => str(v, 10)).slice(0, 6);
+  if (Array.isArray(raw.parties)) a.parties = raw.parties.map(v => str(v, 10)).slice(0, E.MAX_PLAYERS);
   if (type === "file_trade") { a.proposerGives = normalizeAssets(raw.proposerGives); a.counterpartyGives = normalizeAssets(raw.counterpartyGives); }
   return a;
 }
@@ -156,6 +161,7 @@ export function describeAction(state, a) {
     case "file_contract": return `File contract “${a.title || "Contract"}” between ${(a.parties || []).map(id => who(state, id)).join(", ")}`;
     case "sign": return `${who(state, a.player)} signs ${state.filings.find(f => f.id === a.filing)?.title || "the filing"}`;
     case "note": return `Log a note: “${a.text}”`;
+    case "add_player": return `Add ${a.name || "a new player"} to the game with ${usd(state.settings.startingCash)}`;
     default: return a.type;
   }
 }
@@ -192,6 +198,7 @@ function applyOne(s, a, rng) {
     case "file_contract": return E.fileContract(s, { parties: a.parties, title: a.title, terms: a.terms });
     case "sign": return E.signFiling(s, a.filing, a.player);
     case "note": return E.addNote(s, a.text);
+    case "add_player": return E.addPlayer(s, a.name);
     default: throw new E.GameError(`Unknown action ${a.type}.`);
   }
 }
@@ -205,7 +212,7 @@ Your job: read what a player typed or said and either (a) propose game actions, 
 Use only ids from the context (players P1…, property ids, filing ids, square indexes 0–39). Never invent a player, property, amount, or agreement. If something material is missing or ambiguous, propose no action for it and ask in "question". Table chatter that is not a game event is not an instruction.
 
 Action types (flat objects, include only the listed fields):
-end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text}
+end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
 Trade assets: {"type":"cash","amount":N} · {"type":"property","propertyId":"...","pct":100} · {"type":"shares","companyId":"P2","shares":N,"issue":false} (issue:true only when the company sells its own new shares) · {"type":"jail_card","qty":1}
 Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer.
 
@@ -250,13 +257,24 @@ export async function askClerk(state, text) {
   return { reply: str(data.reply, 600), question: str(data.question, 400), actions, ruling, model };
 }
 
-const CONDITION_SYSTEM = `You are the regulator in a Monopoly house-rules game. The filing below was approved WITH ONE CONDITION. Write exactly one short, measurable, slightly witty condition that a table can track. Pick one mechanic: extra_round (settlement waits one more round), supermajority (shareholder votes need more than 60%), rent_relief (one rent-free landing for the other party within three rounds), disclosure (terms read aloud or shown publicly), asset_lock (named assets cannot be used in other filings until settlement). Never rewrite the bargain or invent real law.
-Return JSON: {"text":"one sentence","mechanic":"extra_round|supermajority|rent_relief|disclosure|asset_lock"}`;
+const MECHANIC_TEXT = {
+  extra_round: "extra_round (settlement waits one more round)",
+  supermajority: "supermajority (shareholder votes need more than 60%)",
+  rent_relief: "rent_relief (the counterparty grants the proposer one rent-free landing on its properties within three rounds of settlement)",
+  disclosure: "disclosure (terms read aloud or shown publicly before anyone signs)",
+  asset_lock: "asset_lock (the traded assets cannot be used in other filings until this one settles)"
+};
+
+const conditionSystem = allowed => `You are the regulator in a Monopoly house-rules game. The filing below was approved WITH ONE CONDITION. Write exactly one short, measurable, slightly witty condition that a table can track. The app enforces the mechanic you pick, so the sentence must describe exactly that mechanic. Pick one of: ${allowed.map(m => MECHANIC_TEXT[m]).join("; ")}. Never rewrite the bargain or invent real law.
+Return JSON: {"text":"one sentence","mechanic":"${allowed.join("|")}"}`;
 
 export async function writeCondition(state, filing) {
+  const allowed = E.conditionMechanics(filing);
   const summary = { kind: filing.kind, title: filing.title, parties: filing.parties.map(id => who(state, id)), gives: Object.fromEntries(Object.entries(filing.gives || {}).map(([id, assets]) => [who(state, id), assets.map(a => assetText(state, a))])), terms: filing.terms };
-  const { data, model } = await chatJson({ system: CONDITION_SYSTEM, user: JSON.stringify(summary), maxTokens: 300, timeoutMs: 30_000, temperature: 0.9 });
-  return { text: str(data.text, 300), mechanic: data.mechanic, source: model };
+  const { data, model } = await chatJson({ system: conditionSystem(allowed), user: JSON.stringify(summary), maxTokens: 300, timeoutMs: 30_000, temperature: 0.9 });
+  const text = str(data.text, 300);
+  if (!text || !allowed.includes(data.mechanic)) throw new Error("The regulator's condition did not fit this filing.");
+  return { text, mechanic: data.mechanic, source: model };
 }
 
 const NEWS_SYSTEM = `You write the "Boardroom Bulletin" for a Monopoly game where each player runs a listed company. For each stock move below, write one punchy, funny business-news headline (max 90 characters) that invents a plausible silly reason for the move. Mention the ticker. Keep it light; no real companies or people.

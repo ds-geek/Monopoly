@@ -12,7 +12,7 @@ import { setupView, playView, dealsView, marketView, boardView, logView, endView
 import { renderSheet, loanPreview } from "./sheets.js";
 import { icon, esc } from "./ui.js";
 
-export const VERSION = "2.0.0";
+export const VERSION = "2.1.0";
 
 let game = loadGame();
 let undo = game ? loadUndo() : [];
@@ -20,7 +20,8 @@ let prefs = loadPrefs();
 configureFeedback(prefs);
 
 const freshSetup = () => {
-  const names = prefs.lastNames?.length >= 3 ? [...prefs.lastNames] : ["", "", "", ""];
+  const last = Array.isArray(prefs.lastNames) ? prefs.lastNames.map(x => String(x ?? "").slice(0, 20)) : [];
+  const names = last.length >= E.MIN_PLAYERS && last.length <= E.MAX_PLAYERS ? last : ["", "", "", ""];
   return { names, startingCash: 1500, regulator: "classic", freeParking: true };
 };
 
@@ -38,6 +39,12 @@ let voiceSession = null;
 /* ------------------------------------------------------------------ state changes ------------------------------------------------------------------ */
 
 function persist() { saveGame(game, undo); }
+
+/** A fresh table: drop messages and toasts that belong to the previous game. */
+function resetTable() {
+  ui.clerk.messages = []; ui.realDice = null; ui.cardAmount = ""; ui.focus = null; ui.reviewEnded = false; ui.dealsHistory = false;
+  ui.toast = null; clearTimeout(toastTimer);
+}
 
 /** Keep a new game state as one undo step. Starting a round also writes its (local) headlines. */
 function commit(next, label, { undoable = true } = {}) {
@@ -113,7 +120,8 @@ function afterCommit() {
     pendingConditions.add(f.id);
     const id = f.id;
     const apply = condition => quietly(g => (g.filings.find(x => x.id === id)?.status === "awaiting_condition" ? E.setCondition(g, id, condition) : g));
-    const job = AI.aiReady() ? C.writeCondition(game, f).catch(() => E.localCondition()) : Promise.resolve(E.localCondition());
+    const house = () => E.localCondition(Math.random, f);
+    const job = AI.aiReady() ? C.writeCondition(game, f).catch(house) : Promise.resolve(house());
     job.then(condition => { apply(condition); sound("stamp"); }).finally(() => pendingConditions.delete(id));
   }
   keepAwake(prefs.keepAwake && !game.ended);
@@ -279,25 +287,46 @@ const actions = {
   undo: doUndo,
 
   // setup
-  "setup-add": () => { if (ui.setup.names.length < 6) ui.setup.names.push(""); render(); document.querySelector(`[name="setup-name-${ui.setup.names.length - 1}"]`)?.focus(); },
-  "setup-remove": d => { ui.setup.names.splice(Number(d.index), 1); render(); },
+  "setup-add": () => { if (ui.setup.names.length < E.MAX_PLAYERS) ui.setup.names.push(""); render(); document.querySelector(`[name="setup-name-${ui.setup.names.length - 1}"]`)?.focus(); },
+  "setup-remove": d => { if (ui.setup.names.length > E.MIN_PLAYERS) ui.setup.names.splice(Number(d.index), 1); render(); },
+  "setup-count": d => {
+    const names = ui.setup.names;
+    if (Number(d.delta) > 0 && names.length < E.MAX_PLAYERS) names.push("");
+    if (Number(d.delta) < 0 && names.length > E.MIN_PLAYERS) names.pop();
+    haptic("light"); render();
+  },
   "start-game": () => {
     try {
-      const names = ui.setup.names.map(x => x.trim()).filter(Boolean);
+      // A blank row plays under its placeholder name, so the count on screen is the count in the game.
+      const names = ui.setup.names.map((x, i) => x.trim() || `Player ${i + 1}`);
       const next = E.createGame(names, { startingCash: ui.setup.startingCash, regulator: ui.setup.regulator, freeParking: ui.setup.freeParking });
-      prefs.lastNames = names; savePrefs(prefs);
+      prefs.lastNames = ui.setup.names.map(x => x.trim()); savePrefs(prefs);
       undo = []; game = null;
+      resetTable();
       commit(next, "start", { undoable: false });
-      ui.tab = "play"; ui.reviewEnded = false; ui.clerk.messages = [];
+      ui.tab = "play";
       sound("turn"); haptic("success");
       render();
     } catch (error) { failed(error); }
   },
   import: () => $("import-file").click(),
-  "import-confirm": () => { const next = ui.pendingImport; ui.pendingImport = null; if (!next) return; undo = []; game = null; commit(next, "import", { undoable: false }); ui.sheet = null; ui.tab = "play"; toast(`Loaded “${next.name}”, round ${next.round}.`); render(); },
-  export: async () => { if (!game) return; const how = await shareFile(`boardroom-chaos-round-${game.round}.json`, E.exportGame(game)); if (how === "downloaded") toast("Saved game downloaded."); },
+  "import-confirm": () => { const next = ui.pendingImport; ui.pendingImport = null; if (!next) return; undo = []; game = null; resetTable(); commit(next, "import", { undoable: false }); ui.sheet = null; ui.tab = "play"; toast(`Loaded “${next.name}”, round ${next.round}.`); render(); },
+  export: async () => {
+    if (!game) return;
+    try {
+      const how = await shareFile(`boardroom-chaos-round-${game.round}.json`, E.exportGame(game));
+      if (how === "downloaded") toast("Saved game downloaded.");
+    } catch (error) { toast(`Could not export the game: ${error.message || error}`, { kind: "warn" }); }
+  },
+  "add-player": () => {
+    const name = String(val("new-name") || "").trim();
+    if (run("add player", g => E.addPlayer(g, name), { fx: "turn" })) {
+      const p = game.players[game.players.length - 1];
+      toast(`${p.name} joined with ${E.money(game.settings.startingCash)} and lists ${p.ticker}.`);
+    }
+  },
   "confirm-new": () => confirmSheet("Start a new game?", "The current game will be closed. Export it first if you want to keep the record.", "new-game", { confirm: "New game", danger: true }),
-  "new-game": () => { game = null; undo = []; persist(); ui.setup = freshSetup(); ui.sheet = null; ui.tab = "play"; ui.clerk.messages = []; keepAwake(false); render(); },
+  "new-game": () => { game = null; undo = []; persist(); resetTable(); ui.setup = freshSetup(); ui.sheet = null; ui.tab = "play"; keepAwake(false); render(); },
   "confirm-end": () => confirmSheet("End the game now?", "The highest net worth wins. You can still review the board afterwards.", "end-game", { confirm: "End game" }),
   "end-game": () => run("end game", g => E.endGame(g), { fx: "jackpot" }),
   "review-ended": () => { ui.reviewEnded = true; render(); },
@@ -312,7 +341,7 @@ const actions = {
   "go-to-jail": d => run("go to jail", g => E.goToJail(g, d.id)),
   "buy-landing": () => run("buy", g => E.buyProperty(g, g.turn.playerId, g.turn.landing.propertyId), { fx: "cash" }),
   waive: d => run(d.reason || "skip", g => E.waiveLanding(g, d.reason)),
-  "pay-rent": () => run("rent", g => E.payLandingRent(g), { fx: "cash" }),
+  "pay-rent": d => run(d.pass ? "rent-free pass" : "rent", g => E.payLandingRent(g, { passId: d.pass || null }), { fx: d.pass ? "stamp" : "cash" }),
   "pay-tax": () => run("tax", g => E.payLandingTax(g), { fx: "cash" }),
   "collect-pot": d => run("jackpot", g => E.collectPot(g, d.id || g.turn.playerId), { fx: "jackpot" }),
   "card-amount": d => { ui.cardAmount = d.n; render(); },
@@ -380,7 +409,7 @@ const actions = {
   sign: d => run("sign", g => E.signFiling(g, d.id, d.party), { fx: "stamp" }),
   vote: d => run("vote", g => E.castVote(g, d.id, d.company, d.holder, d.choice)),
   withdraw: d => run("withdraw", g => E.withdrawFiling(g, d.id)),
-  "local-condition": d => run("condition", g => E.setCondition(g, d.id, E.localCondition()), { fx: "stamp" }),
+  "local-condition": d => run("condition", g => E.setCondition(g, d.id, E.localCondition(Math.random, g.filings.find(f => f.id === d.id))), { fx: "stamp" }),
   "contract-status": d => run(`mark ${d.status}`, g => E.setContractStatus(g, d.id, d.status)),
   "toggle-history": () => { ui.dealsHistory = !ui.dealsHistory; },
 
@@ -501,6 +530,7 @@ document.addEventListener("submit", event => {
 
 document.addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && event.target.name === "clerk-text") { event.preventDefault(); clerkSend(event.target.value); }
+  if (event.key === "Enter" && event.target.name === "new-name") { event.preventDefault(); actions["add-player"](); }
   if (event.key === "Escape" && ui.sheet) { ui.sheet = null; render(); }
   if ((event.ctrlKey || event.metaKey) && event.key === "z" && !/INPUT|TEXTAREA/.test(event.target.tagName)) { event.preventDefault(); doUndo(); }
 });
@@ -556,6 +586,17 @@ function renderToast() {
   $("toast").innerHTML = t ? `<div class="toast ${t.kind}" role="status">${esc(t.text)}${t.action ? `<button type="button" class="btn sm" data-act="${t.action.act}"${Object.entries(t.action.data || {}).map(([k, v]) => ` data-${k}="${esc(v)}"`).join("")}>${esc(t.action.label)}</button>` : ""}</div>` : "";
 }
 
+/** With many players the strip scrolls sideways: keep its position across renders and the player up in view. */
+function keepStripInView(previous) {
+  const strip = document.querySelector(".strip");
+  if (!strip) return;
+  strip.scrollLeft = previous;
+  const current = strip.querySelector(".pchip.current");
+  if (!current) return;
+  const box = strip.getBoundingClientRect(), chip = current.getBoundingClientRect();
+  if (chip.left < box.left || chip.right > box.right) strip.scrollLeft = Math.max(0, strip.scrollLeft + chip.left - box.left - 12);
+}
+
 let lastSheetKey = null;
 function render() {
   const active = document.activeElement;
@@ -563,6 +604,7 @@ function render() {
   const selection = focusName && typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null;
   const sheetKey = ui.sheet ? `${ui.sheet.type}:${ui.sheet.id || ""}` : null;
   const sheetScroll = sheetKey === lastSheetKey ? document.querySelector("#sheet .sheet-body")?.scrollTop : 0;
+  const stripScroll = document.querySelector(".strip")?.scrollLeft || 0;
 
   $("top").innerHTML = topBar();
   $("view").innerHTML = mainView();
@@ -575,6 +617,7 @@ function render() {
 
   const body = document.querySelector("#sheet .sheet-body");
   if (body && sheetScroll) body.scrollTop = sheetScroll;
+  keepStripInView(stripScroll);
   lastSheetKey = sheetKey;
   if (focusName) {
     const el = document.querySelector(`[name="${focusName}"]`);
@@ -596,7 +639,8 @@ initNative({
 });
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && game) keepAwake(prefs.keepAwake && !game.ended); });
 
-if (!game && isNative()) loadNativeBackup().then(saved => { if (saved && !game) { game = saved; undo = []; render(); } });
+if (isNative()) $("import-file")?.removeAttribute("accept"); // Android's picker greys out .json files saved by other apps.
+if (!game && isNative()) loadNativeBackup().then(saved => { if (saved && !game) { game = saved; undo = []; persist(); afterCommit(); render(); } });
 if (!isNative() && "serviceWorker" in navigator && location.protocol.startsWith("http")) {
   window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
 }

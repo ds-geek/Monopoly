@@ -1,6 +1,6 @@
 {
   "name": "boardroom-chaos-mobile",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "description": "Capacitor shell that packages the Boardroom Chaos web app for Android.",
@@ -16,8 +16,10 @@
     "@capacitor/android": "^9.2.0",
     "@capacitor/app": "^9.0.2",
     "@capacitor/core": "^9.2.0",
+    "@capacitor/filesystem": "^9.0.0",
     "@capacitor/haptics": "^9.0.0",
     "@capacitor/preferences": "^9.0.2",
+    "@capacitor/share": "^9.0.2",
     "@capacitor/splash-screen": "^9.0.2",
     "@capacitor/status-bar": "^9.0.2"
   },
