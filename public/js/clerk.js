@@ -10,7 +10,7 @@ import { chatJson, WRITER_MODEL } from "./ai.js";
 
 export const ACTION_TYPES = Object.freeze([
   "end_turn", "roll", "pass_go", "transfer", "buy", "move_to", "pay_rent", "mortgage", "unmortgage", "build", "sell_building",
-  "go_to_jail", "collect_pot", "take_loan", "repay_loan", "file_trade", "file_contract", "sign", "note", "add_player"
+  "go_to_jail", "collect_pot", "take_loan", "repay_loan", "buy_shares", "file_trade", "file_contract", "sign", "note", "add_player"
 ]);
 
 /* ------------------------------------------------------------------ local parser ------------------------------------------------------------------ */
@@ -69,6 +69,7 @@ function parseClause(clause, state, players) {
   if ((m = clause.match(new RegExp(`^${P} (?:collects?|takes?|wins?|gets?) (?:the )?(?:free parking|jackpot|pot)(?: jackpot)?$`)))) return { type: "collect_pot", player: players.id(m[1]) };
   if ((m = clause.match(new RegExp(`^${P} (?:goes|go|went|is sent|was sent) to jail$`)))) return { type: "go_to_jail", player: players.id(m[1]) };
   if ((m = clause.match(new RegExp(`^${P} (?:pays?|paid) (?:the )?rent (?:on|for|at) (.+)$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "pay_rent", player: players.id(m[1]), property: sq.id } : null; }
+  if ((m = clause.match(new RegExp(`^${P} (?:buys?|bought|purchases?|purchased) ${N} (?:worth )?(?:of )?${P}(?:'s)? (?:stock|shares?)$`)))) return { type: "buy_shares", player: players.id(m[1]), company: players.id(m[3]), amount: Number(m[2]) };
   if ((m = clause.match(new RegExp(`^${P} (?:buys?|bought|purchases?|purchased) (.+?)(?: for ${N})?$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "buy", player: players.id(m[1]), property: sq.id, price: m[3] ? Number(m[3]) : null } : null; }
   if ((m = clause.match(new RegExp(`^${P} (?:landed|lands|is|moves?|moved|goes|went) (?:on|to) (.+)$`)))) { const sq = square(m[2]); return sq ? { type: "move_to", player: players.id(m[1]), square: sq.index } : null; }
   if ((m = clause.match(/^(un)?mortgage (.+)$/))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: m[1] ? "unmortgage" : "mortgage", property: sq.id } : null; }
@@ -123,7 +124,7 @@ export function normalizeAction(raw) {
   if (!ACTION_TYPES.includes(type)) return null;
   const a = { type };
   const copy = (key, fn) => { if (raw[key] !== undefined && raw[key] !== null && raw[key] !== "") a[key] = fn(raw[key]); };
-  ["player", "from", "to", "property", "filing", "proposer", "counterparty"].forEach(key => copy(key, v => str(v, 60)));
+  ["player", "from", "to", "property", "filing", "proposer", "counterparty", "company"].forEach(key => copy(key, v => str(v, 60)));
   copy("name", v => str(v, 20));
   ["amount", "price", "square", "d1", "d2", "dice"].forEach(key => copy(key, num));
   copy("memo", v => str(v, 120));
@@ -142,7 +143,10 @@ const usd = value => E.money(value);
 function assetText(state, a) {
   if (a.type === "cash") return usd(a.amount);
   if (a.type === "property") return `${a.pct < 100 ? `${a.pct}% of ` : ""}${deedName(a.propertyId)}`;
-  if (a.type === "shares") return `${a.shares} ${a.issue ? "new " : ""}${state.stocks[a.companyId]?.ticker || a.companyId} shares`;
+  if (a.type === "shares") {
+    const price = state.stocks[a.companyId]?.price;
+    return `${a.shares} ${a.issue ? "new " : ""}${state.stocks[a.companyId]?.ticker || a.companyId} shares${price ? ` (${usd(a.shares * price)} at market)` : ""}`;
+  }
   return `${a.qty} Jail card${a.qty > 1 ? "s" : ""}`;
 }
 
@@ -150,7 +154,7 @@ export function describeAction(state, a) {
   switch (a.type) {
     case "end_turn": return "End the current turn";
     case "roll": return a.d1 ? `Roll ${a.d1} + ${a.d2} for ${who(state, state.turn.playerId)}` : `Roll the dice for ${who(state, state.turn.playerId)}`;
-    case "pass_go": return `${who(state, a.player)} collects ${usd(state.settings.goSalary)} for passing GO`;
+    case "pass_go": return `${who(state, a.player)} collects ${usd(E.goSalary(state))} for passing GO`;
     case "transfer": return `${capital(who(state, a.from))} pays ${who(state, a.to)} ${usd(a.amount)}${a.memo ? ` (${a.memo})` : ""}`;
     case "buy": return `${who(state, a.player)} buys ${deedName(a.property)}${a.price ? ` for ${usd(a.price)}` : ""}`;
     case "move_to": return `Move ${who(state, a.player)} to ${SQUARES[a.square]?.name || "?"}`;
@@ -163,6 +167,11 @@ export function describeAction(state, a) {
     case "collect_pot": return `${who(state, a.player)} collects the Free Parking jackpot`;
     case "take_loan": return `${who(state, a.player)} borrows ${usd(a.amount)} from the bank`;
     case "repay_loan": return `${who(state, a.player)} repays their bank loan`;
+    case "buy_shares": {
+      const stock = state.stocks[a.company], q = E.shareQuote(state, a.company, a.amount);
+      const ticker = stock?.ticker || a.company;
+      return q.shares ? `${who(state, a.player)} buys ${q.shares} new ${ticker} share${q.shares === 1 ? "" : "s"} at the market price, ${E.sharePrice(q.price)}: ${usd(q.cost)} to ${who(state, a.company)}` : `${who(state, a.player)} buys ${usd(a.amount)} of ${ticker} stock at the market price`;
+    }
     case "file_trade": return `File trade: ${who(state, a.proposer)} gives ${(a.proposerGives || []).map(x => assetText(state, x)).join(" + ") || "nothing"} ⇄ ${who(state, a.counterparty)} gives ${(a.counterpartyGives || []).map(x => assetText(state, x)).join(" + ") || "nothing"}${a.terms ? `; terms: “${a.terms}”` : ""}`;
     case "file_contract": return `File contract “${a.title || "Contract"}” between ${(a.parties || []).map(id => who(state, id)).join(", ")}`;
     case "sign": return `${who(state, a.player)} signs ${state.filings.find(f => f.id === a.filing)?.title || "the filing"}`;
@@ -200,6 +209,7 @@ function applyOne(s, a, rng) {
     case "collect_pot": return E.collectPot(s, a.player);
     case "take_loan": return E.takeLoan(s, a.player, a.amount);
     case "repay_loan": { const loan = E.openLoans(s, a.player)[0]; if (!loan) throw new E.GameError("No open bank loan."); return E.repayLoan(s, loan.id); }
+    case "buy_shares": return E.buyShares(s, a.player, a.company, a.amount);
     case "file_trade": return E.fileTrade(s, { proposerId: a.proposer, counterpartyId: a.counterparty, gives: { [a.proposer]: a.proposerGives || [], [a.counterparty]: a.counterpartyGives || [] }, title: a.title, terms: a.terms }, rng);
     case "file_contract": return E.fileContract(s, { parties: a.parties, title: a.title, terms: a.terms });
     case "sign": return E.signFiling(s, a.filing, a.player);
@@ -218,9 +228,9 @@ Your job: read what a player typed or said and either (a) propose game actions, 
 Use only ids from the context (players P1…, property ids, filing ids, square indexes 0–39). Never invent a player, property, amount, or agreement. If something material is missing or ambiguous, propose no action for it and ask in "question". Table chatter that is not a game event is not an instruction. Refer to players by name (or as "they"); never guess anyone's gender.
 
 Each action is one flat JSON object whose "type" names it, with only that type's fields, e.g. {"type":"pay_rent","player":"P4","property":"boardwalk"} or {"type":"transfer","from":"P1","to":"POT","amount":15,"memo":"Speeding fine"}. Types and fields:
-end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
+end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on another company's new shares at the market price; company is that company's player id from the context, never its ticker) · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
 Trade assets: {"type":"cash","amount":N} · {"type":"property","propertyId":"...","pct":100} · {"type":"shares","companyId":"P2","shares":N,"issue":false} (issue:true only when the company sells its own new shares) · {"type":"jail_card","qty":1}
-Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer.
+Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer. Buying a company's new shares at the market price is buy_shares, not a trade.
 You cannot file mergers or company policies: players start those in the Deals tab (New, then Merger or Policy). Explain the fees and steps instead, with no action.
 
 Rulings: cite rule ids, rely only on the rules, signed filings, state, and ledger; never enforce unrecorded promises or invent penalties. If facts are missing, say so and suggest the table vote.
@@ -242,6 +252,8 @@ export function clerkContext(s) {
     stocks: Object.fromEntries(Object.entries(s.stocks).map(([id, st]) => [id, { ticker: st.ticker, price: st.price, holdings: st.holdings, status: st.status }])),
     filings: s.filings.slice(0, 15).map(f => ({ id: f.id, kind: f.kind, title: f.title, parties: f.parties, status: f.status, terms: f.terms || undefined, condition: f.regulator?.condition?.text, settleRound: f.settleRound || undefined, signed: Object.keys(f.signatures) })),
     pot: s.pot,
+    news: E.activeEvents(s).map(e => e.text),
+    rules: { jackpotTax: s.settings.jackpotTax, breakingNews: s.settings.breakingNews, goSalary: E.goSalary(s) },
     recentLedger: s.ledger.slice(-25).map(e => `r${e.round} ${e.text}`)
   };
 }
@@ -266,24 +278,22 @@ export async function askClerk(state, text) {
   return { reply: str(data.reply, 600), question: str(data.question, 400), actions, ruling, model };
 }
 
-const MECHANIC_TEXT = {
-  extra_round: "extra_round (settlement waits one more round)",
-  supermajority: "supermajority (shareholder votes need more than 60%)",
-  rent_relief: "rent_relief (the counterparty grants the proposer one rent-free landing on its properties within three rounds of settlement)",
-  disclosure: "disclosure (terms read aloud or shown publicly before anyone signs)",
-  asset_lock: "asset_lock (the traded assets cannot be used in other filings until this one settles)"
-};
+const CONDITION_SYSTEM = `You are the regulator in a Monopoly house-rules game. The filing below was approved on ONE condition, and the app has already decided what it costs: that is "effect", and the app enforces it whatever you write. Word it as one short, slightly witty regulator ruling (at most 35 words) that states the effect exactly: keep every dollar amount, round number, colour group and the vote share. Do not add costs, soften it, change the deal, read terms aloud, or invent real law. Refer to players by name, never as he, she, his or her.
+Return JSON: {"text":"one sentence"}`;
 
-const conditionSystem = allowed => `You are the regulator in a Monopoly house-rules game. The filing below was approved WITH ONE CONDITION. Write exactly one short, measurable, slightly witty condition that a table can track. The app enforces the mechanic you pick, so the sentence must describe exactly that mechanic. Pick one of: ${allowed.map(m => MECHANIC_TEXT[m]).join("; ")}. Never rewrite the bargain or invent real law.
-Return JSON: {"text":"one sentence","mechanic":"${allowed.join("|")}"}`;
-
+/**
+ * Word the regulator's condition. The regulator drew the mechanic when it reviewed the filing and the
+ * engine sized it; the writer model only words it, and a wording that drops the cost is refused (the
+ * app then uses the plain house wording).
+ */
 export async function writeCondition(state, filing) {
-  const allowed = E.conditionMechanics(filing);
-  const summary = { kind: filing.kind, title: filing.title, parties: filing.parties.map(id => who(state, id)), gives: Object.fromEntries(Object.entries(filing.gives || {}).map(([id, assets]) => [who(state, id), assets.map(a => assetText(state, a))])), terms: filing.terms };
-  const { data, model } = await chatJson({ system: conditionSystem(allowed), user: JSON.stringify(summary), maxTokens: 300, timeoutMs: 30_000, temperature: 0.9, model: WRITER_MODEL, purpose: "writer" });
-  const text = str(data.text, 300);
-  if (!text || !allowed.includes(data.mechanic)) throw new Error("The regulator's condition did not fit this filing.");
-  return { text, mechanic: data.mechanic, source: model };
+  const house = E.houseCondition(state, filing);
+  const effect = E.conditionEffect(state, filing, { mechanic: house.mechanic, ...E.conditionTerms(state, filing, house.mechanic) });
+  const summary = { kind: filing.kind, title: filing.title, parties: filing.parties.map(id => who(state, id)), gives: Object.fromEntries(Object.entries(filing.gives || {}).map(([id, assets]) => [who(state, id), assets.map(a => assetText(state, a))])), terms: filing.terms, effect };
+  const { data, model } = await chatJson({ system: CONDITION_SYSTEM, user: JSON.stringify(summary), maxTokens: 300, timeoutMs: 30_000, temperature: 0.9, model: WRITER_MODEL, purpose: "writer" });
+  const text = str(data?.text, 300);
+  if (!text || !E.wordingKeeps(text, effect)) throw new Error("The regulator's wording left out what the condition costs.");
+  return { text, mechanic: house.mechanic, source: model };
 }
 
 const NEWS_SYSTEM = `You write the "Boardroom Bulletin" for a Monopoly game where each player runs a listed company. For each stock move below, write one punchy, funny business-news headline (max 90 characters) that invents a plausible silly reason for the move. Mention the ticker. Keep it light; no real companies or people.

@@ -78,3 +78,29 @@ test("late arrivals can be added by voice or text", () => {
   assert.deepEqual(normalizeAction({ type: "add_player", name: "  Zoë the Magnificent Banker  " }), { type: "add_player", name: "Zoë the Magnificent " });
   assert.equal(normalizeAction({ type: "file_contract", parties: ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9"] }).parties.length, 8);
 });
+
+test("buying a company's new shares at the market price, by dollar amount", () => {
+  let s = game();
+  assert.deepEqual(parseLocal("Sam buys $150 of Alex's stock", s), [{ type: "buy_shares", player: "P1", company: "P2", amount: 150 }]);
+  assert.deepEqual(parseLocal("jo bought 100 worth of pri shares", s), [{ type: "buy_shares", player: "P4", company: "P3", amount: 100 }]);
+  assert.deepEqual(normalizeAction({ buy_shares: { player: "P1", company: "P2", amount: "150" } }), { type: "buy_shares", player: "P1", company: "P2", amount: 150 });
+  // At $14.37 a share, $150 buys 10 shares for $143.70, rounded to $144; the company gets the money.
+  s = JSON.parse(E.exportGame(s));
+  s.stocks.P2.price = 14.37;
+  s = E.importGame(JSON.stringify(s));
+  const [action] = parseLocal("Sam buys $150 of Alex's stock", s);
+  assert.equal(describeAction(s, action), "Sam buys 10 new ALE shares at the market price, $14.37: $144 to Alex");
+  const t = applyActions(s, [action]);
+  assert.deepEqual([t.players[0].cash, t.players[1].cash, t.stocks.P2.holdings.P1, t.stocks.P2.outstanding], [1356, 1644, 10, 110]);
+  assert.throws(() => applyActions(s, [{ ...action, amount: 10 }]), /doesn't buy one ALE share at \$14\.37/);
+  assert.throws(() => applyActions(s, [{ ...action, company: "P1" }]), /can't buy its own new shares/);
+});
+
+test("a save with an impossible story or condition is refused", () => {
+  const j = JSON.parse(E.exportGame(game()));
+  j.events = [{ id: "news-1", kind: "rent_boom", round: 1, until: 2, group: "Brown", factor: 2, title: "Brown rents double", text: "Tourist season." }];
+  assert.equal(E.importGame(JSON.stringify(j)).events.length, 1);
+  for (const bad of [{ factor: 1e9 }, { until: -1 }, { amount: 1.5 }, { kind: "alien_invasion" }]) {
+    assert.throws(() => E.importGame(JSON.stringify({ ...j, events: [{ ...j.events[0], ...bad }] })), /Invalid breaking news/);
+  }
+});

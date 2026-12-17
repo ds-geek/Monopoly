@@ -145,10 +145,11 @@ test("a conditional approval waits for its condition, which clears signatures", 
   const id = s.filings[0].id;
   assert.equal(s.filings[0].status, "awaiting_condition");
   assert.throws(() => E.signFiling(s, id, "P2"), /not open/);
-  s = E.setCondition(s, id, { text: "Waits a round.", mechanic: "extra_round" });
+  s = E.setCondition(s, id, { text: "Waits two rounds.", mechanic: "extra_round" });
   assert.deepEqual(s.filings[0].signatures, {});
+  assert.equal(E.conditionEffect(s, s.filings[0]), "Settlement waits two extra rounds.");
   s = E.signFiling(E.signFiling(s, id, "P1"), id, "P2");
-  assert.equal(s.filings[0].settleRound, s.round + 3);
+  assert.equal(s.filings[0].settleRound, s.round + 4, "two rounds on top of the usual two");
   s = E.fileTrade(s, { proposerId: "P3", counterpartyId: "P4", gives: { P3: [{ type: "cash", amount: 10 }], P4: [] } }, fixed(0.9));
   assert.equal(s.filings[0].status, "rejected");
 });
@@ -302,27 +303,144 @@ test("filings add up repeated assets, so the same deed, shares or card cannot be
   assert.equal(file([{ type: "property", propertyId: "boardwalk", pct: 50 }, { type: "jail_card" }]).filings.length, 1);
 });
 
-test("an asset-lock condition keeps the traded deed out of other filings until settlement", () => {
-  let s = give(game({ regulator: "classic" }), "P2", "boardwalk");
-  s = E.fileTrade(s, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 100 }], P2: [{ type: "property", propertyId: "boardwalk" }] } }, fixed(0.3));
+test("an asset lock from a 2.2 save still keeps the traded deed out of other filings until settlement", () => {
+  let s = give(game(), "P2", "boardwalk");
+  s = E.fileTrade(s, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 100 }], P2: [{ type: "property", propertyId: "boardwalk" }] } }, fixed(0.05));
   const id = s.filings[0].id;
-  s = E.setCondition(s, id, { text: "Boardwalk is frozen until this closes.", mechanic: "asset_lock" });
-  assert.equal(s.filings[0].regulator.condition.mechanic, "asset_lock");
+  s = JSON.parse(JSON.stringify(s));
+  s.filings[0].regulator = { outcome: "conditional", draw: 30, condition: { text: "Boardwalk is frozen until this closes.", mechanic: "asset_lock", source: "house" } };
+  s = E.importGame(JSON.stringify(s));
+  assert.equal(E.conditionEffect(s, s.filings[0]), "The assets in this filing can't be used in another filing until it settles.");
   const rival = st => E.fileTrade(st, { proposerId: "P2", counterpartyId: "P3", gives: { P2: [{ type: "property", propertyId: "boardwalk" }], P3: [] } }, fixed(0.05));
   assert.throws(() => rival(s), /locked by/);
   s = E.withdrawFiling(s, id);
   assert.equal(rival(s).filings[0].status, "awaiting_signatures", "withdrawing releases the lock");
 });
 
-test("conditions match the filing: a contract-free policy never gets a trade-only mechanic", () => {
+test("conditions match the filing, and every one of them costs something", () => {
   let s = game({ regulator: "classic" });
   s = E.filePolicy(s, { companyId: "P1", title: "Loyalty", terms: "Shareholders pay half rent." }, fixed(0.3));
   const id = s.filings[0].id;
-  assert.deepEqual(E.conditionMechanics(s.filings[0]), ["extra_round", "disclosure", "supermajority"]);
+  assert.deepEqual(E.conditionMechanics(s.filings[0], s), ["levy", "extra_round", "supermajority", "sunset"]);
+  assert.ok(E.conditionMechanics(s.filings[0], s).includes(s.filings[0].regulator.mechanic), "the regulator drew the condition at review");
   s = E.setCondition(s, id, { text: "Free landing for the counterparty.", mechanic: "rent_relief" });
-  assert.equal(s.filings[0].regulator.condition.mechanic, "extra_round", "an impossible mechanic becomes a house condition");
+  assert.equal(s.filings[0].regulator.condition.mechanic, s.filings[0].regulator.mechanic, "an impossible mechanic gives way to the regulator's draw");
   assert.equal(s.filings[0].regulator.condition.source, "house");
-  for (let i = 0; i < 20; i += 1) assert.ok(E.conditionMechanics(s.filings[0]).includes(E.localCondition(seeded(i + 1), s.filings[0]).mechanic));
+  assert.match(s.filings[0].regulator.condition.text, /^Approved on one condition: /);
+  assert.ok(!E.CONDITION_MECHANICS.includes("disclosure"), "reading the terms aloud costs nothing, so it is gone");
+  // A cash-only trade with a counterparty who owns nothing: no free landing, no building freeze.
+  let t = game({ regulator: "classic" });
+  t = E.fileTrade(t, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 10 }], P2: [] } }, fixed(0.3));
+  assert.deepEqual(E.conditionMechanics(t.filings[0], t), ["levy", "extra_round"]);
+  for (let i = 1; i <= 30; i += 1) {
+    const u = E.fileTrade(give(game({ regulator: "classic" }), "P2", "boardwalk"), { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 500 }], P2: [{ type: "property", propertyId: "boardwalk" }] } }, seeded(i));
+    const f = u.filings[0];
+    if (f.status === "awaiting_condition") assert.ok(["levy", "extra_round", "rent_relief", "no_build"].includes(f.regulator.mechanic));
+  }
+});
+
+test("a levy scales with the deal, is paid at settlement, and stalls the deal if a side can't pay", () => {
+  let s = give(game({ regulator: "classic" }), "P2", "boardwalk");
+  s = E.fileTrade(s, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 500 }], P2: [{ type: "property", propertyId: "boardwalk" }] } }, fixed(0.3));
+  const id = s.filings[0].id;
+  s = E.setCondition(s, id, { text: "Pay up.", mechanic: "levy" });
+  assert.equal(s.filings[0].regulator.condition.value, 45, "5% of $900 changing hands, each side");
+  assert.equal(E.conditionEffect(s, s.filings[0]), "Each side pays a $45 levy into the Free Parking pot when it settles.");
+  s = E.signFiling(E.signFiling(s, id, "P1"), id, "P2");
+  const pot = s.pot, p1 = cash(s, "P1"), p2 = cash(s, "P2");
+  s = endRound(endRound(s));
+  assert.equal(s.filings[0].status, "settled");
+  assert.equal(s.pot - pot >= 90, true, "both levies went into the pot");
+  assert.equal(cash(s, "P1") <= p1 - 500 - 45 + 200 * 2, true);
+  assert.ok(cash(s, "P2") >= p2 + 500 - 45 - 1, "the seller got the price, less its levy");
+  // A side that can't pay stalls the deal instead of settling it for free.
+  let t = give(game({ regulator: "classic" }), "P2", "boardwalk");
+  t = E.fileTrade(t, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 500 }], P2: [{ type: "property", propertyId: "boardwalk" }] } }, fixed(0.3));
+  t = E.setCondition(t, t.filings[0].id, { text: "Pay up.", mechanic: "levy" });
+  t = E.signFiling(E.signFiling(t, t.filings[0].id, "P1"), t.filings[0].id, "P2");
+  t = E.transfer(t, "P1", "P3", cash(t, "P1") - 520);
+  t = endRound(endRound(t, fixed(0.99)), fixed(0.99));
+  assert.equal(t.filings[0].status, "stalled");
+  assert.match(t.filings[0].note, /can't pay the \$45 regulator levy/);
+});
+
+test("a building freeze blocks the traded group for three rounds after settlement", () => {
+  let s = give(game({ regulator: "classic" }), "P2", "park-place", "boardwalk");
+  s = E.fileTrade(s, { proposerId: "P1", counterpartyId: "P2", gives: { P1: [{ type: "cash", amount: 600 }], P2: [{ type: "property", propertyId: "park-place" }, { type: "property", propertyId: "boardwalk" }] } }, fixed(0.3));
+  const id = s.filings[0].id;
+  s = E.setCondition(s, id, { text: "No hotels yet.", mechanic: "no_build" });
+  assert.equal(E.conditionEffect(s, s.filings[0]), "No houses or hotels in the Dark Blue group for three rounds after it settles.");
+  s = E.signFiling(E.signFiling(s, id, "P1"), id, "P2");
+  s = endRound(endRound(s));
+  assert.equal(s.filings[0].status, "settled");
+  const until = s.filings[0].regulator.condition.until;
+  assert.equal(until, s.round + 3);
+  assert.throws(() => E.changeBuildings(s, "boardwalk", 1), /No building in the Dark Blue group until round/);
+  while (s.round < until) s = endRound(s);
+  assert.equal(E.changeBuildings(s, "boardwalk", 1).props.boardwalk.buildings, 1);
+});
+
+test("a sunset condition ends a policy after six rounds, and a two-thirds vote is harder to pass", () => {
+  let s = game({ regulator: "classic" });
+  s = E.filePolicy(s, { companyId: "P1", title: "Dividend", terms: "10% of revenue to shareholders." }, fixed(0.3));
+  s = E.setCondition(s, s.filings[0].id, { text: "Six rounds only.", mechanic: "sunset" });
+  s = E.signFiling(s, s.filings[0].id, "P1");
+  s = endRound(endRound(s));
+  assert.equal(s.filings[0].status, "active");
+  assert.equal(E.conditionEffect(s, s.filings[0]), `The policy lapses at the start of round ${s.filings[0].expiresRound}.`);
+  while (s.round < s.filings[0].expiresRound) s = endRound(s);
+  assert.equal(s.filings[0].status, "lapsed");
+  let t = game({ regulator: "classic" });
+  t = E.fileTrade(t, { proposerId: "P2", counterpartyId: "P1", gives: { P2: [{ type: "shares", companyId: "P2", shares: 10, issue: true }], P1: [{ type: "cash", amount: 150 }] } }, fixed(0.3));
+  t = E.setCondition(t, t.filings[0].id, { text: "Two thirds.", mechanic: "supermajority" });
+  assert.equal(E.conditionEffect(t, t.filings[0]), "Every shareholder vote needs at least two-thirds.");
+  assert.equal(E.voteTally({ snapshot: { a: 2, b: 1 }, total: 3, ballots: { a: "yes" } }, t.filings[0].threshold).passed, true, "exactly two-thirds passes");
+  assert.equal(E.voteTally({ snapshot: { a: 64, b: 36 }, total: 100, ballots: { a: "yes" } }, t.filings[0].threshold).passed, false);
+});
+
+test("tickers keep a player's number, so Player 3 lists as PL3", () => {
+  assert.deepEqual(E.createGame(["Player 1", "Player 2", "Player 3", "Player 4"]).players.map(p => p.ticker), ["PL1", "PL2", "PL3", "PL4"]);
+  assert.deepEqual(E.createGame(["Sam", "Samir", "Alex", "Alexa"]).players.map(p => p.ticker), ["SAM", "SIR", "ALE", "AXA"]);
+  assert.equal(new Set(E.createGame(["Ann", "Anne", "Annie", "Annabel", "Anna", "Annika"]).players.map(p => p.ticker)).size, 6);
+});
+
+test("the jackpot tax runs from 10% to 110%, and its brackets contradict each other", () => {
+  const net = n => E.jackpotTax(n).net;
+  assert.deepEqual([100, 200, 400, 500, 800, 1200, 1500].map(net), [90, 180, 320, 310, 550, 710, 680]);
+  assert.ok(net(500) < net(400), "a bigger pot can pay out less");
+  assert.ok(net(800) > net(500), "the grandfathered bracket is a sweet spot");
+  assert.deepEqual(E.jackpotTax(450).lines.map(l => l.rate), [0.1, 0.3, 1.1]);
+  assert.equal(E.jackpotTax(100000).net, 0, "never below nothing");
+  let s = game({ jackpotTax: true });
+  s = E.transfer(s, "P2", "POT", 500);
+  const before = cash(s, "P1"), bank = s.bank.cash;
+  s = E.collectPot(s, "P1");
+  assert.equal(cash(s, "P1") - before, 310);
+  assert.equal(s.pot, 0);
+  assert.equal(s.bank.cash - bank, 190, "the tax goes to the bank");
+  assert.match(s.ledger.at(-1).text, /\$500, less \$190 jackpot tax, so \$310 collected/);
+  let off = E.transfer(game(), "P2", "POT", 500);
+  assert.equal(cash(E.collectPot(off, "P1"), "P1") - cash(off, "P1"), 500, "games without the rule pay the whole pot");
+});
+
+test("buying shares at the market price: whole shares, the total rounded to the dollar, paid to the company", () => {
+  let s = game();
+  s = JSON.parse(JSON.stringify(s));
+  s.stocks.P2.price = 14.37;
+  s = E.importGame(JSON.stringify(s));
+  assert.deepEqual(E.shareQuote(s, "P2", 150), { shares: 10, price: 14.37, cost: 144, available: 50 });
+  const sam = cash(s, "P1"), alex = cash(s, "P2");
+  s = E.buyShares(s, "P1", "P2", 150);
+  assert.equal(E.holding(s, "P2", "P1"), 10);
+  assert.equal(s.stocks.P2.outstanding, 110);
+  assert.equal(cash(s, "P1"), sam - 144);
+  assert.equal(cash(s, "P2"), alex + 144);
+  assert.throws(() => E.buyShares(s, "P2", "P2", 100), /can't buy its own new shares/);
+  assert.throws(() => E.buyShares(s, "P1", "P2", 10), /doesn't buy one/);
+  s = E.buyShares(s, "P3", "P2", 10000);
+  assert.equal(s.stocks.P2.outstanding, 150, "only the authorized shares are for sale");
+  assert.throws(() => E.buyShares(s, "P4", "P2", 100), /no new shares left/);
+  assert.throws(() => E.buyShares(E.transfer(game(), "P1", "P3", 1450), "P1", "P2", 150), /cannot pay/);
 });
 
 test("a rent-relief condition grants one rent-free landing after settlement", () => {
@@ -479,4 +597,103 @@ test("saves from 2.0 (schema 5) and 1.x carry over", () => {
   assert.deepEqual([v1.round, v1.turn.playerId], [2, "P2"]);
   const played = E.addPlayer(E.rollDice(v1, 3, 4), "Dana");
   assert.ok(E.validate(E.importGame(E.exportGame(played))));
+});
+
+const withNews = (s, event) => {
+  const raw = JSON.parse(JSON.stringify(s));
+  raw.events.unshift({ id: `news-t${raw.events.length}`, round: raw.round, until: raw.round + 1, title: "Test", text: "Test story.", ...event });
+  return E.importGame(JSON.stringify(raw));
+};
+
+test("breaking news: a 700% tariff makes the owner pay the bank 7× the rent it collects", () => {
+  let s = give(game(), "P2", "mediterranean", "baltic");
+  s = withNews(s, { kind: "tariff", group: "Brown", factor: 7 });
+  s = E.moveTo(s, "P1", 3);
+  const owner = cash(s, "P2"), bank = s.bank.cash;
+  s = E.payLandingRent(s);
+  assert.equal(cash(s, "P2") - owner, 8 - 56, "collects $8 rent, pays the bank $56");
+  assert.equal(s.bank.cash - bank, 56);
+  assert.match(s.ledger.at(-1).text, /paid the bank \$56: the 700% tariff on Baltic Avenue rent/);
+  // An owner who can't pay gets a bill, owed to the bank.
+  let t = give(game(), "P2", "park-place", "boardwalk");
+  t = E.transfer(t, "P2", "P3", cash(t, "P2"));
+  t = withNews(t, { kind: "tariff", group: "Dark Blue", factor: 7 });
+  t = E.moveTo(t, "P1", 39);
+  t = E.payLandingRent(t);
+  const [due] = E.openDues(t, "P2");
+  assert.equal(due.amount, 700);
+  assert.equal(due.to, "BANK");
+});
+
+test("breaking news: rent holidays, rent booms, building costs and GO salary while a story runs", () => {
+  let s = give(game(), "P2", "mediterranean", "baltic");
+  const rent = st => E.rentQuote(st, "P1", "baltic").total;
+  assert.equal(rent(s), 8);
+  assert.equal(rent(withNews(s, { kind: "rent_freeze", group: "Brown" })), 0);
+  assert.equal(rent(withNews(s, { kind: "rent_boom", group: "Brown", factor: 2 })), 16);
+  assert.equal(rent(withNews(s, { kind: "rent_boom", group: "Pink", factor: 2 })), 8, "other groups are untouched");
+  const pricey = withNews(s, { kind: "build_cost", factor: 2 });
+  assert.equal(cash(pricey, "P2") - cash(E.changeBuildings(pricey, "baltic", 1), "P2"), 100, "a $50 house costs $100");
+  const wage = withNews(s, { kind: "go_salary", amount: 300 });
+  assert.equal(E.goSalary(wage), 300);
+  assert.equal(cash(E.passGo(wage, "P1"), "P1") - cash(wage, "P1"), 300);
+  let later = withNews(s, { kind: "go_salary", amount: 300 });
+  later = endRound(endRound(later));
+  assert.equal(E.goSalary(later), 200, "stories end after their last round");
+});
+
+test("breaking news: every story applies cleanly, and one-off stories act at once", () => {
+  let base = give(game({ breakingNews: true }), "P2", "mediterranean", "baltic");
+  base = E.goToJail(base, "P3");
+  const kinds = new Set();
+  for (let seed = 1; seed <= 300; seed += 1) {
+    const s = E.breakingNews(base, seeded(seed * 104729));
+    const e = s.events[0];
+    kinds.add(e.kind);
+    assert.ok(Object.hasOwn(E.NEWS_KINDS, e.kind));
+    assert.equal(s.turn.newsId, e.id);
+    assert.match(s.ledger.at(-1).text, /^BREAKING: /);
+    if (e.kind === "stimulus") for (const p of s.players) assert.equal(p.cash - cash(base, p.id), e.amount);
+    if (e.kind === "audit") assert.equal(cash(base, e.playerId) - cash(s, e.playerId), e.amount);
+    if (e.kind === "refund") assert.equal(cash(s, e.playerId) - cash(base, e.playerId), e.amount);
+    if (e.kind === "market") assert.ok(Object.values(s.stocks).every(st => Math.abs(st.price - Math.round(15 * e.factor * 100) / 100) < 0.01));
+    if (e.kind === "amnesty") assert.ok(s.players.every(p => !p.inJail));
+    if (e.until) assert.equal(e.until, s.round + 1);
+    if (["tariff", "rent_freeze", "rent_boom"].includes(e.kind)) assert.equal(e.group, "Brown", "rent stories hit groups someone owns");
+  }
+  assert.equal(kinds.size, Object.keys(E.NEWS_KINDS).length, "every kind of story turns up");
+  assert.throws(() => E.breakingNews(game()), /Breaking news is off/);
+});
+
+test("breaking news arrives at random turn starts, at most two at a time, and only where the rule is on", () => {
+  let s = give(game({ breakingNews: true }), "P2", "mediterranean", "baltic");
+  const rng = seeded(11);
+  let most = 0;
+  for (let turn = 0; turn < 160; turn += 1) {
+    s = E.endTurn(s, rng);
+    most = Math.max(most, E.activeEvents(s).length);
+  }
+  assert.ok(s.events.length >= 5 && s.events.length <= 40, `${s.events.length} stories in 40 rounds`);
+  assert.ok(most <= 2);
+  let quiet = game();
+  for (let turn = 0; turn < 160; turn += 1) quiet = E.endTurn(quiet, rng);
+  assert.equal(quiet.events.length, 0);
+  quiet = E.setGameRule(quiet, "breakingNews", true);
+  assert.equal(quiet.settings.breakingNews, true);
+  assert.throws(() => E.setGameRule(quiet, "startingCash", 5), /can't be changed/);
+});
+
+test("a 2.2 save loads with breaking news and the jackpot tax off until the table switches them on", () => {
+  const raw = JSON.parse(JSON.stringify(game()));
+  raw.schemaVersion = 6;
+  delete raw.events;
+  delete raw.settings.jackpotTax;
+  delete raw.settings.breakingNews;
+  const s = E.importGame(JSON.stringify(raw));
+  assert.equal(s.schemaVersion, E.SCHEMA_VERSION);
+  assert.deepEqual(s.events, []);
+  assert.equal(s.settings.jackpotTax, false);
+  assert.equal(s.settings.breakingNews, false);
+  const fresh = E.createGame(["A", "B"], { jackpotTax: true, breakingNews: true });
+  assert.deepEqual([fresh.settings.jackpotTax, fresh.settings.breakingNews], [true, true]);
 });

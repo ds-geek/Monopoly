@@ -8,7 +8,7 @@ import { RULEBOOK_VERSION } from "./rules.js";
 
 export const BANK = "BANK";
 export const POT = "POT";
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 8;
 export const PLAYER_COLORS = Object.freeze(["#ef4444", "#3b82f6", "#22c55e", "#eab308", "#a855f7", "#f97316", "#06b6d4", "#f472b6"]);
@@ -17,15 +17,31 @@ export const REGULATOR_MODES = Object.freeze({
   relaxed: { label: "Relaxed", approve: 0.30, conditional: 0.50, odds: "30% approved · 50% conditional · 20% rejected" },
   off: { label: "Off", approve: 1, conditional: 0, odds: "Every filing is approved as written" }
 });
-export const CONDITION_MECHANICS = Object.freeze(["extra_round", "supermajority", "rent_relief", "disclosure", "asset_lock"]);
-export const LOCAL_CONDITIONS = Object.freeze([
-  { text: "Settlement waits one extra round.", mechanic: "extra_round", value: 1 },
-  { text: "Any required shareholder vote must exceed 60% of record-date shares.", mechanic: "supermajority", value: 60 },
-  { text: "The counterparty grants the proposer one rent-free landing on its properties within three rounds of settlement.", mechanic: "rent_relief", value: null },
-  { text: "The final terms are read aloud to the whole table before anyone signs.", mechanic: "disclosure", value: null },
-  { text: "No property or stock named in this filing may be used in another filing until it settles.", mechanic: "asset_lock", value: null }
+/**
+ * Regulator conditions. Each one costs the parties something real, so a conditional approval is a
+ * decision: sign and pay the price, or withdraw. The regulator's draw picks the condition; the AI
+ * only words it. (Filings from 2.2 and earlier may carry "disclosure" or "asset_lock"; those still work.)
+ */
+export const CONDITION_MECHANICS = Object.freeze(["levy", "extra_round", "supermajority", "rent_relief", "no_build", "sunset"]);
+export const CONDITION_RULES = Object.freeze({ extraRounds: 2, threshold: 66.66, passRounds: 3, noBuildRounds: 3, sunsetRounds: 6 });
+const MECHANIC_WEIGHTS = Object.freeze({ levy: 3, no_build: 3, rent_relief: 2, sunset: 2, supermajority: 2, extra_round: 1 });
+const PASS_ROUNDS = CONDITION_RULES.passRounds;
+
+/**
+ * The Free Parking jackpot tax, in marginal brackets. Several committees wrote it and none of them
+ * compared notes: a pot a little over $400 pays out less than one of $400, and the grandfathered
+ * bracket makes $500–800 the sweet spot.
+ */
+export const JACKPOT_BRACKETS = Object.freeze([
+  Object.freeze({ upTo: 200, rate: 0.1, label: "basic rate" }),
+  Object.freeze({ upTo: 400, rate: 0.3, label: "higher rate" }),
+  Object.freeze({ upTo: 500, rate: 1.1, label: "windfall surcharge" }),
+  Object.freeze({ upTo: 800, rate: 0.2, label: "grandfathered bracket" }),
+  Object.freeze({ upTo: 1200, rate: 0.6, label: "additional rate" }),
+  Object.freeze({ upTo: Infinity, rate: 1.1, label: "excess jackpot levy" })
 ]);
-const PASS_ROUNDS = 3;
+/** Rules a table can switch on or off mid-game (new games start with both on). */
+export const GAME_RULES = Object.freeze({ jackpotTax: "Jackpot tax", breakingNews: "Breaking news" });
 
 const DEFAULT_SETTINGS = Object.freeze({
   startingCash: 1500,
@@ -37,7 +53,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   legalFee: 25,
   mergerFee: 200,
   dividendRate: 0.2,
-  taxInterval: 5
+  taxInterval: 5,
+  jackpotTax: false,
+  breakingNews: false
 });
 const STOCK = Object.freeze({ initialShares: 100, authorizedShares: 150, minPrice: 1, maxPrice: 200 });
 const BANK_RULES = Object.freeze({ totalCash: 20580, reserve: 1000, minLoan: 50, maxLoan: 500, term: 3, baseRate: 8, sensitivity: 18, minRate: 5, maxRate: 30, maxSpread: 3 });
@@ -206,12 +224,21 @@ export function allocate(total, weights) {
 
 /* ------------------------------------------------------------------ game creation ------------------------------------------------------------------ */
 
+/** Three characters from the name, keeping its number: "Player 3" lists as PL3, never as another seat's number. */
 function makeTicker(name, index, taken) {
-  const base = String(name || "").toUpperCase().replace(/[^A-Z]/g, "").slice(0, 3).padEnd(3, "X");
-  let ticker = base;
-  for (let n = 1; taken.has(ticker); n += 1) ticker = `${base.slice(0, 2)}${n}`;
+  const upper = String(name || "").toUpperCase();
+  const letters = upper.replace(/[^A-Z]/g, "");
+  const digits = (upper.match(/\d+/g) || []).join("").slice(-2);
+  const base = (digits ? letters.slice(0, 3 - digits.length) + digits : letters.slice(0, 3)).padEnd(3, "X");
+  const tries = [base];
+  if (!digits && letters.length > 3) tries.push(letters[0] + letters.slice(-2), letters.slice(0, 2) + letters.slice(-1));
+  let ticker = tries.find(t => !taken.has(t));
+  for (let n = 1; !ticker; n += 1) {
+    const candidate = /\d$/.test(base) ? `C${String(index + n).padStart(2, "0")}` : `${base.slice(0, 2)}${n}`;
+    if (!taken.has(candidate)) ticker = candidate;
+  }
   taken.add(ticker);
-  return ticker || `CO${index + 1}`;
+  return ticker;
 }
 
 const cleanName = name => String(name || "").replace(/\s+/g, " ").trim().slice(0, 20);
@@ -237,6 +264,7 @@ export function createGame(names, options = {}) {
   if (Number.isFinite(Number(options.startingCash)) && Number(options.startingCash) >= 500) settings.startingCash = Math.min(10000, whole(options.startingCash));
   if (REGULATOR_MODES[options.regulator]) settings.regulator = options.regulator;
   if (typeof options.freeParking === "boolean") settings.freeParking = options.freeParking;
+  for (const key of Object.keys(GAME_RULES)) if (typeof options[key] === "boolean") settings[key] = options[key];
 
   const tickers = new Set();
   const players = clean.map((name, index) => makePlayer(`P${index + 1}`, name, PLAYER_COLORS[index], makeTicker(name, index, tickers), settings.startingCash));
@@ -267,6 +295,7 @@ export function createGame(names, options = {}) {
     passes: [],
     rulings: [],
     news: [],
+    events: [],
     ended: null,
     ledger: []
   };
@@ -326,6 +355,8 @@ export function rentFor(s, id, diceTotal = 0) {
 export function rentQuote(s, visitorId, id, diceTotal = 0, exempt = []) {
   const p = prop(s, id);
   const gross = rentFor(s, id, diceTotal);
+  const news = rentNews(s, p.group);
+  if (news) { gross.total = whole(gross.total * news.factor); gross.note = `${gross.note}; ${news.note}`; }
   const shares = ownersOf(p).filter(o => o.id !== visitorId && !exempt.includes(o.id)).map(o => {
     const owner = s.players.find(pl => pl.id === o.id);
     const factor = owner && owner.halfRentUntil >= s.round ? 0.5 : 1;
@@ -356,6 +387,7 @@ function applyRent(s, visitorId, id, diceTotal, pass = null) {
   debit(s, visitorId, quote.total);
   for (const split of quote.splits) if (split.amount) collectRevenue(s, split.id, split.amount);
   log(s, "rent", `${visitor.name} paid ${money(quote.total)} rent on ${deed(id).name} (${quote.note}${quote.halved ? ", antitrust half rent" : ""}${passNote}).`, { visitorId, propertyId: id, total: quote.total, splits: quote.splits });
+  chargeTariff(s, id, quote.splits);
   return quote;
 }
 
@@ -393,9 +425,25 @@ export function passGo(state, playerId) {
   return act(state, s => {
     const p = getPlayer(s, playerId);
     if (!isActive(p)) fail("Only an active company collects GO salary.");
-    pay(s, BANK, p.id, s.settings.goSalary);
-    log(s, "go", `${p.name} collected ${money(s.settings.goSalary)} for passing GO.`, { playerId });
+    pay(s, BANK, p.id, goSalary(s));
+    log(s, "go", `${p.name} collected ${money(goSalary(s))} for passing GO.`, { playerId });
   });
+}
+
+/** Tax on a jackpot of this size: the tax, what the player keeps, and the tax in each bracket. */
+export function jackpotTax(amount) {
+  const pot = Math.max(0, whole(amount));
+  const lines = [];
+  let from = 0, exact = 0;
+  for (const bracket of JACKPOT_BRACKETS) {
+    if (pot <= from) break;
+    const to = Math.min(pot, bracket.upTo);
+    exact += (to - from) * bracket.rate;
+    lines.push({ from, to, rate: bracket.rate, label: bracket.label, tax: round2((to - from) * bracket.rate) });
+    from = bracket.upTo;
+  }
+  const tax = Math.min(pot, whole(exact));
+  return { pot, tax, net: pot - tax, lines };
 }
 
 export function collectPot(state, playerId) {
@@ -405,6 +453,14 @@ export function collectPot(state, playerId) {
     if (!s.settings.freeParking) fail("The Free Parking jackpot is off in this game.");
     if (s.pot <= 0) fail("The Free Parking pot is empty.");
     const amount = s.pot;
+    if (s.settings.jackpotTax) {
+      const { tax, net } = jackpotTax(amount);
+      pay(s, POT, p.id, net);
+      pay(s, POT, BANK, tax);
+      if (s.turn.playerId === p.id) resolveLanding(s, "collected", ["parking"]);
+      log(s, "jackpot", `${p.name} hit the Free Parking jackpot: ${money(amount)}, less ${money(tax)} jackpot tax, so ${money(net)} collected!`, { playerId, amount, tax, net });
+      return;
+    }
     pay(s, POT, p.id, amount);
     if (s.turn.playerId === p.id) resolveLanding(s, "collected", ["parking"]);
     log(s, "jackpot", `${p.name} hit the Free Parking jackpot: ${money(amount)}!`, { playerId, amount });
@@ -473,27 +529,30 @@ export function changeBuildings(state, id, delta) {
     if (delta > 0) {
       const frozen = ownersOf(p).map(o => s.players.find(pl => pl.id === o.id)).filter(pl => pl && pl.freezeUntil >= s.round);
       if (frozen.length) fail(`${frozen.map(pl => pl.name).join(" and ")} cannot build until round ${Math.max(...frozen.map(pl => pl.freezeUntil)) + 1} (antitrust).`);
+      const hold = s.filings.find(f => f.status === "settled" && f.regulator?.condition?.mechanic === "no_build" && s.round < (f.regulator.condition.until || 0) && tradeGroups(f).includes(p.group));
+      if (hold) fail(`No building in the ${p.group} group until round ${hold.regulator.condition.until}: a regulator condition on “${hold.title}”.`);
       if (p.buildings < 4) { if (s.supply.houses < 1) fail("The bank is out of houses."); s.supply.houses -= 1; }
       else { if (s.supply.hotels < 1) fail("The bank is out of hotels."); s.supply.hotels -= 1; s.supply.houses += 4; }
     } else if (p.buildings === 5) {
       if (s.supply.houses < 4) fail("The bank needs four houses to break up this hotel.");
       s.supply.hotels += 1; s.supply.houses -= 4;
     } else s.supply.houses += 1;
-    const total = delta > 0 ? p.buildCost : whole(p.buildCost / 2);
+    const factor = delta > 0 ? buildFactor(s) : 1;
+    const total = delta > 0 ? whole(p.buildCost * factor) : whole(p.buildCost / 2);
     const parts = allocate(total, ownersOf(p).map(o => ({ id: o.id, weight: o.pct })));
     if (delta > 0) { parts.forEach(part => debit(s, part.id, part.amount)); credit(s, BANK, total); }
     else { debit(s, BANK, total); parts.forEach(part => credit(s, part.id, part.amount)); }
     s.props[id].buildings = target;
     const label = target === 5 ? "a hotel" : `${target} house${target === 1 ? "" : "s"}`;
-    log(s, "buildings", `${p.name} now has ${label} (${delta > 0 ? "paid" : "received"} ${money(total)}).`, { propertyId: id, buildings: target });
+    log(s, "buildings", `${p.name} now has ${label} (${delta > 0 ? "paid" : "received"} ${money(total)}${factor !== 1 ? `, ${factor > 1 ? "lumber tariff" : "construction subsidy"}` : ""}).`, { propertyId: id, buildings: target });
   });
 }
 
 /* ------------------------------------------------------------------ dice, movement, landing ------------------------------------------------------------------ */
 
 function salary(s, p, reason) {
-  pay(s, BANK, p.id, s.settings.goSalary);
-  log(s, "go", `${p.name} ${reason} and collected ${money(s.settings.goSalary)}.`, { playerId: p.id });
+  pay(s, BANK, p.id, goSalary(s));
+  log(s, "go", `${p.name} ${reason} and collected ${money(goSalary(s))}.`, { playerId: p.id });
 }
 
 function sendToJail(s, p, reason) {
@@ -796,6 +855,32 @@ function moveMarket(s, rng) {
   log(s, "market", `Market close: ${moves.map(m => `${m.ticker} ${sharePrice(m.to)} (${m.change >= 0 ? "+" : ""}${m.change}%)`).join(" · ")}.`, { moves });
 }
 
+/** What a budget buys: whole new shares at the market price, the total rounded to the dollar. */
+export function shareQuote(s, companyId, budget) {
+  const stock = s.stocks[companyId];
+  const available = stock?.status === "listed" ? stock.authorized - stock.outstanding : 0;
+  const price = stock?.price || 0;
+  const shares = price > 0 ? Math.max(0, Math.min(available, Math.floor(whole(budget) / price + 1e-9))) : 0;
+  return { shares, price, cost: whole(shares * price), available };
+}
+
+/** Buy a company's new shares at the market price: the money goes to the company, the shares to the buyer. */
+export function buyShares(state, buyerId, companyId, budget) {
+  return act(state, s => {
+    const buyer = getPlayer(s, buyerId);
+    if (!isActive(buyer)) fail(`${buyer.name} is not in the game.`);
+    const stock = s.stocks[companyId];
+    if (!stock || stock.status !== "listed") fail("That stock is not listed.");
+    if (buyerId === companyId) fail(`${buyer.name} can't buy its own new shares. Buy shares back from a holder with a deal.`);
+    const q = shareQuote(s, companyId, budget);
+    if (!q.available) fail(`${stock.ticker} has no new shares left: all ${stock.authorized} authorized shares are out.`);
+    if (q.shares < 1) fail(`${money(budget)} doesn't buy one ${stock.ticker} share at ${sharePrice(q.price)}.`);
+    pay(s, buyerId, companyId, q.cost);
+    moveShares(s, companyId, companyId, buyerId, q.shares, true);
+    log(s, "shares", `${buyer.name} bought ${q.shares} new ${stock.ticker} shares at ${sharePrice(q.price)}: ${money(q.cost)} to ${nameOf(s, companyId)}.`, { buyerId, companyId, shares: q.shares, cost: q.cost });
+  });
+}
+
 /* ------------------------------------------------------------------ filings ------------------------------------------------------------------ */
 
 export const ASSET_TYPES = Object.freeze(["cash", "property", "shares", "jail_card"]);
@@ -890,7 +975,7 @@ function openFiling(s, filing, rng) {
     filing.regulator = { outcome, draw: Math.floor(draw * 100) + 1, condition: null };
     log(s, "regulator", `Regulator: “${filing.title}” ${outcome === "conditional" ? "approved with a condition" : outcome}.`, { filingId: filing.id, outcome });
     if (outcome === "rejected") { filing.status = "rejected"; filing.note = "Rejected by the regulator."; return; }
-    if (outcome === "conditional") { filing.status = "awaiting_condition"; return; }
+    if (outcome === "conditional") { filing.regulator.mechanic = pickMechanic(s, filing, rng); filing.status = "awaiting_condition"; return; }
   }
   filing.status = "awaiting_signatures";
   signInto(s, filing, sponsor);
@@ -970,41 +1055,161 @@ function findFiling(s, id) {
   return f;
 }
 
+/** The colour groups of the streets a trade moves (a building freeze covers these). */
+function tradeGroups(f) {
+  const groups = Object.values(f?.gives || {}).flat().filter(a => a?.type === "property" && deed(a.propertyId).kind === "street").map(a => deed(a.propertyId).group);
+  return [...new Set(groups)];
+}
+
+const marketCap = (s, companyId) => (s.stocks[companyId]?.price || 0) * (s.stocks[companyId]?.outstanding || 0);
+const round5 = value => Math.round(value / 5) * 5;
+/** Who pays a levy: both sides of a trade; otherwise the filing company (the acquirer in a merger). */
+const levyPayers = f => (f.kind === "trade" ? [...f.parties] : [f.parties[0]]);
+
+/** What the assets in a filing are worth: cash, deeds at list price, shares at the market price, $50 a Jail card. */
+export function filingValue(s, f) {
+  return Object.values(f?.gives || {}).flat().reduce((sum, a) => {
+    if (a.type === "cash") return sum + a.amount;
+    if (a.type === "property") return sum + deed(a.propertyId).price * a.pct / 100;
+    if (a.type === "shares") return sum + a.shares * (s.stocks[a.companyId]?.price || 0);
+    if (a.type === "jail_card") return sum + 50 * (a.qty || 1);
+    return sum;
+  }, 0);
+}
+
 /**
- * The condition mechanics that change something for this filing: a higher vote threshold needs a
- * vote, and rent relief and asset locks need two trading parties with named assets.
+ * The conditions the regulator can set on this filing, each with a real cost: a levy and a delay
+ * always; a two-thirds vote where there is a vote; for trades, a rent-free landing (when the
+ * counterparty owns something to land on) and a building freeze (when streets change hands); for
+ * policies, a sunset.
  */
-export function conditionMechanics(f) {
-  const list = ["extra_round", "disclosure"];
+export function conditionMechanics(f, s = null) {
+  const list = ["levy", "extra_round"];
   if (Object.keys(f?.votes || {}).length) list.push("supermajority");
-  if (f?.kind === "trade") list.push("rent_relief", "asset_lock");
+  if (f?.kind === "trade") {
+    if (!s || DEEDS.some(d => ownedPct(prop(s, d.id), f.parties[1]) > 0)) list.push("rent_relief");
+    if (tradeGroups(f).length) list.push("no_build");
+  }
+  if (f?.kind === "policy") list.push("sunset");
   return list;
 }
 
-/** Regulator condition (written by the AI clerk, or a local fallback). Clears earlier signatures. */
+function pickMechanic(s, f, rng) {
+  const allowed = conditionMechanics(f, s);
+  const total = allowed.reduce((sum, m) => sum + MECHANIC_WEIGHTS[m], 0);
+  let roll = clamp(Number(rng()), 0, 0.999999) * total;
+  for (const m of allowed) { roll -= MECHANIC_WEIGHTS[m]; if (roll < 0) return m; }
+  return allowed[0];
+}
+
+/** The size of a condition: the levy each payer owes (scaled to the deal), or rounds, or the vote threshold. */
+export function conditionTerms(s, f, mechanic) {
+  if (mechanic === "levy") {
+    if (f.kind === "trade") return { value: clamp(round5(filingValue(s, f) * 0.05), 10, 150) };
+    if (f.kind === "merger") return { value: clamp(round5(marketCap(s, f.parties[1]) * 0.1), 100, 400) };
+    return { value: clamp(round5(marketCap(s, f.parties[0]) * 0.05), 50, 200) };
+  }
+  const value = { extra_round: CONDITION_RULES.extraRounds, supermajority: CONDITION_RULES.threshold, rent_relief: PASS_ROUNDS, no_build: CONDITION_RULES.noBuildRounds, sunset: CONDITION_RULES.sunsetRounds }[mechanic];
+  return { value: value ?? null };
+}
+
+const NUMBER_WORDS = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const roundsText = n => `${NUMBER_WORDS[n] || n} round${n === 1 ? "" : "s"}`;
+
+/** The condition's effect in plain words, with its exact cost: what the app enforces, whatever the regulator's wording. */
+export function conditionEffect(s, f, cond = f?.regulator?.condition) {
+  if (!cond) return "";
+  const to = s.settings.freeParking ? "into the Free Parking pot" : "to the bank";
+  const v = cond.value;
+  switch (cond.mechanic) {
+    case "levy": {
+      if (f.kind === "trade") return `Each side pays a ${money(v)} levy ${to} when it settles.`;
+      return `${capital(nameOf(s, f.parties[0]))} pays a ${money(v)} levy ${to} when the ${f.kind === "merger" ? "merger settles" : "policy takes effect"}.`;
+    }
+    case "extra_round": return `Settlement waits ${roundsText(v ?? f.extraRounds ?? 1).replace(/round/, "extra round")}.`;
+    case "supermajority": return (v ?? f.threshold) >= 66 ? "Every shareholder vote needs at least two-thirds." : `Every shareholder vote needs more than ${v ?? f.threshold}%.`;
+    case "rent_relief": return `${capital(nameOf(s, f.parties[1]))} owes ${nameOf(s, f.parties[0])} one rent-free landing on its properties for ${roundsText(v ?? PASS_ROUNDS)} after it settles.`;
+    case "no_build": {
+      const groups = tradeGroups(f);
+      const where = `the ${groups.join(" and ")} group${groups.length === 1 ? "" : "s"}`;
+      return cond.until ? `No houses or hotels in ${where} until round ${cond.until}.` : `No houses or hotels in ${where} for ${roundsText(v)} after it settles.`;
+    }
+    case "sunset": return f.expiresRound ? `The policy lapses at the start of round ${f.expiresRound}.` : `The policy lapses ${roundsText(v)} after it takes effect.`;
+    case "disclosure": return "The terms are read aloud before anyone signs.";
+    case "asset_lock": return "The assets in this filing can't be used in another filing until it settles.";
+    default: return "";
+  }
+}
+
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const plainNumbers = text => String(text || "").replace(/(\d),(\d{3})/g, "$1$2");
+
+/** The parts of a condition's effect any wording must keep: each dollar amount, round count, colour group and the vote share. */
+export function conditionKeeps(effect) {
+  const text = plainNumbers(effect);
+  const keeps = (text.match(/\$\d+/g) || []).map(amount => [amount]);
+  for (const [, word] of text.matchAll(/\b(one|two|three|four|five|six|seven|eight|nine|ten) (?:extra )?rounds?\b/g)) keeps.push([word, String(NUMBER_WORDS.indexOf(word))]);
+  for (const [, n] of text.matchAll(/\bround (\d+)\b/g)) keeps.push([n]);
+  for (const [, groups] of text.matchAll(/\bthe ([A-Za-z ]+?) groups?\b/g)) groups.split(" and ").forEach(group => keeps.push([group]));
+  if (/two-thirds/.test(text)) keeps.push(["two-thirds", "two thirds", "2/3", "66"]);
+  return keeps;
+}
+
+/** True when a wording states everything that a condition costs (see conditionKeeps). */
+export function wordingKeeps(text, effect) {
+  const clean = plainNumbers(text);
+  return conditionKeeps(effect).every(options => options.some(option => new RegExp(`(?<![\\w$])${escapeRegExp(option)}(?!\\w)`, "i").test(clean)));
+}
+
+/** The regulator's condition for a filing in plain words, for when no AI writes it. */
+export function houseCondition(s, f) {
+  const allowed = conditionMechanics(f, s);
+  const mechanic = allowed.includes(f?.regulator?.mechanic) ? f.regulator.mechanic : allowed[0];
+  const effect = conditionEffect(s, f, { mechanic, ...conditionTerms(s, f, mechanic) });
+  return { mechanic, text: `Approved on one condition: ${effect.charAt(0).toLowerCase()}${effect.slice(1)}`, source: "house" };
+}
+
+/**
+ * Set the regulator's condition (worded by the AI clerk, or the house wording). The regulator drew
+ * the mechanic when the filing was reviewed; the engine sizes it. It is a material change: earlier
+ * signatures and votes are cleared, so every party decides again whether the deal is worth it.
+ */
 export function setCondition(state, filingId, condition) {
   return act(state, s => {
     const f = findFiling(s, filingId);
     if (f.status !== "awaiting_condition") fail("This filing is not waiting for a condition.");
-    const allowed = conditionMechanics(f);
-    // A mechanic that cannot apply to this filing is replaced by a house condition, so text and effect always match.
-    const usable = allowed.includes(condition?.mechanic) ? condition : { ...LOCAL_CONDITIONS.find(c => c.mechanic === allowed[0]), source: "house" };
-    const mechanic = usable.mechanic;
-    const text = String(usable.text || "").trim().slice(0, 400) || LOCAL_CONDITIONS.find(c => c.mechanic === mechanic).text;
-    f.regulator.condition = { text, mechanic, source: String(usable.source || "house").slice(0, 60) };
-    if (mechanic === "extra_round") f.extraRounds = 1;
-    if (mechanic === "supermajority") f.threshold = 60;
+    const allowed = conditionMechanics(f, s);
+    const mechanic = allowed.includes(condition?.mechanic) ? condition.mechanic : allowed.includes(f.regulator?.mechanic) ? f.regulator.mechanic : allowed[0];
+    const terms = conditionTerms(s, f, mechanic);
+    // A wording is used only when it states the cost as the engine sized it now; otherwise the house wording is.
+    const worded = condition?.mechanic === mechanic && String(condition?.text || "").trim();
+    const usable = worded && wordingKeeps(worded, conditionEffect(s, f, { mechanic, ...terms })) ? { text: worded, source: condition.source } : houseCondition(s, { ...f, regulator: { ...f.regulator, mechanic } });
+    f.regulator.condition = { text: usable.text.slice(0, 400), mechanic, value: terms.value, source: String(usable.source || "house").slice(0, 60) };
+    if (mechanic === "extra_round") f.extraRounds = terms.value;
+    if (mechanic === "supermajority") f.threshold = terms.value;
     f.signatures = {};
     for (const box of Object.values(f.votes)) box.ballots = {};
     f.status = "awaiting_signatures";
-    log(s, "condition", `Condition on “${f.title}”: ${text}`, { filingId, mechanic });
+    log(s, "condition", `Condition on “${f.title}”: ${conditionEffect(s, f)}`, { filingId, mechanic });
   }, { afterEnd: true });
 }
 
-export function localCondition(rng = Math.random, filing = null) {
+/** The house condition for a filing (rng is kept for callers from 2.2; the regulator's draw decides now). */
+export function localCondition(rng = Math.random, filing = null, s = null) {
+  if (filing && s) return houseCondition(s, filing);
   const allowed = filing ? conditionMechanics(filing) : CONDITION_MECHANICS;
-  const pool = LOCAL_CONDITIONS.filter(c => allowed.includes(c.mechanic));
-  return { ...pool[Math.floor(clamp(Number(rng()), 0, 0.999999) * pool.length)], source: "house" };
+  return { mechanic: allowed[Math.floor(clamp(Number(rng()), 0, 0.999999) * allowed.length)], text: "", source: "house" };
+}
+
+/** Collect a levy when its filing settles; a payer who can't afford it stalls the filing. */
+function chargeLevy(s, f, cond) {
+  const payers = levyPayers(f);
+  for (const id of payers) {
+    const p = getPlayer(s, id);
+    if (p.cash < cond.value) fail(`${p.name} can't pay the ${money(cond.value)} regulator levy.`);
+    pay(s, id, feeTarget(s), cond.value);
+  }
+  log(s, "levy", `Regulator levy on “${f.title}”: ${payers.map(id => nameOf(s, id)).join(" and ")} paid ${money(cond.value)}${payers.length > 1 ? " each" : ""}.`, { filingId: f.id, amount: cond.value });
 }
 
 function signInto(s, f, partyId) {
@@ -1102,7 +1307,11 @@ function trySettle(s, f) {
     tf.settledRound = trial.round;
     tf.note = "";
     if (tf.terms && tf.kind === "trade") tf.termsStatus = "active";
-    if (tf.kind === "trade" && tf.regulator?.condition?.mechanic === "rent_relief") grantPass(trial, tf);
+    const cond = tf.regulator?.condition;
+    if (tf.kind === "trade" && cond?.mechanic === "rent_relief") grantPass(trial, tf);
+    if (cond?.mechanic === "levy") chargeLevy(trial, tf, cond);
+    if (cond?.mechanic === "no_build") cond.until = trial.round + (cond.value || CONDITION_RULES.noBuildRounds);
+    if (tf.kind === "policy" && cond?.mechanic === "sunset") tf.expiresRound = trial.round + (cond.value || CONDITION_RULES.sunsetRounds);
     for (const key of Object.keys(s)) delete s[key];
     Object.assign(s, trial);
   } catch (error) {
@@ -1226,7 +1435,7 @@ export function payDue(state, dueId) {
   return act(state, s => {
     const due = s.dues.find(d => d.id === dueId);
     if (!due || due.status !== "due") fail("Nothing is owed on that bill.");
-    pay(s, due.playerId, feeTarget(s), due.amount);
+    pay(s, due.playerId, due.to === BANK ? BANK : feeTarget(s), due.amount);
     due.status = "paid";
     due.paidRound = s.round;
     log(s, "due_paid", `${nameOf(s, due.playerId)} paid ${money(due.amount)} — ${due.label}.`, { dueId });
@@ -1318,6 +1527,12 @@ function onNewRound(s, rng) {
   s.bank.rateHistory.push(bankQuote(s).rate);
   if (s.bank.rateHistory.length > 30) s.bank.rateHistory.shift();
   taxDay(s, completed);
+  for (const f of s.filings) {
+    if (f.kind !== "policy" || f.status !== "active" || !f.expiresRound || s.round < f.expiresRound) continue;
+    f.status = "lapsed";
+    f.note = `Lapsed at the start of round ${s.round} (the regulator's sunset condition).`;
+    log(s, "lapsed", `Policy “${f.title}” lapsed: the regulator's sunset condition.`, { filingId: f.id });
+  }
   for (const loan of s.loans) {
     if (loan.status === "active" && s.round > loan.dueRound) {
       loan.status = "delinquent";
@@ -1369,6 +1584,165 @@ export function endTurn(state, rng = Math.random) {
     const finished = s.turn.playerId;
     advanceTurn(s, rng);
     if (!s.ended) log(s, "turn", `${nameOf(s, finished)} ended the turn. ${currentPlayer(s).name} is up${s.round > before ? ` — round ${s.round} begins` : ""}.`);
+    if (!s.ended) maybeBreakingNews(s, rng);
+  });
+}
+
+/* ------------------------------------------------------------------ breaking news ------------------------------------------------------------------ */
+
+/**
+ * Breaking news: now and then, at the start of a turn, the world intervenes. Timed stories last
+ * until the end of the next round; one-off stories act at once. The weights set how often each runs.
+ */
+export const NEWS_KINDS = Object.freeze({ tariff: 3, rent_freeze: 2, rent_boom: 2, build_cost: 2, go_salary: 1, stimulus: 2, audit: 1, refund: 1, market: 2, amnesty: 1 });
+const NEWS_LIMIT = 40;
+const RENT_NEWS = new Set(["tariff", "rent_freeze", "rent_boom"]);
+
+/** Stories still in force: timed ones until the end of their last round. */
+export const activeEvents = s => (s.events || []).filter(e => e.until && s.round <= e.until);
+/** GO salary after any breaking news. */
+export const goSalary = s => activeEvents(s).find(e => e.kind === "go_salary")?.amount ?? s.settings.goSalary;
+/** Building costs after any breaking news: a lumber tariff doubles them, a subsidy halves them. */
+export const buildFactor = s => activeEvents(s).find(e => e.kind === "build_cost")?.factor ?? 1;
+
+function rentNews(s, group) {
+  const e = activeEvents(s).find(x => (x.kind === "rent_freeze" || x.kind === "rent_boom") && x.group === group);
+  if (!e) return null;
+  return e.kind === "rent_freeze" ? { factor: 0, note: "rent holiday, breaking news" } : { factor: e.factor, note: `×${e.factor}, breaking news` };
+}
+
+/** A tariff on a group's rent: each owner pays the bank a multiple of the rent it just collected there. */
+function chargeTariff(s, propertyId, splits) {
+  const d = deed(propertyId);
+  const tariff = activeEvents(s).find(e => e.kind === "tariff" && e.group === d.group);
+  if (!tariff) return;
+  for (const split of splits) {
+    if (!split.amount) continue;
+    const owner = getPlayer(s, split.id);
+    const amount = whole(split.amount * tariff.factor);
+    const label = `${tariff.factor * 100}% tariff on ${d.name} rent`;
+    if (owner.cash >= amount) {
+      pay(s, owner.id, BANK, amount);
+      log(s, "tariff", `${owner.name} paid the bank ${money(amount)}: the ${label}.`, { playerId: owner.id, amount, propertyId });
+    } else {
+      s.dues.push({ id: nextId(s, "due"), kind: "tariff", playerId: owner.id, to: BANK, amount, round: s.round, status: "due", label: capital(label) });
+      log(s, "tariff", `${owner.name} owes the bank ${money(amount)}: the ${label}.`, { playerId: owner.id, amount, propertyId });
+    }
+  }
+}
+
+const groupLabel = group => (group === "Railroad" ? "railroad" : group === "Utility" ? "utility" : group);
+
+/** Pick a story the table can feel: rent stories only for groups someone owns, an audit only for a company with cash. */
+function drawNews(s, rng) {
+  const draw = () => clamp(Number(rng()), 0, 0.999999);
+  const pick = list => list[Math.floor(draw() * list.length)];
+  const active = activeEvents(s);
+  const players = s.players.filter(isActive);
+  const groups = [...new Set(DEEDS.filter(d => ownersOf(prop(s, d.id)).length).map(d => d.group))].filter(g => !active.some(e => e.group === g));
+  const richest = standingsOf(s).find(r => !r.out && getPlayer(s, r.id).cash >= 50);
+  const kinds = Object.keys(NEWS_KINDS).filter(kind => {
+    if (RENT_NEWS.has(kind)) return groups.length > 0;
+    if (kind === "build_cost" || kind === "go_salary") return !active.some(e => e.kind === kind);
+    if (kind === "audit") return Boolean(richest);
+    if (kind === "market") return Object.values(s.stocks).some(st => st.status === "listed");
+    if (kind === "amnesty") return players.some(p => p.inJail);
+    return true;
+  });
+  let roll = draw() * kinds.reduce((sum, k) => sum + NEWS_KINDS[k], 0);
+  const kind = kinds.find(k => (roll -= NEWS_KINDS[k]) < 0) || kinds[0];
+  const until = s.round + 1;
+  const end = `until the end of round ${until}`;
+  const e = { id: nextId(s, "news"), kind, round: s.round, until: null };
+  const to = s.settings.freeParking ? "into the Free Parking pot" : "to the bank";
+  if (RENT_NEWS.has(kind)) {
+    const group = pick(groups), label = groupLabel(group);
+    Object.assign(e, { group, until });
+    if (kind === "tariff") Object.assign(e, { factor: 7, title: `700% tariff on ${label} rent`, text: pick([
+      `President Drump announces a 700% tariff on all ${label} rent. ${capital(end)}, owners pay the bank 7× every rent they collect there.`,
+      `In a 3 a.m. post, President Drump slaps a 700% tariff on ${label} landlords: ${end}, they pay the bank 7× the rent they collect.`
+    ]) });
+    if (kind === "rent_freeze") Object.assign(e, group === "Railroad" ? { title: "Railroad strike", text: `Railroad workers walk out: no railroad rent ${end}.` }
+      : group === "Utility" ? { title: "Power cut", text: `The power company is down: no utility bills ${end}.` }
+      : { title: `Rent holiday on ${group}`, text: pick([`The Mayor declares a rent holiday on ${group}: no rent there ${end}.`, `A judge freezes all ${group} rents pending an inquiry: no rent there ${end}.`]) });
+    if (kind === "rent_boom") Object.assign(e, { factor: 2 }, group === "Railroad" ? { title: "Holiday travel rush", text: `Holiday travel rush: railroad rents double ${end}.` }
+      : group === "Utility" ? { title: "Heat wave", text: `Heat wave: utility bills double ${end}.` }
+      : { title: `${group} rents double`, text: pick([`Tourist season hits ${group}: rents there double ${end}.`, `A celebrity moves to ${group}: rents there double ${end}.`]) });
+  } else if (kind === "build_cost") {
+    const factor = pick([2, 0.5]);
+    Object.assign(e, { factor, until }, factor > 1
+      ? { title: "Lumber tariff", text: `President Drump puts a 100% tariff on imported lumber: houses and hotels cost double ${end}.` }
+      : { title: "Construction subsidy", text: `The Housing Ministry announces a construction subsidy: houses and hotels cost half ${end}.` });
+  } else if (kind === "go_salary") {
+    const amount = pick([300, 100]);
+    Object.assign(e, { amount, until }, amount > s.settings.goSalary
+      ? { title: "Minimum wage hike", text: `Minimum wage hike: passing GO pays ${money(amount)} ${end}.` }
+      : { title: "Austerity budget", text: `Austerity budget: passing GO pays only ${money(amount)} ${end}.` });
+  } else if (kind === "stimulus") {
+    const amount = pick([50, 100, 150]);
+    Object.assign(e, { amount, title: "Stimulus checks", text: `Stimulus checks are in the mail: every company gets ${money(amount)} from the bank.` });
+  } else if (kind === "audit") {
+    const p = getPlayer(s, richest.id);
+    const amount = Math.max(10, whole(p.cash * 0.1));
+    Object.assign(e, { amount, playerId: p.id, title: "Surprise audit", text: `Surprise audit! The tax office picks the richest company at the table, ${p.name}, which pays ${money(amount)} (10% of its cash) ${to}.` });
+  } else if (kind === "refund") {
+    const p = pick(players), amount = pick([100, 150, 200, 250]);
+    Object.assign(e, { amount, playerId: p.id, title: "Tax refund", text: `Clerical error at the Treasury: ${p.name} gets a ${money(amount)} tax refund.` });
+  } else if (kind === "market") {
+    const factor = draw() < 0.5 ? 1.15 : 0.85;
+    Object.assign(e, { factor }, factor > 1
+      ? { title: "Market rally", text: "Markets rally on rumours of a trade deal: every stock rises 15%." }
+      : { title: "Market crash", text: "Markets panic after President Drump's latest post: every stock falls 15%." });
+  } else {
+    Object.assign(e, { title: "Presidential pardon", text: "Presidential pardon! President Drump frees everyone in Jail." });
+  }
+  return e;
+}
+
+/** Announce a story and apply its one-off effect; timed stories act through rent, GO and building costs. */
+function announceNews(s, e) {
+  if (e.kind === "stimulus") for (const p of s.players.filter(isActive)) pay(s, BANK, p.id, e.amount);
+  if (e.kind === "audit") pay(s, e.playerId, feeTarget(s), e.amount);
+  if (e.kind === "refund") pay(s, BANK, e.playerId, e.amount);
+  if (e.kind === "market") {
+    for (const stock of Object.values(s.stocks)) {
+      if (stock.status !== "listed") continue;
+      stock.prev = stock.price;
+      stock.price = clamp(round2(stock.price * e.factor), STOCK.minPrice, STOCK.maxPrice);
+      stock.change = stock.prev ? round2((stock.price / stock.prev - 1) * 100) : 0;
+      stock.history.push(stock.price);
+      if (stock.history.length > 30) stock.history.shift();
+    }
+  }
+  if (e.kind === "amnesty") for (const p of s.players.filter(pl => isActive(pl) && pl.inJail)) { p.inJail = false; p.jailTries = 0; }
+  s.events.unshift(e);
+  if (s.events.length > NEWS_LIMIT) s.events.length = NEWS_LIMIT;
+  s.turn.newsId = e.id;
+  log(s, "breaking", `BREAKING: ${e.text}`, { eventId: e.id, kind: e.kind });
+}
+
+/** At a turn start, maybe a story: about one every two or three rounds, never more than two in force at once. */
+function maybeBreakingNews(s, rng) {
+  if (!s.settings.breakingNews || s.round < 2 || activeEvents(s).length >= 2) return;
+  const seats = s.players.filter(isActive).length;
+  if (clamp(Number(rng()), 0, 1) >= clamp(0.4 / Math.max(1, seats), 0.05, 0.2)) return;
+  announceNews(s, drawNews(s, rng));
+}
+
+/** Run a story now, whatever the odds (Settings → Game rules). */
+export function breakingNews(state, rng = Math.random) {
+  return act(state, s => {
+    if (!s.settings.breakingNews) fail("Breaking news is off in this game.");
+    announceNews(s, drawNews(s, rng));
+  });
+}
+
+/** Switch a game rule (the jackpot tax, breaking news) on or off mid-game. */
+export function setGameRule(state, key, value) {
+  return act(state, s => {
+    if (!Object.hasOwn(GAME_RULES, key)) fail("That rule can't be changed during a game.");
+    s.settings[key] = Boolean(value);
+    log(s, "rules", `${GAME_RULES[key]} is now ${value ? "on" : "off"}.`, { key, value: Boolean(value) });
   });
 }
 
@@ -1420,6 +1794,7 @@ export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math
       const before = s.round;
       advanceTurn(s, rng);
       if (!s.ended) log(s, "turn", `${currentPlayer(s).name} is up${s.round > before ? ` — round ${s.round} begins` : ""}.`);
+      if (!s.ended) maybeBreakingNews(s, rng);
     }
   });
 }
@@ -1505,7 +1880,7 @@ export function addNews(state, round, items) {
 /* ------------------------------------------------------------------ validation and files ------------------------------------------------------------------ */
 
 const FILING_KINDS = new Set(["trade", "contract", "policy", "merger"]);
-const FILING_STATUSES = new Set(["draft", "awaiting_condition", "awaiting_signatures", "scheduled", "stalled", "settled", "active", "rejected", "withdrawn", "void", "fulfilled", "breached"]);
+const FILING_STATUSES = new Set(["draft", "awaiting_condition", "awaiting_signatures", "scheduled", "stalled", "settled", "active", "rejected", "withdrawn", "void", "fulfilled", "breached", "lapsed"]);
 const OUT_STATES = new Set([null, "merged", "bankrupt"]);
 const invalid = message => fail(message, "INVALID");
 const int = (value, low = -Infinity, high = Infinity) => Number.isInteger(value) && value >= low && value <= high;
@@ -1514,7 +1889,10 @@ const int = (value, low = -Infinity, high = Infinity) => Number.isInteger(value)
 export function validate(s) {
   if (!s || typeof s !== "object" || !Array.isArray(s.players)) invalid("This is not a Boardroom Chaos game.");
   if (s.players.length < MIN_PLAYERS || s.players.length > MAX_PLAYERS) invalid(`A game has ${MIN_PLAYERS} to ${MAX_PLAYERS} players.`);
-  for (const key of ["loans", "filings", "dues", "reviews", "passes", "rulings", "news", "ledger"]) if (!Array.isArray(s[key])) invalid(`The save is missing its ${key}.`);
+  for (const key of ["loans", "filings", "dues", "reviews", "passes", "rulings", "news", "events", "ledger"]) if (!Array.isArray(s[key])) invalid(`The save is missing its ${key}.`);
+  const story = e => typeof e?.id === "string" && Object.hasOwn(NEWS_KINDS, String(e.kind)) && int(e.round, 1) && (e.until == null || int(e.until, 1))
+    && (e.factor === undefined || (typeof e.factor === "number" && e.factor >= 0 && e.factor <= 10)) && (e.amount === undefined || int(e.amount, 0, 100_000));
+  if (!s.events.every(story)) invalid("Invalid breaking news.");
   if (!int(s.round, 1)) invalid("Invalid round.");
   if (!s.settings || !Object.hasOwn(REGULATOR_MODES, String(s.settings.regulator))) invalid("Invalid game settings.");
   if (!s.stocks || typeof s.stocks !== "object" || !s.props || typeof s.props !== "object") invalid("This is not a Boardroom Chaos game.");
@@ -1552,6 +1930,9 @@ export function validate(s) {
     if (typeof f?.id !== "string" || !FILING_KINDS.has(f.kind) || !FILING_STATUSES.has(f.status)) invalid("Invalid filing.");
     if (!Array.isArray(f.parties) || !f.parties.length || !f.parties.every(id => ids.has(id))) invalid(`Invalid parties on “${f.title}”.`);
     if (Object.keys(f.votes || {}).some(id => !Object.hasOwn(s.stocks, id))) invalid(`Invalid vote on “${f.title}”.`);
+    const cond = f.regulator?.condition;
+    if (cond && ((cond.value != null && !(typeof cond.value === "number" && cond.value >= 0 && cond.value <= 100_000)) || (cond.until != null && !int(cond.until, 1)))) invalid(`Invalid condition on “${f.title}”.`);
+    if (f.expiresRound != null && !int(f.expiresRound, 1)) invalid(`Invalid sunset on “${f.title}”.`);
     for (const [giver, assets] of Object.entries(f.gives || {})) {
       if (!ids.has(giver) || !Array.isArray(assets)) invalid(`Invalid assets on “${f.title}”.`);
       for (const a of assets) {
@@ -1595,6 +1976,12 @@ function assertSafeData(value, key = "", depth = 0, free = false) {
 function upgrade(s) {
   if (s && s.schemaVersion === 5) {
     s.passes = Array.isArray(s.passes) ? s.passes : [];
+    s.schemaVersion = 6;
+  }
+  // 2.3: breaking news and the jackpot tax. A game already under way keeps its rules until the table switches them on.
+  if (s && s.schemaVersion === 6) {
+    s.events = Array.isArray(s.events) ? s.events : [];
+    if (s.settings && typeof s.settings === "object") for (const key of Object.keys(GAME_RULES)) s.settings[key] = s.settings[key] === true;
     s.schemaVersion = SCHEMA_VERSION;
   }
   return s;
@@ -1608,7 +1995,7 @@ export function importGame(text) {
   let raw;
   try { raw = typeof text === "string" ? JSON.parse(text) : clone(text); } catch { invalid("That file is not a saved game (it is not valid JSON)."); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid("That file is not a saved game.");
-  const s = raw.schemaVersion === SCHEMA_VERSION || raw.schemaVersion === 5 ? upgrade(raw) : migrateV4(raw);
+  const s = [5, 6, SCHEMA_VERSION].includes(raw.schemaVersion) ? upgrade(raw) : migrateV4(raw);
   assertSafeData(s);
   validate(s);
   return s;

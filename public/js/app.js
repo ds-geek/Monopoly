@@ -14,7 +14,7 @@ import { createMonitor } from "./monitor.js";
 import { narration } from "./narrate.js";
 import { LiveLink, PROTOCOL as LIVE_PROTOCOL, DEFAULT_LIVE_SERVER, isRoomCode, newRoomCode, newHostKey, normalizeServer, liveUrls, stateMessage } from "./live.js";
 import { setupView, playView, dealsView, marketView, boardView, logView, endView, heardTray } from "./views.js";
-import { renderSheet, loanPreview } from "./sheets.js";
+import { renderSheet, loanPreview, sharePreview } from "./sheets.js";
 import { icon, esc } from "./ui.js";
 
 export const VERSION = "2.3.0";
@@ -27,7 +27,7 @@ configureFeedback(prefs);
 const freshSetup = () => {
   const last = Array.isArray(prefs.lastNames) ? prefs.lastNames.map(x => String(x ?? "").slice(0, 20)) : [];
   const names = last.length >= E.MIN_PLAYERS && last.length <= E.MAX_PLAYERS ? last : ["", "", "", ""];
-  return { names, startingCash: 1500, regulator: "classic", freeParking: true };
+  return { names, startingCash: 1500, regulator: "classic", freeParking: true, jackpotTax: true, breakingNews: true };
 };
 
 const ui = {
@@ -129,7 +129,8 @@ function afterCommit() {
     pendingConditions.add(f.id);
     const id = f.id;
     const apply = condition => quietly(g => (g.filings.find(x => x.id === id)?.status === "awaiting_condition" ? E.setCondition(g, id, condition) : g));
-    const house = () => E.localCondition(Math.random, f);
+    // Without a key, or when the wording leaves out the cost, the regulator's plain house wording is used.
+    const house = () => E.houseCondition(game, game.filings.find(x => x.id === id) || f);
     const job = AI.aiReady() ? C.writeCondition(game, f).catch(house) : Promise.resolve(house());
     job.then(condition => { apply(condition); sound("stamp"); }).finally(() => pendingConditions.delete(id));
   }
@@ -740,7 +741,7 @@ const actions = {
     try {
       // A blank row plays under its placeholder name, so the count on screen is the count in the game.
       const names = ui.setup.names.map((x, i) => x.trim() || `Player ${i + 1}`);
-      const next = E.createGame(names, { startingCash: ui.setup.startingCash, regulator: ui.setup.regulator, freeParking: ui.setup.freeParking });
+      const next = E.createGame(names, { startingCash: ui.setup.startingCash, regulator: ui.setup.regulator, freeParking: ui.setup.freeParking, jackpotTax: ui.setup.jackpotTax, breakingNews: ui.setup.breakingNews });
       prefs.lastNames = ui.setup.names.map(x => x.trim()); savePrefs(prefs);
       undo = []; game = null;
       resetTable();
@@ -818,6 +819,11 @@ const actions = {
     render();
   },
   "take-loan": () => run("loan", g => E.takeLoan(g, val("borrower"), n(val("amount"))), { fx: "cash" }),
+  "share-budget": d => { ui.sheet.draft.budget = d.amount; render(); },
+  "buy-shares": d => {
+    const q = E.shareQuote(game, d.id, n(val("budget")));
+    if (run("buy shares", g => E.buyShares(g, val("buyer"), d.id, n(val("budget"))), { fx: "cash", close: false })) toast(`Bought ${q.shares} ${game.stocks[d.id].ticker} share${q.shares === 1 ? "" : "s"} for ${E.money(q.cost)}.`);
+  },
   "repay-loan": d => run("repay loan", g => E.repayLoan(g, d.id), { fx: "cash", close: false }),
   "pay-due": d => run("pay bill", g => E.payDue(g, d.id), { fx: "cash", close: false }),
   bankrupt: d => run("bankruptcy", g => E.declareBankruptcy(g, d.id, val("creditor")), { fx: "stamp" }),
@@ -850,7 +856,8 @@ const actions = {
   sign: d => run("sign", g => E.signFiling(g, d.id, d.party), { fx: "stamp" }),
   vote: d => run("vote", g => E.castVote(g, d.id, d.company, d.holder, d.choice)),
   withdraw: d => run("withdraw", g => E.withdrawFiling(g, d.id)),
-  "local-condition": d => run("condition", g => E.setCondition(g, d.id, E.localCondition(Math.random, g.filings.find(f => f.id === d.id))), { fx: "stamp" }),
+  "local-condition": d => run("condition", g => E.setCondition(g, d.id, E.houseCondition(g, g.filings.find(f => f.id === d.id))), { fx: "stamp" }),
+  "run-news": () => run("breaking news", g => E.breakingNews(g), { fx: "stamp" }),
   "contract-status": d => run(`mark ${d.status}`, g => E.setContractStatus(g, d.id, d.status)),
   "toggle-history": () => { ui.dealsHistory = !ui.dealsHistory; },
 
@@ -929,6 +936,7 @@ const changes = {
   "ai-listen-engine": el => AI.saveAiSettings({ listenEngine: el.value }),
   "ai-listen-budget": el => AI.saveAiSettings({ listenBudget: Number(el.value) }),
   "ai-headlines": el => AI.saveAiSettings({ headlines: el.checked }),
+  "game-rule": el => { run(`${E.GAME_RULES[el.dataset.rule] || "rule"} ${el.checked ? "on" : "off"}`, g => E.setGameRule(g, el.dataset.rule, el.checked), { close: false }); },
   "pref-speakClerk": el => { prefs.speakClerk = ["voice", "always", "off"].includes(el.value) ? el.value : "voice"; },
   "pref-announce": el => { prefs.announce = el.checked; if (el.checked) say("I'll announce rolls, purchases and rent."); },
   "pref-liveRoll": el => { prefs.liveRoll = el.checked; },
@@ -966,6 +974,7 @@ document.addEventListener("input", event => {
   if (ui.sheet && el.closest("#sheet")) {
     ui.sheet.draft[name] = el.type === "checkbox" ? el.checked : el.value;
     if (ui.sheet.type === "loan" && name === "amount") { const preview = $("loan-preview"); if (preview) preview.innerHTML = loanPreview(game, el.value); }
+    if (ui.sheet.type === "stock" && name === "budget") { const preview = $("share-preview"); if (preview) preview.innerHTML = sharePreview(game, ui.sheet.id, el.value); }
   }
 });
 
@@ -977,6 +986,8 @@ document.addEventListener("change", event => {
   if (name === "setup-cash") { ui.setup.startingCash = Number(el.value); return; }
   if (name === "setup-regulator") { ui.setup.regulator = el.value; render(); return; }
   if (name === "setup-parking") { ui.setup.freeParking = el.checked; return; }
+  if (name === "setup-jackpot-tax") { ui.setup.jackpotTax = el.checked; return; }
+  if (name === "setup-breaking-news") { ui.setup.breakingNews = el.checked; return; }
   if (name === "card-square") { ui.cardSquare = Number(el.value); return; }
   if (!ui.sheet || !el.closest("#sheet")) return;
   const d = ui.sheet.draft;

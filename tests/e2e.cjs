@@ -37,8 +37,11 @@ const ready = page => page.waitForFunction(() => globalThis.__boardroom || globa
     await shot("01-setup");
     for (const [i, name] of ["Sam", "Alex", "Priya", "Jo"].entries()) await page.fill(`[name="setup-name-${i}"]`, name);
     await page.click('[name="setup-regulator"][value="off"] >> xpath=..');
+    // Random news would change balances under the assertions below; rulesChecks covers it.
+    await page.click('[name="setup-breaking-news"] >> xpath=..');
     await tap('[data-act="start-game"]');
     assert.equal((await G()).players.length, 4);
+    assert.equal((await G()).settings.breakingNews, false);
 
     await roll(1, 2);
     await shot("02-landing");
@@ -154,6 +157,7 @@ const ready = page => page.waitForFunction(() => globalThis.__boardroom || globa
     await nativeChecks(browser, errors);
     await liveChecks(browser, errors);
     await voiceChecks(browser, errors);
+    await rulesChecks(browser, errors);
     assert.deepEqual(errors, []);
     console.log("e2e: ok");
   } finally {
@@ -383,4 +387,60 @@ async function nativeChecks(browser, errors) {
   assert.deepEqual(await restored.page.evaluate(() => globalThis.__boardroom.game?.players.map(p => p.name)), ["Ann", "Ben"]);
   assert.match(await restored.page.locator("#view").innerText(), /Ann's turn/);
   await restored.context.close();
+}
+
+/** The 2.3 rules through the UI: the jackpot tax, buying new shares at the market price, and breaking news. */
+async function rulesChecks(browser, errors) {
+  const page = await browser.newPage({ viewport: { width: 400, height: 860 } });
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+  const G = () => page.evaluate(() => globalThis.__boardroom.game);
+  await page.goto(`http://localhost:${PORT}/`);
+  await ready(page);
+  assert.equal(await page.locator('[name="setup-jackpot-tax"]').isChecked(), true, "new games tax the jackpot");
+  assert.equal(await page.locator('[name="setup-breaking-news"]').isChecked(), true, "and run breaking news");
+  await page.fill('[name="setup-name-0"]', "Ann");
+  await page.fill('[name="setup-name-1"]', "Ben");
+  await page.click('[data-act="setup-count"][data-delta="-1"]');
+  await page.click('[data-act="setup-count"][data-delta="-1"]');
+  await page.click('[data-act="start-game"]');
+  assert.deepEqual([(await G()).settings.jackpotTax, (await G()).settings.breakingNews], [true, true]);
+
+  // $500 in the pot nets $310 after the jackpot tax.
+  await page.click('#top [data-act="open-sheet"][data-sheet="clerk"]');
+  await page.fill('[name="clerk-text"]', "Ann pays free parking 500, then Ann moves to free parking");
+  await page.press('[name="clerk-text"]', "Enter");
+  await page.waitForTimeout(80);
+  await page.click('#sheet [data-act="clerk-apply"]');
+  await page.click('#sheet [data-act="close-sheet"].icon');
+  assert.equal((await G()).pot, 500);
+  assert.match(await page.locator(".landing").innerText(), /Collect \$310[\s\S]*less \$190 jackpot tax/);
+  await page.click('[data-act="collect-pot"]');
+  let g = await G();
+  assert.deepEqual([g.players[0].cash, g.pot], [1310, 0]);
+
+  // Buying $150 of Ben's stock at $15.00 a share: 10 shares, $150 to Ben.
+  await page.click('[data-act="tab"][data-id="market"]');
+  await page.click('.stock[data-id="P2"]');
+  await page.fill('#sheet [name="budget"]', "150");
+  assert.match(await page.locator("#share-preview").innerText(), /10 shares at \$15\.00 = \$150, paid to Ben/);
+  await page.click('#sheet [data-act="buy-shares"]');
+  g = await G();
+  assert.deepEqual([g.stocks.P2.holdings.P1, g.players[0].cash, g.players[1].cash], [10, 1160, 1650]);
+  assert.match(await page.locator("#sheet").innerText(), /Ann\s+10 sh/, "the sheet stays open with the new holding");
+  await page.click('#sheet [data-act="close-sheet"].icon');
+
+  // A story on demand breaks on the Play tab; the rules can be switched off mid-game.
+  await page.click('#top [data-sheet="settings"]');
+  await page.click('#sheet [data-act="run-news"]');
+  await page.click('[data-act="tab"][data-id="play"]');
+  g = await G();
+  assert.equal(g.events.length, 1);
+  assert.ok(g.ledger.some(e => e.type === "breaking" && e.text.startsWith("BREAKING: ")));
+  assert.equal(await page.locator(".breaking").count(), 1, "the story is on the Play tab");
+  await page.click('#top [data-sheet="settings"]');
+  await page.click('#sheet [data-rule="jackpotTax"] >> xpath=..');
+  assert.equal((await G()).settings.jackpotTax, false);
+  assert.match((await G()).ledger.at(-1).text, /Jackpot tax is now off/);
+  await page.context().close();
 }

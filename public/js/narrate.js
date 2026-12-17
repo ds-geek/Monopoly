@@ -5,7 +5,8 @@
  */
 const SPOKEN = new Set([
   "roll", "move", "purchase", "rent", "jail", "bail", "auction", "bankrupt", "game_over", "jackpot", "merger",
-  "settled", "player_joined", "ruling", "turn", "tax_square", "tax_day", "divestiture", "delinquent", "card", "go"
+  "settled", "player_joined", "ruling", "turn", "tax_square", "tax_day", "divestiture", "delinquent", "card", "go",
+  "breaking", "tariff", "levy", "condition", "shares"
 ]);
 
 /** One ledger entry as speech: parentheses dropped, rolls and turn changes shortened. */

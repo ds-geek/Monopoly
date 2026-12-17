@@ -14,6 +14,7 @@ import { narration } from "./narrate.js";
 import { listen, speak, canSpeak, stopSpeaking, onSpeaking, BrowserRecognition, nativeSpeech } from "./speech.js";
 import { startListening } from "./listener.js";
 import { rentTable, sheetFrame } from "./sheets.js";
+import { breakingView } from "./views.js";
 import { isNative } from "./native.js";
 import { loadPrefs } from "./store.js";
 import { esc, usd, usd2, icon, btn, field, safeColor, groupColor, changeChip, sparkline, statusChip, plural, ownersLine, buildingsBadge, assetText, die } from "./ui.js";
@@ -366,7 +367,7 @@ function renderTurn() {
   const canRoll = mine && v.settings.roll && t.canRoll && !(t.landing && !t.landing.done) && v.hostOnline !== false;
   const waiting = Date.now() < v.rollWaitUntil;
   const looking = hostLooking(g);
-  $("vw-turn").innerHTML = `<div class="card vw-turn" style="--c:${safeColor(p.color)}">
+  $("vw-turn").innerHTML = `${g.ended ? "" : breakingView(g)}<div class="card vw-turn" style="--c:${safeColor(p.color)}">
     <div class="vw-turn-head">
       ${g.ended ? icon("trophy") : `<i class="tok" style="--c:${safeColor(p.color)};--ink:${inkOn(p.color)}">${esc(labels[p.id])}</i>`}
       <div class="grow"><b>${g.ended ? `${esc(E.nameOf(g, g.ended.winnerId))} wins` : mine ? "Your turn" : `${esc(p.name)}'s turn`}</b><small>Round ${g.round}</small></div>

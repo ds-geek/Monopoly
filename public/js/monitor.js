@@ -15,16 +15,16 @@ const WAKE = /^\s*(?:(?:hey|ok|okay|hi|so)[\s,]+)?(?:clerk|clark|klerk|clerks|cl
 const APPLY = /^(?:please\s+)?(?:apply(?: (?:it|that))?|confirm|do it|yes|yep|yeah|go ahead|approved?|make it so)\b/i;
 const DISMISS = /^(?:cancel|dismiss|no|nope|never ?mind|ignore (?:that|it)|scratch that)\b/i;
 const UNDO = /^(?:undo(?: that)?|take (?:that|it) back|reverse that)\b/i;
-const GAME_WORDS = /\b(?:pay|pays|paid|paying|owe|owes|owed|rent|buy|buys|bought|buying|sell|sells|sold|trade|traded|swap|mortgage|mortgaged|unmortgage|house|houses|hotel|hotels|build|built|jail|bail|roll|rolled|rolls|doubles|chance|chest|tax|auction|bid|loan|borrow|borrowed|jackpot|parking|collect|collects|collected|bankrupt|passed go|go to jail|dollars?|bucks|hundred|thousand)\b/i;
+const GAME_WORDS = /\b(?:pay|pays|paid|paying|owe|owes|owed|rent|buy|buys|bought|buying|sell|sells|sold|trade|traded|swap|mortgage|mortgaged|unmortgage|house|houses|hotel|hotels|build|built|jail|bail|roll|rolled|rolls|doubles|chance|chest|tax|auction|bid|loan|borrow|borrowed|jackpot|parking|collect|collects|collected|bankrupt|passed go|go to jail|dollars?|bucks|hundred|thousand|shares?|stocks?)\b/i;
 const PLACES = /\b(?:mediterranean|baltic|reading|oriental|vermont|connecticut|charles|electric|virginia|pennsylvania|james|tennessee|new york|kentucky|indiana|illinois|b ?(?:&|and) ?o|atlantic|ventnor|water works|marvin|pacific|north carolina|short line|park place|boardwalk|railroad|utility)\b/i;
 /** What the monitor may propose. Deals, contracts and new players need the clerk. */
-export const MONITOR_ACTIONS = new Set(["transfer", "buy", "pay_rent", "move_to", "go_to_jail", "collect_pot", "mortgage", "unmortgage", "build", "sell_building", "pass_go", "roll", "end_turn", "take_loan", "repay_loan", "note"]);
+export const MONITOR_ACTIONS = new Set(["transfer", "buy", "pay_rent", "move_to", "go_to_jail", "collect_pot", "mortgage", "unmortgage", "build", "sell_building", "pass_go", "roll", "end_turn", "take_loan", "repay_loan", "buy_shares", "note"]);
 const MIN_CONFIDENCE = 0.6;
 const REPEAT_MS = 90_000;
 
 export const MONITOR_SYSTEM = `You listen to table talk during a house-rules Monopoly game ("Boardroom Chaos") in which an app is the bank. Find game events that people state as done or agreed ("Sam pays Alex 200", "I'll buy it", "you're on my railroad, that's 50") and turn each into app actions. Skip jokes, questions, hypotheticals, haggling that is not agreed, and anything the recent ledger already shows.
 Use only ids from the context (players P1…, property ids, square indexes 0-39). Resolve "I", "you" and "it" from the speaker and the current turn (usually the square just landed on). If an amount or a person is unclear, skip the event.
-Each action is one flat JSON object whose "type" names it, e.g. {"type":"transfer","from":"P3","to":"P4","amount":150,"memo":"Debt"}. Types and fields: transfer {from,to,amount,memo} (from/to may be "BANK" or "POT") · buy {player,property,price?} · pay_rent {player,property} · move_to {player,square} · go_to_jail {player} · collect_pot {player} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · pass_go {player} · roll {d1,d2} · end_turn {} · take_loan {player,amount} · repay_loan {player} · note {text}
+Each action is one flat JSON object whose "type" names it, e.g. {"type":"transfer","from":"P3","to":"P4","amount":150,"memo":"Debt"}. Types and fields: transfer {from,to,amount,memo} (from/to may be "BANK" or "POT") · buy {player,property,price?} · pay_rent {player,property} · move_to {player,square} · go_to_jail {player} · collect_pot {player} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · pass_go {player} · roll {d1,d2} · end_turn {} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on another company's new shares at the market price; company is its player id) · note {text}
 Return JSON: {"events":[{"summary":"one short sentence that uses names, not he or she","actions":[...],"confidence":0.0,"quote":"the words you relied on"}]}, with an empty list when nothing happened.`;
 
 /** A compact picture of the game for the monitor (much smaller than the clerk's). */
@@ -33,7 +33,7 @@ export function monitorContext(s) {
   return {
     round: s.round,
     turn: { player: t.playerId, dice: t.dice, landing: t.landing ? { square: t.landing.square, kind: t.landing.kind, property: t.landing.propertyId, settled: t.landing.done } : null },
-    players: s.players.filter(p => !p.out).map(p => ({ id: p.id, name: p.name, cash: p.cash, square: p.position, inJail: p.inJail || undefined })),
+    players: s.players.filter(p => !p.out).map(p => ({ id: p.id, name: p.name, ticker: p.ticker, cash: p.cash, square: p.position, inJail: p.inJail || undefined })),
     owned: Object.fromEntries(Object.entries(s.props).filter(([, p]) => p.owners.length).map(([id, p]) => [id, p.owners.map(o => o.id).join("+")])),
     properties: Object.keys(DEED).join(" "),
     recentLedger: s.ledger.slice(-8).map(e => e.text)

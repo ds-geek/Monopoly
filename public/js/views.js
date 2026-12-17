@@ -49,6 +49,8 @@ export function setupView(ui, { hasKey }) {
       <div class="lbl">Regulator</div>
       <div class="radio-cards">${modes}</div>
       <label class="switch"><input type="checkbox" name="setup-parking"${chk(st.freeParking)}><span></span><span>Free Parking jackpot<small class="muted">taxes, fees and bail feed a pot</small></span></label>
+      <label class="switch"><input type="checkbox" name="setup-jackpot-tax"${chk(st.jackpotTax)}><span></span><span>Jackpot tax<small class="muted">the pot is taxed 10% to 110% by bracket, and not fairly</small></span></label>
+      <label class="switch"><input type="checkbox" name="setup-breaking-news"${chk(st.breakingNews)}><span></span><span>Breaking news<small class="muted">random tariffs, rent holidays, stimulus checks and audits</small></span></label>
     </div>
     <div class="card ai-callout">
       ${icon("spark")}
@@ -153,9 +155,11 @@ function landingCard(s, ui) {
       const d = E.prop(s, l.propertyId);
       const q = rentPreview(s, p, l.propertyId);
       const passes = l.done ? [] : E.usablePasses(s, p.id, l.propertyId);
+      const tariff = E.activeEvents(s).find(e => e.kind === "tariff" && e.group === d.group);
       body = l.done ? done : `
         <p>Owned by ${ownersLine(s, d)}${q ? ` · <b>${usd(q.total)}</b> <span class="muted">(${esc(q.note)}${q.halved ? ", antitrust half rent" : ""})</span>` : ""}</p>
-        <div class="row">${btn(q ? `Pay ${usd(q.total)} rent` : "Pay rent", "pay-rent", {}, "primary grow")}${btn("Waive", "waive", { reason: "rent waived" }, "ghost")}</div>
+        <div class="row">${btn(q ? (q.total ? `Pay ${usd(q.total)} rent` : "No rent due: record it") : "Pay rent", "pay-rent", {}, "primary grow")}${btn("Waive", "waive", { reason: "rent waived" }, "ghost")}</div>
+        ${q?.total && tariff ? `<p class="note warn">${esc(tariff.title)}: the owner then pays the bank ${usd(q.total * tariff.factor)}.</p>` : ""}
         ${passes.map(pass => `<div class="row">${btn(`${icon("card")} Use ${esc(who(s, pass.grantorId))}'s rent-free pass`, "pay-rent", { pass: pass.id }, "grow")}</div>`).join("")}`;
       return `<div class="landing">${head(d.name, "", groupColor(d.group))}${body}</div>`;
     }
@@ -163,16 +167,19 @@ function landingCard(s, ui) {
       body = l.done ? done : `<div class="row">${btn(`Pay ${usd(l.amount)}`, "pay-tax", {}, "primary grow")}${btn("Waive", "waive", { reason: "tax waived" }, "ghost")}</div>
         <p class="muted small">Goes to ${s.settings.freeParking ? "the Free Parking pot" : "the bank"}.</p>`;
       return `<div class="landing">${head(sq.name, usd(l.amount))}${body}</div>`;
-    case "parking":
-      body = l.done ? (done || '<p class="muted">Nothing in the pot.</p>') : `<div class="row">${btn(`${icon("coins")} Collect ${usd(s.pot)} jackpot`, "collect-pot", { id: p.id }, "primary grow")}</div>`;
+    case "parking": {
+      const taxed = s.settings.jackpotTax && s.pot > 0 ? E.jackpotTax(s.pot) : null;
+      body = l.done ? (done || '<p class="muted">Nothing in the pot.</p>') : `<div class="row">${btn(`${icon("coins")} Collect ${usd(taxed ? taxed.net : s.pot)}${taxed ? "" : " jackpot"}`, "collect-pot", { id: p.id }, "primary grow")}</div>
+        ${taxed ? `<p class="muted small">The ${usd(s.pot)} jackpot, less ${usd(taxed.tax)} jackpot tax (R-19).</p>` : ""}`;
       return `<div class="landing">${head("Free Parking", s.settings.freeParking ? `Pot ${usd(s.pot)}` : "")}${body}</div>`;
+    }
     case "card":
       return `<div class="landing">${head(sq.name)}${l.done ? done : cardHelper(s, ui, l)}</div>`;
     case "own": return `<div class="landing quiet">${head(E.prop(s, l.propertyId).name, "Their own property — no rent.", groupColor(E.prop(s, l.propertyId).group))}</div>`;
     case "mortgaged": return `<div class="landing quiet">${head(E.prop(s, l.propertyId).name, "Mortgaged — no rent.", groupColor(E.prop(s, l.propertyId).group))}</div>`;
     case "jailed": return `<div class="landing quiet">${head("Jail", p.inJail ? `In Jail${p.jailTries ? ` · ${p.jailTries} of 3 tries used` : ""}` : "")}</div>`;
     case "visiting": return `<div class="landing quiet">${head("Jail", "Just visiting.")}</div>`;
-    case "go": return `<div class="landing quiet">${head("GO", `Collected ${usd(s.settings.goSalary)}.`)}</div>`;
+    case "go": return `<div class="landing quiet">${head("GO", `Collected ${usd(E.goSalary(s))}.`)}</div>`;
     default: return `<div class="landing quiet">${head(sq.name)}</div>`;
   }
 }
@@ -204,6 +211,16 @@ export function attentionItems(s) {
   return items;
 }
 
+/** The story that broke at the start of this turn, and the timed stories still in force. */
+export function breakingView(s) {
+  if (s.ended) return "";
+  const fresh = s.turn.newsId ? (s.events || []).find(e => e.id === s.turn.newsId) : null;
+  const active = E.activeEvents(s).filter(e => e !== fresh);
+  if (!fresh && !active.length) return "";
+  return `${fresh ? `<section class="card breaking" role="status"><div class="breaking-head"><b>Breaking news</b><span>${esc(fresh.title)}</span></div><p>${esc(fresh.text)}</p></section>` : ""}
+    ${active.length ? `<div class="in-effect"><span class="muted small">In force:</span>${active.map(e => `<span class="chip">${esc(e.title)} <small>to the end of round ${e.until}</small></span>`).join("")}</div>` : ""}`;
+}
+
 function newsTicker(s) {
   const latest = s.news[0];
   const moves = s.lastMoves?.moves || [];
@@ -221,6 +238,7 @@ export function playView(s, ui) {
   const nextName = (() => { const order = s.players; let i = order.findIndex(x => x.id === p.id); for (let k = 0; k < order.length; k += 1) { i = (i + 1) % order.length; if (E.isActive(order[i])) return order[i].name; } return ""; })();
   return `
   ${playerStrip(s)}
+  ${breakingView(s)}
   <section class="turn card" style="--c:${safeColor(p.color)}">
     <div class="turn-head"><span class="turn-badge">Round ${s.round}</span><h2>${esc(p.name)}'s turn</h2><span class="muted">on ${esc(squareName(p.position))}</span></div>
     ${diceBlock(s, ui)}
@@ -252,7 +270,7 @@ function voteBoxView(s, f, companyId, box, open) {
   const total = box.total || 1;
   const holders = Object.entries(box.snapshot).filter(([, n]) => n > 0);
   return `<div class="vote">
-    <div class="vote-head"><b>${esc(s.stocks[companyId].ticker)} shareholder vote</b><span class="muted">needs more than ${f.threshold}%</span></div>
+    <div class="vote-head"><b>${esc(s.stocks[companyId].ticker)} shareholder vote</b><span class="muted">${f.threshold >= 66 ? "needs two-thirds" : `needs more than ${f.threshold}%`}</span></div>
     <div class="bar"><i class="yes" style="width:${(t.yes / total) * 100}%"></i><i class="no" style="width:${(t.no / total) * 100}%"></i><b class="mark" style="left:${f.threshold}%"></b></div>
     <div class="holders">${holders.map(([id, n]) => {
       const ballot = box.ballots[id];
@@ -267,7 +285,11 @@ export function filingCard(s, f, { focus = false } = {}) {
   const open = f.status === "awaiting_signatures";
   const gives = f.kind === "trade" ? `<div class="gives">${f.parties.map(id => `<div><small>${dot(s, id)}${esc(who(s, id))} gives</small>${(f.gives[id] || []).map(a => `<span class="asset">${assetText(s, a)}</span>`).join("") || '<span class="muted">nothing</span>'}</div>`).join(`<span class="swap">${icon("swap")}</span>`)}</div>` : "";
   const merger = f.kind === "merger" ? `<p>${esc(who(s, f.parties[0]))} absorbs ${esc(who(s, f.parties[1]))}. Each ${esc(s.stocks[f.parties[1]].ticker)} share becomes <b>${f.ratio}</b> ${esc(s.stocks[f.parties[0]].ticker)} shares.</p>` : "";
-  const condition = f.regulator?.condition ? `<div class="condition">${icon("gavel", "xs")} <span><b>Condition:</b> ${esc(f.regulator.condition.text)}</span></div>` : "";
+  const cond = f.regulator?.condition;
+  const effect = cond ? E.conditionEffect(s, f) : "";
+  // The house wording already is the effect; show the cost line when the words differ (an AI wording, or a date set at settlement).
+  const showCost = effect && !cond.text.toLowerCase().includes(effect.slice(0, -1).toLowerCase());
+  const condition = cond ? `<div class="condition">${icon("gavel", "xs")} <span><b>Condition:</b> ${esc(cond.text)}${showCost ? `<small class="cost"><b>What it costs:</b> ${esc(effect)}</small>` : ""}${open ? '<small class="muted">Sign to accept it, or withdraw the filing (the fee is not refunded).</small>' : ""}</span></div>` : "";
   const drafting = f.status === "awaiting_condition" ? `<div class="condition pending"><span class="spinner"></span> The regulator is drafting a condition…${btn("Use a house condition", "local-condition", { id: f.id }, "sm ghost")}</div>` : "";
   const sigs = ["awaiting_signatures", "scheduled", "stalled"].includes(f.status) || Object.keys(f.signatures).length ? `<div class="sigs">${f.parties.map(id => f.signatures[id]
     ? `<span class="sig ok">${icon("check", "xs")} ${esc(who(s, id))}</span>`
@@ -312,6 +334,7 @@ export function marketView(s) {
   const maxWorth = Math.max(1, ...standings.map(r => Math.abs(r.total)));
   return `
   <div class="view-head"><h2>Market</h2></div>
+  <p class="muted small">Tap a stock to buy its new shares at the market price, or to trade shares with a holder.</p>
   <section class="stocks">${stocks.map(([id, st]) => {
     const owner = s.players.find(p => p.id === id);
     const book = st.status === "listed" ? E.bookValue(s, id) : 0;

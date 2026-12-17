@@ -105,7 +105,7 @@ function buildings(n) {
 
 function squareLabel(s, sq, live) {
   if (sq.kind === "parking" && s.settings.freeParking) return `${esc(SHORT[sq.id])}<b class="amt">${usd(s.pot)}</b>`;
-  if (sq.kind === "go") return `Collect<b class="amt">${usd(s.settings.goSalary)}</b>`;
+  if (sq.kind === "go") return `Collect<b class="amt">${usd(E.goSalary(s))}</b>`;
   if (sq.kind === "tax") return `${esc(SHORT[sq.id])}<b class="amt">${usd(sq.amount)}</b>`;
   if (live && !live.owners.length) return `${esc(SHORT[sq.id] || sq.name)}<b class="amt">${usd(sq.price)}</b>`;
   return esc(SHORT[sq.id] || sq.name);

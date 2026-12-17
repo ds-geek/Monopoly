@@ -34,7 +34,7 @@ test("unticking Remember keeps the key for this session only; Forget removes it"
   assert.equal(stored().apiKey, "");
 });
 
-test("the regulator prompt offers only mechanics that fit the filing, and the answer is checked", async () => {
+test("the writer model words the regulator's condition, and a wording without its cost is refused", async () => {
   AI.saveAiSettings({ apiKey: "sk-or-v1-dummy-for-tests", model: "anthropic/claude-sonnet-5.5" });
   let answer = {}, sent = null;
   globalThis.fetch = async (url, init) => {
@@ -48,21 +48,28 @@ test("the regulator prompt offers only mechanics that fit the filing, and the an
     assert.deepEqual(content[0].cache_control, { type: "ephemeral" });
     return content.map(part => part.text).join("");
   };
+  const asked = () => JSON.parse(sent.messages.at(-1).content);
   let s = E.createGame(["Sam", "Alex", "Priya"], { regulator: "classic" });
   s = E.filePolicy(s, { companyId: "P1", title: "Loyalty", terms: "Shareholders pay half rent." }, () => 0.3);
   const policy = s.filings[0];
-  answer = { text: "Alex gets a free night.", mechanic: "rent_relief" };
-  await assert.rejects(C.writeCondition(s, policy), /did not fit/);
-  assert.match(system(), /supermajority/);
-  assert.doesNotMatch(system(), /rent_relief|asset_lock/);
-  answer = { text: "Shareholders need 60% to pass this.", mechanic: "supermajority" };
-  assert.deepEqual(await C.writeCondition(s, policy), { text: "Shareholders need 60% to pass this.", mechanic: "supermajority", source: "test/model" });
-  s = E.fileTrade(s, { proposerId: "P2", counterpartyId: "P3", gives: { P2: [{ type: "cash", amount: 10 }], P3: [] } }, () => 0.3);
-  answer = { text: "Priya owes Alex one free landing.", mechanic: "rent_relief" };
-  assert.equal((await C.writeCondition(s, s.filings[0])).mechanic, "rent_relief");
-  assert.match(system(), /rent_relief/);
-  assert.doesNotMatch(system(), /supermajority/, "a cash trade has no vote");
+  assert.equal(policy.regulator.mechanic, "levy", "the regulator drew the condition at review");
+  const effect = "Sam pays a $75 levy into the Free Parking pot when the policy takes effect.";
+  answer = { text: "Loyalty has a price, Sam: a small fee to the pot.", mechanic: "supermajority" };
+  await assert.rejects(C.writeCondition(s, policy), /left out what the condition costs/);
+  assert.equal(asked().effect, effect, "the writer is told the exact cost");
   assert.equal(sent.model, AI.WRITER_MODEL);
+  assert.match(system(), /keep every dollar amount/);
+  answer = { text: "Loyalty has a price: Sam drops $75 in the pot when it takes effect.", mechanic: "supermajority" };
+  const condition = await C.writeCondition(s, policy);
+  assert.deepEqual(condition, { text: answer.text, mechanic: "levy", source: "test/model" }, "the model words it but cannot pick another mechanic");
+  s = E.setCondition(s, policy.id, condition);
+  assert.equal(s.filings[0].regulator.condition.text, answer.text);
+  assert.equal(s.filings[0].regulator.condition.value, 75);
+  // A cash trade with a counterparty who owns nothing: a levy on each side, sized to the deal.
+  s = E.fileTrade(s, { proposerId: "P2", counterpartyId: "P3", gives: { P2: [{ type: "cash", amount: 10 }], P3: [] } }, () => 0.3);
+  answer = { text: "Ten dollars each, into the pot: $10 from Alex and Priya alike." };
+  assert.equal((await C.writeCondition(s, s.filings[0])).mechanic, "levy");
+  assert.equal(asked().effect, "Each side pays a $10 levy into the Free Parking pot when it settles.");
   answer = { ok: true };
   await AI.chatJson({ system: "Be brief.", user: "hi", model: "anthropic/claude-sonnet-5.5" });
   assert.equal(typeof sent.messages[0].content, "object", "Claude gets a cacheable prompt");

@@ -209,20 +209,48 @@ function confirmSheet(s, sh) {
 
 /* ------------------------------------------------------------------ stock ------------------------------------------------------------------ */
 
+const budgetOf = value => Math.round(Number(String(value ?? "").replace(/[^0-9.]/g, "")) || 0);
+
+/** What a budget buys of a company's new shares, for the stock sheet's live preview. */
+export function sharePreview(s, companyId, value) {
+  const st = s.stocks[companyId];
+  const budget = budgetOf(value), q = E.shareQuote(s, companyId, budget);
+  if (!q.available) return `All ${st.authorized} authorized ${esc(st.ticker)} shares are out: buy from a holder with a deal instead.`;
+  if (!budget) return `Enter what to spend: whole shares at the market price, ${usd2(q.price)} each, with the total rounded to the dollar. The money goes to ${esc(who(s, companyId))}. ${q.available} new shares left.`;
+  if (!q.shares) return `${usd(budget)} doesn't buy one share at ${usd2(q.price)}.`;
+  return `<b>${plural(q.shares, "share")}</b> at ${usd2(q.price)} = <b>${usd(q.cost)}</b>, paid to ${esc(who(s, companyId))}${q.cost < budget ? `; the other ${usd(budget - q.cost)} stays with the buyer` : ""}.`;
+}
+
 function stockSheet(s, sh) {
   const st = s.stocks[sh.id];
   const owner = E.getPlayer(s, sh.id);
   if (st.status !== "listed") return sheetFrame(esc(st.ticker), `<p>${esc(st.ticker)} is delisted.</p>`);
   const holders = Object.entries(st.holdings).sort((a, b) => b[1] - a[1]);
+  const dr = sh.draft;
+  const buyers = E.activePlayers(s).filter(p => p.id !== sh.id);
+  const buyer = buyers.some(p => p.id === dr.buyer) ? dr.buyer : (buyers.find(p => p.id === s.turn.playerId) || buyers[0])?.id;
+  dr.buyer = buyer;
+  const canBuy = Boolean(buyer) && st.outstanding < st.authorized && !s.ended;
+  const market = `
+    <h3 class="sec">Buy new shares at the market price</h3>
+    <div class="grid2">
+      ${field("Buyer", `<select name="buyer">${partyOptions(s, buyer, { bank: false, exclude: [sh.id] })}</select>`)}
+      ${field("Spend up to", `<input name="budget" inputmode="numeric" value="${esc(num(dr.budget))}" placeholder="$150">`)}
+    </div>
+    <div class="chips">${[50, 100, 150, 250, 500].map(v => `<button type="button" class="chip-btn${budgetOf(dr.budget) === v ? " on" : ""}" data-act="share-budget" data-amount="${v}">${usd(v)}</button>`).join("")}</div>
+    <p class="muted" id="share-preview">${sharePreview(s, sh.id, dr.budget)}</p>
+    ${btn("Buy at market price", "buy-shares", { id: sh.id }, "primary wide", canBuy ? "" : " disabled")}`;
   const body = `
     <div class="stock-hero" style="--c:${safeColor(owner.color)}"><b>${usd2(st.price)}</b>${changeChip(st.change)}<span class="muted">book ${usd2(E.bookValue(s, sh.id))}/sh</span></div>
     <div class="bigspark">${sparkline(st.history, { w: 320, h: 70 })}</div>
     <p class="muted small">${st.outstanding} of ${st.authorized} authorized shares outstanding. Prices move each round toward book value, with noise and the occasional shock. Rent revenue pays a ${Math.round(s.settings.dividendRate * 100)}% dividend to shareholders.</p>
     <h3 class="sec">Shareholders</h3>
     ${holders.map(([id, n]) => `<div class="kv"><span>${dot(s, id)}${esc(who(s, id))}</span><span class="muted">${n} sh · ${pct(Math.round(n / st.outstanding * 1000) / 10)}</span><b>${usd(n * st.price)}</b></div>`).join("")}
+    ${market}
+    <h3 class="sec">Deals</h3>
     <div class="grid2">
-      ${btn("Buy shares", "open-sheet", { sheet: "filing", kind: "trade", b: sh.id, bShares: sh.id })}
-      ${btn("Issue new shares", "open-sheet", { sheet: "filing", kind: "trade", a: sh.id, aIssue: sh.id })}
+      ${btn("Buy from a holder", "open-sheet", { sheet: "filing", kind: "trade", b: sh.id, bShares: sh.id })}
+      ${btn("Pay with new shares", "open-sheet", { sheet: "filing", kind: "trade", a: sh.id, aIssue: sh.id })}
       ${btn("Company policy", "open-sheet", { sheet: "filing", kind: "policy", company: sh.id })}
       ${btn("Merger", "open-sheet", { sheet: "filing", kind: "merger", target: sh.id })}
     </div>`;
@@ -410,8 +438,16 @@ function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
       <label class="switch"><input type="checkbox" data-change="pref-keepAwake"${chk(prefs.keepAwake)}><span></span>Keep the screen on during a game</label>
     </section>
     ${s ? `<section class="card flat">
+      <h3>${icon("spark")} Game rules</h3>
+      <label class="switch"><input type="checkbox" data-change="game-rule" data-rule="jackpotTax"${chk(s.settings.jackpotTax)}${s.ended ? " disabled" : ""}><span></span>Jackpot tax on Free Parking</label>
+      <p class="muted small">The pot is taxed in brackets from 10% to 110%, and the law is not consistent: a $500 jackpot nets less than a $400 one (R&#8209;19).</p>
+      <label class="switch"><input type="checkbox" data-change="game-rule" data-rule="breakingNews"${chk(s.settings.breakingNews)}${s.ended ? " disabled" : ""}><span></span>Breaking news</label>
+      <p class="muted small">From round 2, a story can break at the start of any turn: tariffs, rent holidays, stimulus checks, audits (R&#8209;25).</p>
+      ${s.settings.breakingNews && !s.ended ? btn("Run a story now", "run-news", {}, "sm") : ""}
+    </section>
+    <section class="card flat">
       <h3>This game</h3>
-      <p class="muted small">${esc(s.name)} · round ${s.round} · ${plural(s.players.length, "player")} · regulator ${esc(E.REGULATOR_MODES[s.settings.regulator].label)} · Free Parking ${s.settings.freeParking ? "on" : "off"}</p>
+      <p class="muted small">${esc(s.name)} · round ${s.round} · ${plural(s.players.length, "player")} · regulator ${esc(E.REGULATOR_MODES[s.settings.regulator].label)} · Free Parking ${s.settings.freeParking ? `on${s.settings.jackpotTax ? ", taxed" : ""}` : "off"} · breaking news ${s.settings.breakingNews ? "on" : "off"}</p>
       <div class="grid2">
         ${btn(`${icon("share")} Export save`, "export")}
         ${btn("Import save", "import")}

@@ -99,14 +99,17 @@ export function die(n, cls = "") {
 
 export const STATUS_LABELS = {
   awaiting_condition: "Regulator writing condition", awaiting_signatures: "Awaiting signatures", scheduled: "Scheduled", stalled: "Stalled",
-  settled: "Settled", active: "In force", rejected: "Rejected", withdrawn: "Withdrawn", void: "Void", fulfilled: "Fulfilled", breached: "Breached"
+  settled: "Settled", active: "In force", rejected: "Rejected", withdrawn: "Withdrawn", void: "Void", fulfilled: "Fulfilled", breached: "Breached", lapsed: "Lapsed"
 };
 export const statusChip = status => `<span class="chip st-${esc(status)}">${esc(STATUS_LABELS[status] || status)}</span>`;
 
 export function assetText(s, a) {
   if (a.type === "cash") return usd(a.amount);
   if (a.type === "property") return `${a.pct < 100 ? `${pct(a.pct)} of ` : ""}${esc(E.prop(s, a.propertyId).name)}`;
-  if (a.type === "shares") return `${a.shares} ${a.issue ? "new " : ""}${esc(s.stocks[a.companyId]?.ticker || a.companyId)} shares`;
+  if (a.type === "shares") {
+    const price = s.stocks[a.companyId]?.price;
+    return `${a.shares} ${a.issue ? "new " : ""}${esc(s.stocks[a.companyId]?.ticker || a.companyId)} shares${price ? ` <small class="muted">≈ ${usd(a.shares * price)} at market</small>` : ""}`;
+  }
   if (a.type === "jail_card") return `${a.qty} Jail card${a.qty > 1 ? "s" : ""}`;
   return "?";
 }
