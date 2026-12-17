@@ -1,12 +1,14 @@
 /**
- * Hosted live tables on Cloudflare: the Worker serves the web app (../public) and sends each
- * /live/<CODE> WebSocket to a Durable Object for that room. Rooms use the hibernation API, so an
- * idle table costs nothing between messages; the room logic is shared with server.js.
+ * Hosted live tables on Cloudflare: the Worker serves the web app (bundled from ../public into
+ * the script by bundle-public.mjs) and sends each /live/<CODE> WebSocket to a Durable Object for
+ * that room. Rooms use the hibernation API, so an idle table costs nothing between messages; the
+ * room logic is shared with server.js.
  *
  *   cd relay && npx wrangler deploy
  */
 import { DurableObject } from "cloudflare:workers";
 import { handle, leave, newPeer, emptyRoom, isRoomCode, recipients } from "./room.mjs";
+import { FILES } from "./public-files.gen.mjs";
 
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -19,9 +21,28 @@ export default {
       if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("This address takes a WebSocket.", { status: 426 });
       return env.ROOMS.get(env.ROOMS.idFromName(code)).fetch(request);
     }
-    return env.ASSETS.fetch(request);
+    return serveFile(request);
   }
 };
+
+const binaries = new Map();
+
+/** The app's static files, with the same headers as server.js plus ETags for cheap revalidation. */
+function serveFile(request) {
+  if (request.method !== "GET" && request.method !== "HEAD") return new Response("Method not allowed", { status: 405, headers: { Allow: "GET, HEAD" } });
+  const path = new URL(request.url).pathname;
+  const key = path.endsWith("/") ? `${path}index.html` : path;
+  const file = Object.hasOwn(FILES, key) ? FILES[key] : null;
+  if (!file) return new Response("Not found", { status: 404, headers: { "Content-Type": "text/plain" } });
+  const headers = { "Content-Type": file.type, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", ETag: file.etag };
+  if (request.headers.get("If-None-Match") === file.etag) return new Response(null, { status: 304, headers });
+  let body = file.text;
+  if (body === undefined) {
+    body = binaries.get(key);
+    if (!body) { body = Uint8Array.from(atob(file.base64), c => c.charCodeAt(0)); binaries.set(key, body); }
+  }
+  return new Response(request.method === "HEAD" ? null : body, { headers });
+}
 
 export class Room extends DurableObject {
   constructor(ctx, env) {

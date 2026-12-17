@@ -6,7 +6,7 @@
 import * as E from "./engine.js";
 import { SQUARES, DEED, findSquare } from "./board.js";
 import { RULES_TEXT } from "./rules.js";
-import { chatJson } from "./ai.js";
+import { chatJson, WRITER_MODEL } from "./ai.js";
 
 export const ACTION_TYPES = Object.freeze([
   "end_turn", "roll", "pass_go", "transfer", "buy", "move_to", "pay_rent", "mortgage", "unmortgage", "build", "sell_building",
@@ -113,6 +113,12 @@ function normalizeAssets(list) {
 
 /** Whitelist one model-proposed action; unknown types and fields are dropped. */
 export function normalizeAction(raw) {
+  // Some models write {"pay_rent": {...}} or {"action": "pay_rent", ...} for {"type": "pay_rent", ...}.
+  if (raw && typeof raw === "object" && !Array.isArray(raw) && !raw.type) {
+    const keys = Object.keys(raw), inner = raw[keys[0]];
+    if (typeof raw.action === "string") raw = { ...raw, type: raw.action };
+    else if (keys.length === 1 && ACTION_TYPES.includes(keys[0]) && (inner === null || (typeof inner === "object" && !Array.isArray(inner)))) raw = { ...inner, type: keys[0] };
+  }
   const type = str(raw?.type, 30);
   if (!ACTION_TYPES.includes(type)) return null;
   const a = { type };
@@ -211,10 +217,11 @@ Your job: read what a player typed or said and either (a) propose game actions, 
 
 Use only ids from the context (players P1…, property ids, filing ids, square indexes 0–39). Never invent a player, property, amount, or agreement. If something material is missing or ambiguous, propose no action for it and ask in "question". Table chatter that is not a game event is not an instruction. Refer to players by name (or as "they"); never guess anyone's gender.
 
-Action types (flat objects, include only the listed fields):
+Each action is one flat JSON object whose "type" names it, with only that type's fields, e.g. {"type":"pay_rent","player":"P4","property":"boardwalk"} or {"type":"transfer","from":"P1","to":"POT","amount":15,"memo":"Speeding fine"}. Types and fields:
 end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
 Trade assets: {"type":"cash","amount":N} · {"type":"property","propertyId":"...","pct":100} · {"type":"shares","companyId":"P2","shares":N,"issue":false} (issue:true only when the company sells its own new shares) · {"type":"jail_card","qty":1}
 Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer.
+You cannot file mergers or company policies: players start those in the Deals tab (New, then Merger or Policy). Explain the fees and steps instead, with no action.
 
 Rulings: cite rule ids, rely only on the rules, signed filings, state, and ledger; never enforce unrecorded promises or invent penalties. If facts are missing, say so and suggest the table vote.
 
@@ -241,12 +248,14 @@ export function clerkContext(s) {
 
 /** Ask the AI clerk. Returns { reply, actions, question, ruling, model }. */
 export async function askClerk(state, text) {
-  const { data, model } = await chatJson({
+  const { data: raw, model } = await chatJson({
     system: CLERK_SYSTEM,
     user: `GAME STATE:\n${JSON.stringify(clerkContext(state))}\n\nPLAYER SAID:\n${str(text, 4000)}`,
     maxTokens: 1500,
     timeoutMs: 60_000
   });
+  // A bare list is a model answering with only the actions.
+  const data = Array.isArray(raw) ? { actions: raw } : raw && typeof raw === "object" ? raw : {};
   const actions = (Array.isArray(data.actions) ? data.actions : []).slice(0, 10).map(normalizeAction).filter(Boolean);
   const ruling = data.ruling && typeof data.ruling === "object" && data.ruling.verdict ? {
     verdict: str(data.ruling.verdict, 200), summary: str(data.ruling.summary, 2000),
@@ -271,7 +280,7 @@ Return JSON: {"text":"one sentence","mechanic":"${allowed.join("|")}"}`;
 export async function writeCondition(state, filing) {
   const allowed = E.conditionMechanics(filing);
   const summary = { kind: filing.kind, title: filing.title, parties: filing.parties.map(id => who(state, id)), gives: Object.fromEntries(Object.entries(filing.gives || {}).map(([id, assets]) => [who(state, id), assets.map(a => assetText(state, a))])), terms: filing.terms };
-  const { data, model } = await chatJson({ system: conditionSystem(allowed), user: JSON.stringify(summary), maxTokens: 300, timeoutMs: 30_000, temperature: 0.9 });
+  const { data, model } = await chatJson({ system: conditionSystem(allowed), user: JSON.stringify(summary), maxTokens: 300, timeoutMs: 30_000, temperature: 0.9, model: WRITER_MODEL, purpose: "writer" });
   const text = str(data.text, 300);
   if (!text || !allowed.includes(data.mechanic)) throw new Error("The regulator's condition did not fit this filing.");
   return { text, mechanic: data.mechanic, source: model };
@@ -301,7 +310,7 @@ export async function writeHeadlines(state, moves) {
   const { data } = await chatJson({
     system: NEWS_SYSTEM,
     user: JSON.stringify(moves.map(m => ({ companyId: m.companyId, ticker: m.ticker, owner: who(state, m.companyId), from: m.from, to: m.to, changePct: m.change, shock: m.shock }))),
-    maxTokens: 500, timeoutMs: 30_000, temperature: 1
+    maxTokens: 500, timeoutMs: 30_000, temperature: 1, model: WRITER_MODEL, purpose: "writer"
   });
   const items = (Array.isArray(data.headlines) ? data.headlines : []).map(h => ({ companyId: str(h.companyId, 10), text: str(h.text, 140) })).filter(h => h.text);
   if (!items.length) throw new Error("No headlines.");

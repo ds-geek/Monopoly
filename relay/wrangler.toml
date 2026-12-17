@@ -1,14 +1,18 @@
 # Hosted live tables: the web app plus a WebSocket relay, on Cloudflare Workers.
 #   cd relay && npx wrangler deploy
 # The deploy prints the address (https://boardroom-chaos.<your-subdomain>.workers.dev). Viewers
-# open that address with ?join=CODE; in the Android app, Settings → Live table → Live server.
+# open that address with ?join=CODE; in the Android app, Settings → Live table → Server.
 name = "boardroom-chaos"
 main = "worker.mjs"
 compatibility_date = "2026-11-01"
+workers_dev = true    # serve at https://boardroom-chaos.<your-subdomain>.workers.dev
+preview_urls = false  # no extra public address per uploaded version
 
-[assets]
-directory = "../public"
-binding = "ASSETS"
+# The Worker carries the web app in its own script: bundle-public.mjs copies ../public into
+# public-files.gen.mjs before every deploy and dev session.
+[build]
+command = "node bundle-public.mjs"
+watch_dir = "../public"
 
 [[durable_objects.bindings]]
 name = "ROOMS"

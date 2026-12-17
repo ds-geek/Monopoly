@@ -16,8 +16,8 @@ test("new installs: the clerk gets the general model, the monitor a cheap one, a
   assert.equal(s.monitorModel, AI.DEFAULT_MONITOR_MODEL);
   assert.notEqual(s.model, s.monitorModel);
   assert.equal(s.listenEngine, "auto");
-  assert.equal(s.listenBudget, 1);
-  assert.ok(AI.MODELS.some(m => m.id === AI.DEFAULT_MODEL) && AI.MODELS.some(m => m.id === AI.DEFAULT_MONITOR_MODEL));
+  assert.equal(s.listenBudget, 2);
+  assert.ok(AI.CLERK_MODELS.some(m => m.id === AI.DEFAULT_MODEL) && AI.MONITOR_MODELS.some(m => m.id === AI.DEFAULT_MONITOR_MODEL));
 });
 
 test("2.1 settings: retired models move to the new defaults, a choice still offered is kept", async () => {
@@ -30,10 +30,24 @@ test("2.1 settings: retired models move to the new defaults, a choice still offe
   const sonnet = await loadAi({ apiKey: "", model: "anthropic/claude-sonnet-5.5", rememberKey: true });
   assert.equal(sonnet.AI.aiSettings().model, "anthropic/claude-sonnet-5.5", "a deliberate choice that is still offered");
   assert.equal(sonnet.AI.aiSettings().monitorModel, sonnet.AI.DEFAULT_MONITOR_MODEL);
-  const current = await loadAi({ apiKey: "", model: "openai/gpt-5.6-luna", monitorModel: "anthropic/claude-haiku-5.5", rememberKey: true });
-  assert.equal(current.AI.aiSettings().model, "openai/gpt-5.6-luna", "2.2 settings load as saved");
-  current.AI.saveAiSettings({ listenBudget: 9999 });
-  assert.equal(current.stored().listenBudget, 20, "the budget is clamped");
+  const chosen = await loadAi({ apiKey: "", model: "openai/gpt-5.6-luna", monitorModel: "google/gemma-4-26b-a4b-it", listenBudget: 5, rememberKey: true });
+  assert.equal(chosen.AI.aiSettings().model, "openai/gpt-5.6-luna", "2.2 choices are kept");
+  assert.equal(chosen.AI.aiSettings().monitorModel, "google/gemma-4-26b-a4b-it");
+  assert.equal(chosen.AI.aiSettings().listenBudget, 5);
+  chosen.AI.saveAiSettings({ listenBudget: 9999 });
+  assert.equal(chosen.stored().listenBudget, 20, "the budget is clamped");
+});
+
+test("2.2 settings still on 2.2's defaults move to this release's picks, once", async () => {
+  const old = await loadAi({ apiKey: "sk-or-v1-kept", model: "openai/gpt-6-luna", monitorModel: "anthropic/claude-haiku-5.5", listenBudget: 1, rememberKey: true });
+  assert.equal(old.AI.aiSettings().model, old.AI.DEFAULT_MODEL);
+  assert.equal(old.AI.aiSettings().monitorModel, old.AI.DEFAULT_MONITOR_MODEL);
+  assert.equal(old.AI.aiSettings().listenBudget, 2);
+  assert.equal(old.stored().picks, 3, "stored, so this happens once");
+  assert.equal(old.stored().apiKey, "sk-or-v1-kept");
+  const again = await loadAi({ ...old.stored(), model: "openai/gpt-6-luna", monitorModel: "anthropic/claude-haiku-5.5" });
+  assert.equal(again.AI.aiSettings().model, "openai/gpt-6-luna", "picked again after the move: kept");
+  assert.equal(again.AI.aiSettings().monitorModel, "anthropic/claude-haiku-5.5");
 });
 
 test("table transcription without voice samples: the cheap model, and guessed speakers are dropped", async () => {
@@ -47,10 +61,28 @@ test("table transcription without voice samples: the cheap model, and guessed sp
   };
   const lines = await AI.transcribeTable("UklGRg==", { players: [{ name: "Sam" }, { name: "Alex" }] });
   assert.equal(sent.model, AI.AUDIO_MODEL);
-  assert.equal(sent.reasoning, undefined);
+  assert.deepEqual(sent.reasoning, { enabled: false }, "plain transcription needs no thinking");
+  assert.equal(sent.max_tokens, 800);
   assert.deepEqual(lines.map(l => l.speaker), [null, "Sam", null, "Alex"], "only people who say who they are");
   assert.equal(AI.namesSelf("I’m Sam", "Sam"), true);
   assert.equal(AI.namesSelf("I'm Samantha", "Sam"), false);
+});
+
+test("push-to-talk: plain transcription that knows the players' names", async () => {
+  const { AI } = await loadAi(null);
+  AI.saveAiSettings({ apiKey: "sk-or-v1-dummy-for-tests" });
+  let sent = null;
+  globalThis.fetch = async (url, init) => {
+    sent = JSON.parse(init.body);
+    return { ok: true, status: 200, json: async () => ({ usage: { cost: 0.00005 }, choices: [{ message: { content: "\"Jo, Boardwalk is mine.\"" } }] }) };
+  };
+  assert.equal(await AI.transcribeWav("UklGRg==", { language: "en", names: ["Sam", "Jo"] }), "Jo, Boardwalk is mine.");
+  assert.equal(sent.model, AI.AUDIO_MODEL);
+  assert.deepEqual(sent.reasoning, { enabled: false });
+  assert.equal(sent.response_format, undefined, "plain text, not JSON");
+  assert.match(sent.messages[0].content[0].text, /The players are Sam, Jo: spell their names exactly so\./);
+  assert.equal(AI.sessionSpend().by.voice.calls, 1);
+  delete globalThis.fetch;
 });
 
 test("table transcription: speakers are matched to players or left unknown, and spend is tracked per purpose", async () => {
@@ -69,7 +101,8 @@ test("table transcription: speakers are matched to players or left unknown, and 
   assert.deepEqual(lines, [{ speaker: "Sam", text: "I'll buy it" }, { speaker: null, text: "nice" }, { speaker: "Alex", text: "that's 60" }]);
   const sent = requests[0].body;
   assert.equal(sent.model, AI.SPEAKER_MODEL, "voice samples go to the model that can tell voices apart");
-  assert.deepEqual(sent.reasoning, { effort: "low" });
+  assert.deepEqual(sent.reasoning, { effort: "minimal" });
+  assert.equal(sent.max_tokens, 2300);
   assert.equal(requests[0].auth, "Bearer sk-or-v1-dummy-for-tests");
   assert.deepEqual(sent.messages[0].content.filter(p => p.type === "input_audio").map(p => p.input_audio.data), ["AAAA", "UklGRg=="], "the voice sample goes before the table audio");
   await AI.chatJson({ system: "s", user: "u", model: AI.DEFAULT_MONITOR_MODEL, purpose: "monitor" });

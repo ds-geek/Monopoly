@@ -1,12 +1,12 @@
 {
   "name": "boardroom-chaos",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "description": "Monopoly companion: bank, stock exchange, regulator and AI clerk for a real-board game. Vanilla JS, no build step.",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && for f in public/sw.js public/js/*.js relay/*.mjs tests/*.js tests/*.cjs mobile/scripts/*.mjs; do node --check \"$f\" || exit 1; done",
+    "check": "node --check server.js && for f in public/sw.js public/js/*.js relay/*.mjs tests/*.js tests/*.cjs mobile/scripts/*.mjs tools/bench/*.mjs; do node --check \"$f\" || exit 1; done",
     "test": "node --test tests/*.test.js",
     "test:e2e": "node tests/e2e.cjs"
   },

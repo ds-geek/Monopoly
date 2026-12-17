@@ -35,10 +35,10 @@ Tap the ✦ button and type or speak, or just say *“clerk, …”* while the a
 ### Listening to the table
 Open the clerk and switch on **Listen to the table**. The app follows the conversation and turns what is said into ledger entries:
 
-- **Two models, two jobs.** A fast, inexpensive *table monitor* (Claude Haiku 5.5 by default, about $0.0002 a check) reads the talk and spots game events: *“fine, Jo, here's the 150 I owe you”* becomes a card saying **Priya pays Jo $150** with **Apply** and **Dismiss**. It only runs when a line sounds like the game; common phrases are parsed offline for free. The *clerk* is the general model, called only when you ask: the ✦ button or *“clerk, …”*. It answers aloud when asked aloud.
+- **Two models, two jobs.** A fast, inexpensive *table monitor* (Tencent's HY4 Flash by default, about $0.00001 a check) reads the talk and spots game events: *“fine, Jo, here's the 150 I owe you”* becomes a card saying **Priya pays Jo $150** with **Apply** and **Dismiss**. It only runs when a line sounds like the game; common phrases are parsed offline for free. The *clerk* is the general model, called only when you ask: the ✦ button or *“clerk, …”*. It answers aloud when asked aloud.
 - **Hands-free.** *“Clerk, apply”*, *“clerk, undo”*, *“clerk, never mind”*. After the clerk proposes something it asks *“Shall I apply it?”*, and a plain *“yes”* or *“no”* answers.
-- **Two ways to hear.** *Device* uses the phone's or browser's speech recognizer: free, but it cannot tell voices apart. *Cloud* sends short clips of speech (silence is skipped) to Gemini Flash Lite for transcription, about 5–10¢ an hour of lively play. After **Teach voices** (each player says one sentence), clips go to Gemini Flash, which recognizes who is speaking, about 15–30¢ an hour. Until then, a speaker is named only when they say who they are.
-- **Bounded.** A per-session listening budget (Settings → Voice, $1 by default) switches listening off when it is used up; Settings shows the spend by purpose. Nothing heard changes the game until someone confirms it. Audio is never stored, and voice samples stay in memory for the session.
+- **Two ways to hear.** *Device* uses the phone's or browser's speech recognizer: free, but it cannot tell voices apart. *Cloud* sends short clips of speech (silence is skipped) to Xiaomi's MiMo V2.6 Flash for transcription, about 3¢ an hour of nonstop talk. After **Teach voices** (each player says one sentence), clips go to Gemini 3.8 Flash, which recognizes who is speaking, about 30–45¢ an hour (the voice samples go along with every clip). Until then, a speaker is named only when they say who they are.
+- **Bounded.** A per-session listening budget (Settings → Voice, $2 by default) switches listening off when it is used up; Settings shows the spend by purpose. Nothing heard changes the game until someone confirms it. Audio is never stored, and voice samples stay in memory for the session.
 - **Out loud.** *Announce* reads rolls, purchases and rent aloud; the clerk's spoken answers can be on always, only when asked by voice, or never.
 
 ### Live table: play with people who are not in the room
@@ -55,17 +55,19 @@ Tap the live button in the top bar (or Settings → Live table) and **Go live**.
 cd relay && npx wrangler deploy      # → https://boardroom-chaos.<your-subdomain>.workers.dev
 ```
 
-Enter that address in Settings → Live table → Server. The Worker also serves the web app, so the join links it creates open anywhere.
+Enter that address in Settings → Live table → Server. The Worker also serves the web app (`public/` is bundled into it at deploy), so the join links it creates open anywhere.
 
 ### AI setup (optional)
 Settings → paste an OpenRouter key (`sk-or-…`, from [openrouter.ai/keys](https://openrouter.ai/keys)) → **Save**. The key check shows your remaining credit.
 
 - The key lives only on the device (uncheck *Remember* to keep it for the session only). It is sent only to `openrouter.ai`, never written into exported games, never sent to live-table viewers, and excluded from Android backups.
-- Default models, chosen by running the app's own prompts through the candidates and weighing accuracy against speed and price:
-  - **Clerk: GPT-6 Luna**, the best value: it handled nearly every ruling, trade and rules question in testing, typically in 2–4 seconds, for about $0.0003 a request. **Claude Sonnet 5.5** gives the most capable and personable answers for about a cent a request (a follow-up within a few minutes costs about a third of that because the rulebook part of the prompt is cached).
-  - **Table monitor: Claude Haiku 5.5**, the fastest model that reliably spots game events in casual talk without false alarms.
-  - **Audio: Gemini.** Flash Lite transcribes; Flash recognizes voices.
-  - An evening with the clerk and cloud listening typically costs tens of cents, and the listening budget (Settings → Voice, $1 by default) caps it.
+- Each job has its own model, picked by running the app's own requests through about 40 models from American, Chinese and European labs, open-weight and closed, each at its best reasoning setting, and weighing accuracy against speed and price ([scripts and results](tools/bench/README.md)):
+  - **Clerk: Muse Ember 1.1** (Meta). It got every ruling, trade and rules question in testing right, in about a second, for about $0.0001 a request. The list also offers **DeepSeek V4.1 Flash** and **Kimi K3.1 Pro** (both nearly as accurate) and **Claude Sonnet 5.5**, the most careful and personable at about ¾¢ a request.
+  - **Table monitor: HY4 Flash** (Tencent). It caught every event in casual talk without false alarms, in about half a second, for about $0.00001 a check. **Qwen3.8 Flash** was as accurate at ten times the price; **Gemma 4 26B** is the fastest.
+  - **Regulator conditions and market headlines: GLM 5.3** (Z.ai), the funniest and most on-theme writer in testing, about $0.0002 a call. (Muse Ember sometimes filed a headline under the wrong company.)
+  - **Audio: MiMo V2.6 Flash** (Xiaomi) transcribes; **Gemini 3.8 Flash** recognizes voices, the only model that reliably told four voices apart.
+  - Each model is sent with the reasoning setting it was tested with, and only to OpenRouter providers that honour JSON mode.
+- What it costs: a three-hour game with nonstop talk costs about 10–20¢ with cloud listening, or about $1 once the app knows your voices ($1.40 with eight players). Device listening brings it to a few cents. The listening budget (Settings → Voice, $2 by default) caps it.
 - One key powers the clerk, the table monitor, regulator conditions, market headlines and cloud transcription.
 - With no key, everything else still works: offline clerk commands, device listening with offline parsing, house-written conditions and headlines, and the live table.
 
@@ -92,6 +94,7 @@ public/            the whole app (served as-is; also the Capacitor web dir)
   js/native.js     haptics, synthesized sounds, wake lock, back button, sharing, clipboard
   js/speech.js     push-to-talk recognition and text-to-speech (native or browser)
 relay/             live-table relay: room logic shared with server.js, Cloudflare Worker + Durable Object
+tools/bench/       model benchmark: the app's own AI requests against any OpenRouter model
 mobile/            Capacitor 9 shell; android/ is generated, not committed
 tests/             node:test suites (engine, clerk, AI, live, monitor, voice) and a Playwright browser test
 server.js          zero-dependency static server with the live-table relay built in
@@ -107,4 +110,4 @@ npm run test:e2e     # plays games in headless Chromium: a simulated Android bri
 
 Android: see [mobile/README.md](mobile/README.md). CI (`.github/workflows/build-and-release.yml`) runs the tests and builds the APK on every push. Pushing a `v*` tag publishes a GitHub Release. Add a signing key to the repository secrets once ([Stable signing](mobile/README.md#stable-signing-recommended)) so every new APK installs as an update; without it each CI build is signed by a throwaway key and replacing the app means uninstalling first.
 
-Saves from v1.x carry over: a game in progress on the same device is picked up on first launch (the original is kept under a backup key), and exported v1 files load through Settings → Import. Balances, deeds, stocks, loans, the pot and buildings carry over; open deals do not. An OpenRouter key saved in v1 carries over too. From 2.0 and 2.1, a clerk set to a model that is no longer offered moves to the new default (a Claude Sonnet choice is kept), and the table monitor starts on its default.
+Saves from v1.x carry over: a game in progress on the same device is picked up on first launch (the original is kept under a backup key), and exported v1 files load through Settings → Import. Balances, deeds, stocks, loans, the pot and buildings carry over; open deals do not. An OpenRouter key saved in v1 carries over too. From 2.0 and 2.1, a clerk set to a model that is no longer offered moves to the new default (a Claude Sonnet choice is kept), and the table monitor starts on its default. From 2.2, a clerk or monitor still on 2.2's defaults (GPT-6 Luna, Claude Haiku 5.5) moves to this release's picks once, and a $1 listening budget becomes $2; models you chose yourself are kept.

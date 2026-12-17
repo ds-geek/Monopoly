@@ -1,5 +1,5 @@
 /* Offline shell: same-origin files are served cache-first and refreshed in the background. AI calls are never cached. */
-const CACHE = "boardroom-chaos-v2.2.0";
+const CACHE = "boardroom-chaos-v2.3.0";
 const SHELL = ["./", "index.html", "styles.css", "manifest.webmanifest", "icons/icon-192.png", "icons/icon-512.png", "icons/maskable-512.png", "icons/apple-touch-icon.png",
   "js/main.js", "js/app.js", "js/engine.js", "js/board.js", "js/rules.js", "js/ai.js", "js/clerk.js", "js/store.js", "js/native.js", "js/speech.js", "js/ui.js", "js/views.js", "js/sheets.js",
   "js/boardview.js", "js/live.js", "js/listener.js", "js/monitor.js", "js/narrate.js", "js/viewer.js"];

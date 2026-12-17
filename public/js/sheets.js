@@ -1,7 +1,7 @@
 /** Bottom sheets: every focused task (paying, trading, building, asking the clerk, settings). */
 import * as E from "./engine.js";
 import { SQUARES, DEEDS } from "./board.js";
-import { MODELS, aiSettings, aiReady, sessionSpend, listeningSpend } from "./ai.js";
+import { CLERK_MODELS, MONITOR_MODELS, aiSettings, aiReady, sessionSpend, listeningSpend } from "./ai.js";
 import { describeAction } from "./clerk.js";
 import { heardCards } from "./views.js";
 import {
@@ -368,7 +368,7 @@ function clerkSheet(s, ui, { hasKey, canVoice, table }) {
 
 /* ------------------------------------------------------------------ settings ------------------------------------------------------------------ */
 
-const modelSelect = (change, value) => `<select data-change="${change}">${MODELS.map(m => `<option value="${m.id}"${sel(m.id, value)}>${esc(m.label)} — ${esc(m.note)}</option>`).join("")}${MODELS.some(m => m.id === value) ? "" : `<option value="${esc(value)}" selected>${esc(value)}</option>`}</select>`;
+const modelSelect = (change, models, value) => `<select data-change="${change}">${models.map(m => `<option value="${m.id}"${sel(m.id, value)}>${esc(m.label)} — ${esc(m.note)}</option>`).join("")}${models.some(m => m.id === value) ? "" : `<option value="${esc(value)}" selected>${esc(value)}</option>`}</select>`;
 
 function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
   const ai = aiSettings();
@@ -383,15 +383,15 @@ function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
       <label class="switch"><input type="checkbox" data-change="ai-remember"${chk(ai.rememberKey)}><span></span>Remember the key on this device</label>
       ${aiReady() ? `<div class="row">${btn("Test key", "ai-test", {}, "sm")}${btn("Forget key", "ai-forget", {}, "sm ghost danger")}</div>` : ""}
       ${status ? `<p class="note ${status.ok ? "good" : "warn"}">${esc(status.text)}</p>` : ""}
-      ${field("Clerk model", modelSelect("ai-model", ai.model), "Answers when you ask: a tap, the mic, or “clerk, …”. GPT-6 Luna is the best value; Sonnet answers best, for about 1¢ a request.")}
-      ${field("Table monitor model", modelSelect("ai-monitor-model", ai.monitorModel), "Follows table talk while listening, so it runs often: Haiku is fast, accurate and cheap.")}
+      ${field("Clerk model", modelSelect("ai-model", CLERK_MODELS, ai.model), "Answers when you ask: a tap, the mic, or “clerk, …”. Muse Ember was as accurate as Sonnet in our tests, about 1/100¢ a request; Sonnet costs about ¾¢.")}
+      ${field("Table monitor model", modelSelect("ai-monitor-model", MONITOR_MODELS, ai.monitorModel), "Follows table talk while listening, so it runs often. HY4 Flash caught every event in our tests, in about half a second.")}
       <label class="switch"><input type="checkbox" data-change="ai-headlines"${chk(ai.headlines)}><span></span>AI market headlines each round</label>
       ${spend.calls ? `<p class="muted small">This session: ${plural(spend.calls, "AI call")}, about $${spend.cost.toFixed(4)}${listeningSpend() ? ` (listening $${listeningSpend().toFixed(4)})` : ""}.</p>` : ""}
     </section>
     <section class="card flat">
       <h3>${icon("mic")} Voice</h3>
       ${field("Push to talk", `<select data-change="ai-voice">${[["auto", "Automatic"], ["device", "Device only"], ["cloud", "Cloud (OpenRouter)"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.voice)}>${l}</option>`).join("")}</select>`, "Automatic uses this device's recognizer and falls back to the cloud.")}
-      ${field("Listening to the table", `<select data-change="ai-listen-engine">${[["auto", "Automatic"], ["cloud", "Cloud: tells voices apart"], ["device", "Device: free"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.listenEngine)}>${l}</option>`).join("")}</select>`, "The cloud is more accurate: about 5–10¢ an hour, 15–30¢ once it has learned your voices. The device recognizer is free. Automatic uses the cloud when a key is set.")}
+      ${field("Listening to the table", `<select data-change="ai-listen-engine">${[["auto", "Automatic"], ["cloud", "Cloud: tells voices apart"], ["device", "Device: free"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.listenEngine)}>${l}</option>`).join("")}</select>`, "The cloud is more accurate: about 3¢ an hour of nonstop talk, 30–45¢ once it has learned your voices. The device recognizer is free. Automatic uses the cloud when a key is set.")}
       ${field("Listening budget per session", `<select data-change="ai-listen-budget">${[0.25, 0.5, 1, 2, 5].map(v => `<option value="${v}"${sel(v, ai.listenBudget)}>$${v.toFixed(2)}</option>`).join("")}</select>`, "Listening stops by itself once the monitor and transcription have spent this much.")}
       ${field("Read the clerk's answers aloud", `<select data-change="pref-speakClerk">${[["voice", "When asked by voice"], ["always", "Always"], ["off", "Never"]].map(([v, l]) => `<option value="${v}"${sel(v, prefs.speakClerk || "voice")}>${l}</option>`).join("")}</select>`)}
       <label class="switch"><input type="checkbox" data-change="pref-announce"${chk(prefs.announce)}${canSpeak ? "" : " disabled"}><span></span>Announce rolls, purchases and rent aloud</label>

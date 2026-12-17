@@ -8,29 +8,72 @@ const SETTINGS_KEY = "boardroom-chaos-ai-v2";
 const ENDPOINT = "https://openrouter.ai/api/v1";
 
 /**
- * Chosen by running the app's own prompts (rulings, trades, rent, table talk, three-voice
- * recordings) through each candidate and weighing accuracy against speed and price: a game
- * night should cost cents. The clerk gets a strong, inexpensive general model; the always-on
- * monitor the fastest accurate one; audio goes to Gemini (see SPEAKER_MODEL).
+ * Picked per task by running the app's own prompts through models from every lab on OpenRouter,
+ * each with its best settings (reasoning off where it only adds delay, the smallest effort where
+ * it cannot be turned off, providers that honour JSON mode), and weighing accuracy against speed
+ * and price: a game night should cost cents. tools/bench has the tests; README.md the results.
  */
-export const MODELS = Object.freeze([
-  { id: "openai/gpt-6-luna", label: "GPT-6 Luna", note: "best value" },
-  { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", note: "most capable" },
-  { id: "anthropic/claude-haiku-5.5", label: "Claude Haiku 5.5", note: "fastest" }
+/** The clerk answers when asked (a tap, the mic or "clerk, …"); it also writes conditions and headlines. */
+export const CLERK_MODELS = Object.freeze([
+  { id: "meta/muse-ember-1.1", label: "Muse Ember 1.1 (Meta)", note: "best value" },
+  { id: "deepseek/deepseek-v4.1-flash-1214", label: "DeepSeek V4.1 Flash", note: "open weights" },
+  { id: "moonshotai/kimi-k3.1-pro", label: "Kimi K3.1 Pro", note: "thorough" },
+  { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", note: "most careful" }
 ]);
-/** The clerk answers when asked (a tap or "clerk, …"); the monitor follows table talk continuously. */
-export const DEFAULT_MODEL = "openai/gpt-6-luna";
-export const DEFAULT_MONITOR_MODEL = "anthropic/claude-haiku-5.5";
+/** The monitor follows table talk while listening, so it runs often: fast and cheap first. */
+export const MONITOR_MODELS = Object.freeze([
+  { id: "tencent/hy4-flash", label: "HY4 Flash (Tencent)", note: "best value" },
+  { id: "qwen/qwen3.8-flash", label: "Qwen3.8 Flash", note: "also accurate" },
+  { id: "google/gemma-4-26b-a4b-it", label: "Gemma 4 26B", note: "fastest" },
+  { id: "meta/muse-ember-1.1", label: "Muse Ember 1.1 (Meta)", note: "the clerk's model" }
+]);
+export const DEFAULT_MODEL = "meta/muse-ember-1.1";
+export const DEFAULT_MONITOR_MODEL = "tencent/hy4-flash";
 /** Plain transcription: push-to-talk, and listening before anyone has taught the app their voice. */
-export const AUDIO_MODEL = "google/gemini-3.5-flash-lite";
-/** Telling voices apart from samples. The lighter model labels speakers by the names it hears; this one, with light reasoning, matches voices. */
+export const AUDIO_MODEL = "xiaomi/mimo-v2.6-flash";
+/** Telling voices apart from samples: the only model that matched four voices reliably. */
 export const SPEAKER_MODEL = "google/gemini-3.8-flash";
+/** Regulator conditions and market headlines, written in the background: the funniest in testing. */
+export const WRITER_MODEL = "z-ai/glm-5.3";
+
+/**
+ * Request options that each model was measured with. Reasoning stays off where it only adds delay,
+ * and at the smallest effort where a model cannot turn it off; require_parameters keeps requests
+ * on providers that honour JSON mode. Models not listed are sent as they are.
+ */
+const PROFILES = Object.freeze({
+  "meta/muse-ember-1.1": { reasoning: { effort: "minimal" }, strict: true },
+  "deepseek/deepseek-v4.1-flash-1214": { reasoning: { effort: "low" }, strict: true },
+  "moonshotai/kimi-k3.1-pro": { reasoning: { enabled: false }, strict: true },
+  "tencent/hy4-flash": { reasoning: { enabled: false }, strict: true },
+  "qwen/qwen3.8-flash": { reasoning: { enabled: false }, strict: true },
+  "google/gemma-4-26b-a4b-it": { reasoning: { enabled: false }, strict: true },
+  "xiaomi/mimo-v2.6-flash": { reasoning: { enabled: false }, strict: true },
+  "google/gemini-3.8-flash": { reasoning: { effort: "minimal" } },
+  "z-ai/glm-5.3": { reasoning: { effort: "low" }, strict: true }
+});
+
+/** The fields a model's profile adds to a request. Room for thinking is added on top of the answer's budget. */
+export function requestOptions(model, maxTokens) {
+  const profile = PROFILES[model];
+  if (!profile) return { max_tokens: maxTokens };
+  return {
+    max_tokens: maxTokens + (profile.reasoning?.effort ? 1500 : 0),
+    ...(profile.reasoning ? { reasoning: profile.reasoning } : {}),
+    ...(profile.strict ? { provider: { require_parameters: true } } : {})
+  };
+}
+
 /** 2.0 and 2.1 offered these; a table that picked one moves to the default that replaced them. */
 const RETIRED_MODELS = new Set(["anthropic/claude-haiku-5.5", "openai/gpt-5.6-luna", "google/gemini-3.5-flash-lite", "deepseek/deepseek-v4.1-flash"]);
+/** 2.2's defaults. A table still on them gets this release's picks; a model someone chose stays. */
+const FORMER_DEFAULTS = Object.freeze({ model: "openai/gpt-6-luna", monitorModel: "anthropic/claude-haiku-5.5", listenBudget: 1 });
+/** Bump when the defaults change, so that tables on the old defaults move to the new ones once. */
+const PICKS = 3;
 
 const DEFAULTS = Object.freeze({
   apiKey: "", model: DEFAULT_MODEL, monitorModel: DEFAULT_MONITOR_MODEL, headlines: true, voice: "auto", rememberKey: true,
-  listenEngine: "auto", listenBudget: 1
+  listenEngine: "auto", listenBudget: 2, picks: PICKS
 });
 
 let settings = { ...DEFAULTS };
@@ -42,11 +85,15 @@ const V1_SETTINGS_KEY = "boardroom-chaos-ai-settings-v1";
 try {
   const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
   if (saved && typeof saved === "object") {
-    // 2.0 and 2.1 had one model and no monitor. The clerk keeps a choice that is still offered
-    // (Sonnet) and otherwise moves to the new default; the monitor starts on its own default.
-    const legacy = !("monitorModel" in saved);
-    settings = { ...DEFAULTS, ...saved };
-    if (legacy && RETIRED_MODELS.has(saved.model)) settings.model = DEFAULT_MODEL;
+    // 2.0 and 2.1 had one model and no monitor: the clerk keeps a choice that is still offered
+    // (Sonnet) and otherwise moves to the new default. 2.2 settings still on 2.2's defaults move
+    // to this release's picks. The monitor starts on its own default.
+    const legacy = !("monitorModel" in saved), stale = (Number(saved.picks) || 0) < PICKS;
+    settings = { ...DEFAULTS, ...saved, picks: PICKS };
+    if (legacy ? RETIRED_MODELS.has(saved.model) : stale && saved.model === FORMER_DEFAULTS.model) settings.model = DEFAULT_MODEL;
+    if (stale && saved.monitorModel === FORMER_DEFAULTS.monitorModel) settings.monitorModel = DEFAULT_MONITOR_MODEL;
+    if (stale && saved.listenBudget === FORMER_DEFAULTS.listenBudget) settings.listenBudget = DEFAULTS.listenBudget;
+    if (stale) localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   }
   else {
     // Version 1 kept one provider key; an OpenRouter key carries straight over.
@@ -88,7 +135,7 @@ export const sessionSpend = () => ({ calls: spend.calls, cost: spend.cost, by: {
 /** Spent this session on always-on listening (the monitor and table transcription). */
 export const listeningSpend = () => (spend.by.monitor?.cost || 0) + (spend.by.audio?.cost || 0);
 export function modelLabel(id = settings.model) {
-  return MODELS.find(m => m.id === id)?.label || id;
+  return [...CLERK_MODELS, ...MONITOR_MODELS].find(m => m.id === id)?.label || id;
 }
 
 export class AiError extends Error {
@@ -167,7 +214,7 @@ export async function chatJson({ system, user, maxTokens = 1200, model = setting
       { role: "user", content: user }
     ],
     response_format: { type: "json_object" },
-    max_tokens: maxTokens
+    ...requestOptions(model, maxTokens)
   };
   if (typeof temperature === "number") body.temperature = temperature;
   const payload = await request("/chat/completions", { method: "POST", body: JSON.stringify(body) }, timeoutMs);
@@ -176,14 +223,14 @@ export async function chatJson({ system, user, maxTokens = 1200, model = setting
 }
 
 /** Speech to text: a WAV recording sent to an audio-capable model. */
-export async function transcribeWav(base64Wav, { language = "en" } = {}) {
+export async function transcribeWav(base64Wav, { language = "en", names = [] } = {}) {
   const payload = await request("/chat/completions", {
     method: "POST",
     body: JSON.stringify({
       model: AUDIO_MODEL,
-      max_tokens: 400,
+      ...requestOptions(AUDIO_MODEL, 400),
       messages: [{ role: "user", content: [
-        { type: "text", text: `Transcribe this recording verbatim (language: ${language}). It is table talk from a Monopoly game: player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts. Reply with only the words spoken.` },
+        { type: "text", text: `Transcribe this recording verbatim (language: ${language}). It is table talk from a Monopoly game: player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${names.length ? ` The players are ${names.join(", ")}: spell their names exactly so.` : ""} Reply with only the words spoken, without speaker labels.` },
         { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } }
       ] }]
     })
@@ -207,7 +254,7 @@ Return JSON {"lines":[{"speaker":"a player name or ?","text":"the exact words"}]
   content.push({ type: "text", text: "Table audio:" }, { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } });
   const payload = await request("/chat/completions", {
     method: "POST",
-    body: JSON.stringify({ model, max_tokens: 800, temperature: 0, response_format: { type: "json_object" }, messages: [{ role: "user", content }], ...(model === SPEAKER_MODEL ? { reasoning: { effort: "low" } } : {}) })
+    body: JSON.stringify({ model, ...requestOptions(model, 800), temperature: 0, response_format: { type: "json_object" }, messages: [{ role: "user", content }] })
   }, 45_000);
   track(payload, "audio");
   const data = extractJson(messageText(payload));

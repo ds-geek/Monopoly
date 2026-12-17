@@ -22,7 +22,7 @@ test("unticking Remember keeps the key for this session only; Forget removes it"
   AI.saveAiSettings({ rememberKey: false });
   assert.equal(AI.aiReady(), true, "the key still works this session");
   assert.equal(stored().apiKey, "", "but it is no longer stored");
-  AI.saveAiSettings({ model: AI.MODELS[1].id });
+  AI.saveAiSettings({ model: AI.CLERK_MODELS[1].id });
   assert.equal(AI.aiReady(), true, "other setting changes keep the session key");
   AI.saveAiSettings({ apiKey: "sk-or-v1-sessiononly0000" });
   assert.equal(AI.aiSettings().apiKey, "sk-or-v1-sessiononly0000");
@@ -62,9 +62,81 @@ test("the regulator prompt offers only mechanics that fit the filing, and the an
   assert.equal((await C.writeCondition(s, s.filings[0])).mechanic, "rent_relief");
   assert.match(system(), /rent_relief/);
   assert.doesNotMatch(system(), /supermajority/, "a cash trade has no vote");
-  assert.equal(typeof sent.messages[0].content, "object", "Claude gets a cacheable prompt");
+  assert.equal(sent.model, AI.WRITER_MODEL);
   answer = { ok: true };
+  await AI.chatJson({ system: "Be brief.", user: "hi", model: "anthropic/claude-sonnet-5.5" });
+  assert.equal(typeof sent.messages[0].content, "object", "Claude gets a cacheable prompt");
+  assert.match(system(), /Be brief\./);
   await AI.chatJson({ system: "Be brief.", user: "hi", model: "openai/gpt-6-luna" });
   assert.equal(sent.messages[0].content, "Be brief.\n\nRespond with one JSON object and nothing else.", "other providers get plain text");
   AI.forgetKey();
+});
+
+test("each model is sent with the settings it was measured with", async () => {
+  AI.saveAiSettings({ apiKey: "sk-or-v1-dummy-for-tests" });
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: "{}" } }] }) };
+  };
+  await AI.chatJson({ system: "s", user: "u", model: AI.DEFAULT_MODEL, maxTokens: 1500 });
+  await AI.chatJson({ system: "s", user: "u", model: AI.DEFAULT_MONITOR_MODEL, maxTokens: 700, temperature: 0 });
+  await AI.chatJson({ system: "s", user: "u", model: "someone/custom-model", maxTokens: 300 });
+  const [clerk, monitor, custom] = sent;
+  assert.deepEqual(clerk.reasoning, { effort: "minimal" }, "the clerk's model cannot switch thinking off: the least of it");
+  assert.equal(clerk.max_tokens, 3000, "thinking gets room on top of the answer");
+  assert.deepEqual(clerk.provider, { require_parameters: true }, "only providers that honour JSON mode");
+  assert.deepEqual(monitor.reasoning, { enabled: false }, "the monitor answers without thinking");
+  assert.equal(monitor.max_tokens, 700);
+  assert.equal(monitor.temperature, 0);
+  assert.equal(custom.reasoning, undefined, "a model the app does not know is sent as it is");
+  assert.equal(custom.provider, undefined);
+  assert.equal(custom.max_tokens, 300);
+  assert.ok(AI.CLERK_MODELS.some(m => m.id === AI.DEFAULT_MODEL) && AI.MONITOR_MODELS.some(m => m.id === AI.DEFAULT_MONITOR_MODEL));
+  assert.equal(AI.modelLabel(AI.DEFAULT_MONITOR_MODEL), "HY4 Flash (Tencent)");
+  assert.equal(AI.modelLabel("someone/custom-model"), "someone/custom-model");
+  AI.forgetKey();
+  delete globalThis.fetch;
+});
+
+test("conditions and headlines go to the writer model, whatever the clerk uses", async () => {
+  AI.saveAiSettings({ apiKey: "sk-or-v1-dummy-for-tests", model: "anthropic/claude-sonnet-5.5" });
+  const sent = [];
+  globalThis.fetch = async (url, init) => {
+    sent.push(JSON.parse(init.body));
+    const content = JSON.stringify({ headlines: [{ companyId: "P1", text: "SAM soars on snacks" }], text: "Read the terms aloud before anyone signs.", mechanic: "disclosure" });
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) };
+  };
+  const s = E.createGame(["Sam", "Alex"], {});
+  const news = await C.writeHeadlines(s, [{ companyId: "P1", ticker: s.stocks.P1.ticker, from: 15, to: 16, change: 7, shock: false }]);
+  assert.equal(news[0].text, "SAM soars on snacks");
+  const [headlines] = sent;
+  assert.equal(headlines.model, AI.WRITER_MODEL);
+  assert.deepEqual(headlines.reasoning, { effort: "low" }, "this model always thinks a little");
+  assert.equal(headlines.max_tokens, 2000);
+  assert.equal(headlines.temperature, 1);
+  assert.deepEqual(headlines.provider, { require_parameters: true });
+  assert.ok(AI.sessionSpend().by.writer, "counted apart from the clerk");
+  AI.saveAiSettings({ model: AI.DEFAULT_MODEL });
+  AI.forgetKey();
+  delete globalThis.fetch;
+});
+
+test("the clerk reads actions however a model nests them", async () => {
+  AI.saveAiSettings({ apiKey: "sk-or-v1-dummy-for-tests" });
+  let content = "";
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ choices: [{ message: { content } }] }) });
+  const s = E.createGame(["Sam", "Alex"], {});
+  content = JSON.stringify({ reply: "ok", actions: [{ pay_rent: { player: "P2", property: "boardwalk" } }, { action: "end_turn" }, { add_player: { name: "Kim" } }] });
+  assert.deepEqual((await C.askClerk(s, "x")).actions, [{ type: "pay_rent", player: "P2", property: "boardwalk" }, { type: "end_turn" }, { type: "add_player", name: "Kim" }]);
+  content = JSON.stringify([{ type: "transfer", from: "P1", to: "POT", amount: 15 }]);
+  const bare = await C.askClerk(s, "x");
+  assert.deepEqual(bare.actions, [{ type: "transfer", from: "P1", to: "POT", amount: 15 }], "a bare list of actions");
+  assert.equal(bare.reply, "");
+  content = "null";
+  assert.deepEqual((await C.askClerk(s, "x")).actions, []);
+  content = JSON.stringify({ actions: [{ wipe_bank: {} }, { pay_rent: [1, 2] }, { transfer: { from: "P1" }, extra: 1 }] });
+  assert.deepEqual((await C.askClerk(s, "x")).actions, [], "unknown types, odd shapes and ambiguous wrappers are dropped");
+  AI.forgetKey();
+  delete globalThis.fetch;
 });

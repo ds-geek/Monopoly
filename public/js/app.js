@@ -17,7 +17,7 @@ import { setupView, playView, dealsView, marketView, boardView, logView, endView
 import { renderSheet, loanPreview } from "./sheets.js";
 import { icon, esc } from "./ui.js";
 
-export const VERSION = "2.2.0";
+export const VERSION = "2.3.0";
 
 let game = loadGame();
 let undo = game ? loadUndo() : [];
@@ -261,7 +261,7 @@ async function toggleVoice() {
   }
   if (voiceSession) { voiceSession.stop(); return; }
   try {
-    voiceSession = listen({ mode: AI.aiSettings().voice, language: speechLanguage(), onState: state => { ui.clerk.voice = state; render(); } });
+    voiceSession = listen({ mode: AI.aiSettings().voice, language: speechLanguage(), names: (game?.players || []).filter(p => !p.out).map(p => p.name), onState: state => { ui.clerk.voice = state; render(); } });
     haptic("medium");
     const text = await voiceSession.result;
     if (text) await clerkSend(text, { voice: true }); else toast("I didn't catch that.");

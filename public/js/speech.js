@@ -73,11 +73,11 @@ export function canListen(mode = "auto") {
   return mode === "device" ? e.device : mode === "cloud" ? e.cloud : e.device || e.cloud;
 }
 
-export function listen({ mode = "auto", language = "en-US", onState = () => {} } = {}) {
+export function listen({ mode = "auto", language = "en-US", names = [], onState = () => {} } = {}) {
   const e = voiceEngines();
   if ((mode === "device" || mode === "auto") && nativeSpeech()) return nativeListen(language, onState);
   if ((mode === "device" || mode === "auto") && BrowserRecognition()) return browserListen(language, onState);
-  if (mode !== "device" && e.cloud) return recordAndTranscribe(language, onState);
+  if (mode !== "device" && e.cloud) return recordAndTranscribe(language, onState, names);
   throw new Error(mode === "cloud" ? "Cloud voice needs an OpenRouter key and microphone access." : "Voice input is not available here. Add an OpenRouter key in Settings to use cloud voice.");
 }
 
@@ -114,7 +114,7 @@ function browserListen(language, onState) {
   return { engine: "device", result: result.finally(() => onState("idle")), stop: () => { try { rec.stop(); } catch { /* already stopped */ } } };
 }
 
-function recordAndTranscribe(language, onState) {
+function recordAndTranscribe(language, onState, names = []) {
   let recorder = null, stream = null, timer = null;
   let stopRequested = false;
   const result = (async () => {
@@ -133,7 +133,7 @@ function recordAndTranscribe(language, onState) {
     const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
     if (blob.size < 1200) throw new Error("The recording was too short.");
     const wav = await toWav16k(blob);
-    return (await transcribeWav(wav, { language: language.slice(0, 2) })).trim();
+    return (await transcribeWav(wav, { language: language.slice(0, 2), names })).trim();
   })();
   return {
     engine: "cloud",
