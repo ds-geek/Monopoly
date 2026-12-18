@@ -1,57 +1,51 @@
-# Boardroom Chaos Companion — mobile builds
+# Boardroom Chaos for Android
 
-The web app in `../public` is wrapped with [Capacitor](https://capacitorjs.com) so the same code ships as an Android app and an iOS app. The wrapper adds nothing of its own: the game engine, the Settings page, and the AI client all live in the web app.
+The app is a [Capacitor 9](https://capacitorjs.com) shell around `../public`. The native projects are **generated** (`android/` is git-ignored). Everything we customize lives in `scripts/` and `resources/`, so a build is reproducible from a clean checkout.
 
-Inside the installed app there is no local Node server, so AI requests go **directly from the device** to the provider whose key you entered in Settings. Voice capture uses the device microphone (OpenAI transcription with a key) or the browser's built-in speech recognition on Android.
+## Android APK
 
-## Android
-
-### Ready-made APK
-
-`releases/boardroom-chaos-companion-v1.5.0-debug.apk` is a debug-signed build produced from this exact source. It installs on any Android 7.0+ phone or tablet by sideloading:
-
-1. Copy the APK to the device (USB, Drive, email, or download it from the GitHub Actions artifact or the release page).
-2. Open it. Android asks to allow installs from that source the first time; allow it.
-3. The first time you tap **Speak**, grant the microphone permission.
-
-Debug-signed APKs are perfectly usable for a private table game. They cannot be uploaded to Google Play; that needs a release build signed with your own keystore (below).
-
-### Building it yourself
-
-Requirements: Node 20+, JDK 17 or 21, and the Android SDK (Android Studio or command-line tools with platform 35 and build-tools 35).
+Requirements: Node 24+, JDK 21, Android SDK (platform 37 and build-tools; Gradle downloads what is missing when licences are accepted).
 
 ```bash
 cd mobile
-npm install
-npx cap sync android          # copies ../public into the Android project
-cd android && ./gradlew assembleDebug
-# → android/app/build/outputs/apk/debug/app-debug.apk
+npm ci
+npm run apk:release        # → android/app/build/outputs/apk/release/app-release.apk
+# or: npm run apk:debug     # → .../apk/debug/app-debug.apk
 ```
 
-`npx cap open android` opens the project in Android Studio for device debugging.
+`scripts/prepare-android.mjs` runs `cap add`/`cap sync`, then:
 
-### Release build for Google Play
+- installs the launcher icons (legacy, round and adaptive with a themed-icon layer) and a navy splash screen;
+- adds microphone permission plus speech-service visibility for voice, and haptics;
+- disables Android backup, so the OpenRouter key never leaves the device;
+- exports saved games through the system share sheet (Capacitor Filesystem + Share: Drive, Files, messaging…), because an Android WebView ignores download links; the import picker accepts any file type so `.json` files saved by other apps are not greyed out;
+- locks portrait and resizes the layout for the keyboard;
+- sets `versionName` from `package.json` and `versionCode` from `BC_VERSION_CODE` (CI uses 20000 + run number, so every build is newer than the last; with stable signing, below, each one installs over the previous one);
+- signs release builds with your keystore when `BC_KEYSTORE` is set, otherwise with the debug key so the APK still installs.
 
-1. Create a keystore once: `keytool -genkeypair -v -keystore release.keystore -alias boardroom -keyalg RSA -keysize 2048 -validity 10000`.
-2. Add the signing config to `android/app/build.gradle` (see Capacitor's docs) or sign with Android Studio → Build → Generate Signed Bundle/APK.
-3. `./gradlew bundleRelease` produces the `.aab` that Play Console accepts.
+### Stable signing (recommended)
 
-## iOS
+Android only installs an update over an existing app when both carry the same signature. Create a key once and store it as GitHub secrets:
 
-Apple has no APK equivalent that can simply be copied onto a phone. The options are:
+```bash
+keytool -genkeypair -v -keystore boardroom.jks -alias boardroom -keyalg RSA -keysize 4096 -validity 10000
+base64 -w0 boardroom.jks | gh secret set ANDROID_KEYSTORE_BASE64
+gh secret set ANDROID_KEYSTORE_PASSWORD     # the store password
+gh secret set ANDROID_KEY_ALIAS --body boardroom
+gh secret set ANDROID_KEY_PASSWORD          # the key password (often the same)
+```
 
-| Route | What you need | Notes |
-|---|---|---|
-| **Add to Home Screen** (works today) | Safari on the iPhone/iPad | Open the app's web address (the desktop server on your Wi‑Fi, or any HTTPS host), tap Share → Add to Home Screen. Runs full-screen with the icon, offline cache, and the Settings page. |
-| **Unsigned `.ipa` from CI** | A Mac-free path: the `ios` job in `.github/workflows/build-and-release.yml` archives the app on a macOS runner and uploads `*-unsigned.ipa` (verified working on the first run) | Install with AltStore or Sideloadly using a free Apple ID (re-sign weekly) or a paid developer account (yearly). |
-| **TestFlight / App Store** | Apple Developer Program ($99/yr), a Mac with Xcode | `npx cap open ios`, set your team in Signing & Capabilities, Product → Archive → Distribute. |
+Without these secrets CI still produces a working APK named `…-debugsigned.apk`. Each CI machine has its own debug key, so moving between such builds means uninstalling first: export the game from Settings before you do.
 
-The iOS project is generated by `npx cap add ios` and lives in `ios/`. It was created on Linux, so CocoaPods has not been run here; `npx cap sync ios` on a Mac (or the CI job) installs the pods before building. The microphone usage description required by iOS is set in `ios/App/App/Info.plist`.
+Locally: `BC_KEYSTORE=/path/boardroom.jks BC_KEYSTORE_PASSWORD=… BC_KEY_ALIAS=boardroom npm run apk:release`.
 
-## Continuous builds
+## Voice and the live table on a phone
 
-Every push runs the tests, builds the Android debug APK, and attempts the unsigned iOS archive. Download them from the workflow run's **Artifacts** section. Pushing a tag such as `v1.5.0` also publishes a GitHub Release with the APK (and the IPA when the macOS job succeeds) attached.
+- **Microphone.** Android asks once, the first time someone taps the mic or switches on *Listen to the table*. The device engine uses the phone's speech service (the Google app on most phones); the cloud engine records in the app itself and sends short clips to OpenRouter.
+- **Speech.** Read-aloud answers and announcements use the phone's text-to-speech engine (Settings → Accessibility → Text-to-speech on most phones).
+- **Hosting a live table.** The app needs an HTTPS relay, because Android blocks unencrypted connections from the app. Deploy the Cloudflare Worker in [`../relay`](../relay) (see the main README) and enter its address in Settings → Live table → Server.
+- **Keep the host in front.** Android pauses a backgrounded app's network after a while, so viewers see *host offline* while the host phone is locked or in another app; the table reconnects by itself when the app comes back. Settings → *Keep the screen on during a game* (on by default) helps. Run the video call on another device, or in split screen.
 
-## Keeping the wrapper in sync
+## Icons
 
-Whenever the web app changes, run `npx cap sync` (or `npm run sync`) before building so the latest files are copied into both native projects. `capacitor.config.json` points `webDir` at `../public`, so nothing needs to be duplicated.
+`python3 scripts/make-icons.py` (Pillow) redraws every PNG in `../public/icons` and `resources/android/res`.

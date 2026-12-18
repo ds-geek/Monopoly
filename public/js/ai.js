@@ -1,255 +1,284 @@
 /**
- * The app's AI client. Players enter a provider key in Settings; it is stored on this device only
- * (never inside exported game files). Requests go either straight to the provider from the browser
- * ("direct", used by the Android/iOS app) or through the local Node server ("server", which can also
- * fall back to keys set in the server's environment).
+ * OpenRouter client. One key (entered in Settings, stored only on this device) reaches every
+ * model the app uses: the clerk, regulator conditions, market headlines, and audio transcription.
+ * OpenRouter allows direct browser calls, so the installed app and any static host work alike.
  */
-import { AI_PROVIDERS, normalizeAiConfig, isAiConfigured, buildChatRequest, parseChatResponse, extractJson, transcriptionEndpoint, buildTranscriptionForm } from "../ai-providers.js";
-import {
-  normalizeVoicePlan, normalizeCondition, normalizeJudgement,
-  VOICE_SYSTEM_PROMPT, voiceUserPrompt, APPROVAL_SYSTEM_PROMPT, approvalUserPrompt, JUDGE_SYSTEM_PROMPT, judgeUserPrompt,
-  CONNECTION_TEST_SYSTEM_PROMPT, CONNECTION_TEST_USER_PROMPT, clipped
-} from "../ai-prompts.js";
 
-export const AI_SETTINGS_KEY = "boardroom-chaos-ai-settings-v1";
-export { AI_PROVIDERS };
+const SETTINGS_KEY = "boardroom-chaos-ai-v2";
+const ENDPOINT = "https://openrouter.ai/api/v1";
 
-const DEFAULT_SETTINGS = Object.freeze({
-  provider: "",
-  apiKey: "",
-  model: "",
-  baseUrl: "",
-  reasoningEffort: "high",
-  openaiApiKey: "",
-  transcription: "auto",   // auto | openai | browser | off
-  transport: "auto",       // auto | server | direct
-  rememberKeys: true
+/**
+ * Picked per task by running the app's own prompts through models from every lab on OpenRouter,
+ * each with its best settings (reasoning off where it only adds delay, the smallest effort where
+ * it cannot be turned off, providers that honour JSON mode), and weighing accuracy against speed
+ * and price: a game night should cost cents. tools/bench has the tests; README.md the results.
+ */
+/** The clerk answers when asked (a tap, the mic or "clerk, …"); it also writes conditions and headlines. */
+export const CLERK_MODELS = Object.freeze([
+  { id: "meta/muse-ember-1.1", label: "Muse Ember 1.1 (Meta)", note: "best value" },
+  { id: "deepseek/deepseek-v4.1-flash-1214", label: "DeepSeek V4.1 Flash", note: "open weights" },
+  { id: "moonshotai/kimi-k3.1-pro", label: "Kimi K3.1 Pro", note: "thorough" },
+  { id: "anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5", note: "most careful" }
+]);
+/** The monitor follows table talk while listening, so it runs often: fast and cheap first. */
+export const MONITOR_MODELS = Object.freeze([
+  { id: "tencent/hy4-flash", label: "HY4 Flash (Tencent)", note: "best value" },
+  { id: "qwen/qwen3.8-flash", label: "Qwen3.8 Flash", note: "also accurate" },
+  { id: "google/gemma-4-26b-a4b-it", label: "Gemma 4 26B", note: "fastest" },
+  { id: "meta/muse-ember-1.1", label: "Muse Ember 1.1 (Meta)", note: "the clerk's model" }
+]);
+export const DEFAULT_MODEL = "meta/muse-ember-1.1";
+export const DEFAULT_MONITOR_MODEL = "tencent/hy4-flash";
+/** Plain transcription: push-to-talk, and listening before anyone has taught the app their voice. */
+export const AUDIO_MODEL = "xiaomi/mimo-v2.6-flash";
+/** Telling voices apart from samples: the only model that matched four voices reliably. */
+export const SPEAKER_MODEL = "google/gemini-3.8-flash";
+/** Regulator conditions and market headlines, written in the background: the funniest in testing. */
+export const WRITER_MODEL = "z-ai/glm-5.3";
+
+/**
+ * Request options that each model was measured with. Reasoning stays off where it only adds delay,
+ * and at the smallest effort where a model cannot turn it off; require_parameters keeps requests
+ * on providers that honour JSON mode. Models not listed are sent as they are.
+ */
+const PROFILES = Object.freeze({
+  "meta/muse-ember-1.1": { reasoning: { effort: "minimal" }, strict: true },
+  "deepseek/deepseek-v4.1-flash-1214": { reasoning: { effort: "low" }, strict: true },
+  "moonshotai/kimi-k3.1-pro": { reasoning: { enabled: false }, strict: true },
+  "tencent/hy4-flash": { reasoning: { enabled: false }, strict: true },
+  "qwen/qwen3.8-flash": { reasoning: { enabled: false }, strict: true },
+  "google/gemma-4-26b-a4b-it": { reasoning: { enabled: false }, strict: true },
+  "xiaomi/mimo-v2.6-flash": { reasoning: { enabled: false }, strict: true },
+  "google/gemini-3.8-flash": { reasoning: { effort: "minimal" } },
+  "z-ai/glm-5.3": { reasoning: { effort: "low" }, strict: true }
 });
 
-let settings = { ...DEFAULT_SETTINGS };
-let health = { checked: false, reachable: false, at: 0, data: null };
-let healthPromise = null;
+/** The fields a model's profile adds to a request. Room for thinking is added on top of the answer's budget. */
+export function requestOptions(model, maxTokens) {
+  const profile = PROFILES[model];
+  if (!profile) return { max_tokens: maxTokens };
+  return {
+    max_tokens: maxTokens + (profile.reasoning?.effort ? 1500 : 0),
+    ...(profile.reasoning ? { reasoning: profile.reasoning } : {}),
+    ...(profile.strict ? { provider: { require_parameters: true } } : {})
+  };
+}
+
+/** 2.0 and 2.1 offered these; a table that picked one moves to the default that replaced them. */
+const RETIRED_MODELS = new Set(["anthropic/claude-haiku-5.5", "openai/gpt-5.6-luna", "google/gemini-3.5-flash-lite", "deepseek/deepseek-v4.1-flash"]);
+/** 2.2's defaults. A table still on them gets this release's picks; a model someone chose stays. */
+const FORMER_DEFAULTS = Object.freeze({ model: "openai/gpt-6-luna", monitorModel: "anthropic/claude-haiku-5.5", listenBudget: 1 });
+/** Bump when the defaults change, so that tables on the old defaults move to the new ones once. */
+const PICKS = 3;
+
+const DEFAULTS = Object.freeze({
+  apiKey: "", model: DEFAULT_MODEL, monitorModel: DEFAULT_MONITOR_MODEL, headlines: true, voice: "auto", rememberKey: true,
+  listenEngine: "auto", listenBudget: 2, picks: PICKS
+});
+
+let settings = { ...DEFAULTS };
+let sessionKey = "";
+let spend = { calls: 0, cost: 0, by: {} };
+
+const V1_SETTINGS_KEY = "boardroom-chaos-ai-settings-v1";
 
 try {
-  const raw = JSON.parse(localStorage.getItem(AI_SETTINGS_KEY) || "null");
-  if (raw && typeof raw === "object") settings = { ...DEFAULT_SETTINGS, ...raw };
-} catch { /* ignore */ }
+  const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "null");
+  if (saved && typeof saved === "object") {
+    // 2.0 and 2.1 had one model and no monitor: the clerk keeps a choice that is still offered
+    // (Sonnet) and otherwise moves to the new default. 2.2 settings still on 2.2's defaults move
+    // to this release's picks. The monitor starts on its own default.
+    const legacy = !("monitorModel" in saved), stale = (Number(saved.picks) || 0) < PICKS;
+    settings = { ...DEFAULTS, ...saved, picks: PICKS };
+    if (legacy ? RETIRED_MODELS.has(saved.model) : stale && saved.model === FORMER_DEFAULTS.model) settings.model = DEFAULT_MODEL;
+    if (stale && saved.monitorModel === FORMER_DEFAULTS.monitorModel) settings.monitorModel = DEFAULT_MONITOR_MODEL;
+    if (stale && saved.listenBudget === FORMER_DEFAULTS.listenBudget) settings.listenBudget = DEFAULTS.listenBudget;
+    if (stale) localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  }
+  else {
+    // Version 1 kept one provider key; an OpenRouter key carries straight over.
+    const v1 = JSON.parse(localStorage.getItem(V1_SETTINGS_KEY) || "null");
+    const key = typeof v1?.apiKey === "string" ? v1.apiKey.trim() : "";
+    if (v1?.provider === "openrouter" && /^sk-or-[\w-]{8,}$/.test(key)) {
+      settings = { ...DEFAULTS, apiKey: key, rememberKey: v1.rememberKeys !== false };
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+    }
+  }
+} catch { /* first run */ }
+if (typeof settings.apiKey !== "string") settings.apiKey = "";
 
-export function getAiSettings() { return { ...settings }; }
+export function aiSettings() {
+  return { ...settings, apiKey: apiKey() };
+}
 
 export function saveAiSettings(patch) {
+  // Keep the key for this session whatever happens to "remember", unless a new one (or "") is given.
+  const current = apiKey();
   settings = { ...settings, ...patch };
-  if (!AI_PROVIDERS[settings.provider]) settings.provider = "";
-  try {
-    const persisted = settings.rememberKeys ? settings : { ...settings, apiKey: "", openaiApiKey: "" };
-    localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(persisted));
-  } catch { /* ignore */ }
-  return getAiSettings();
+  sessionKey = typeof patch.apiKey === "string" ? patch.apiKey.trim() : current;
+  settings.apiKey = settings.rememberKey ? sessionKey : "";
+  settings.model = String(settings.model || "").trim() || DEFAULT_MODEL;
+  settings.monitorModel = String(settings.monitorModel || "").trim() || DEFAULT_MONITOR_MODEL;
+  settings.listenBudget = Math.max(0.1, Math.min(20, Number(settings.listenBudget) || DEFAULTS.listenBudget));
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage full or blocked */ }
+  return aiSettings();
 }
 
-export function forgetAiKeys() {
-  return saveAiSettings({ apiKey: "", openaiApiKey: "" });
+export function forgetKey() {
+  sessionKey = "";
+  saveAiSettings({ apiKey: "" });
 }
 
-export function isNativeApp() {
-  return Boolean(globalThis.Capacitor?.isNativePlatform?.());
+const apiKey = () => (sessionKey || settings.apiKey || "").trim();
+export const aiReady = () => Boolean(apiKey());
+export const sessionSpend = () => ({ calls: spend.calls, cost: spend.cost, by: { ...spend.by } });
+/** Spent this session on always-on listening (the monitor and table transcription). */
+export const listeningSpend = () => (spend.by.monitor?.cost || 0) + (spend.by.audio?.cost || 0);
+export function modelLabel(id = settings.model) {
+  return [...CLERK_MODELS, ...MONITOR_MODELS].find(m => m.id === id)?.label || id;
 }
 
-/** The device-entered provider config, or null when no key has been typed in. */
-export function deviceAiConfig() {
-  const config = normalizeAiConfig(settings);
-  return isAiConfigured(config) ? config : null;
+export class AiError extends Error {
+  constructor(message, status = 0) { super(message); this.status = status; }
 }
 
-/** Ask the local server what it can do. Cached for 30 seconds; never attempted inside the native app. */
-export async function getServerHealth(force = false) {
-  if (isNativeApp()) return { checked: true, reachable: false, at: Date.now(), data: null };
-  if (!force && health.checked && Date.now() - health.at < 30_000) return health;
-  if (healthPromise && !force) return healthPromise;
-  healthPromise = (async () => {
-    try {
-      const response = await fetch("/api/health", { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error("Server unavailable");
-      const data = await response.json();
-      health = { checked: true, reachable: Boolean(data?.ok), at: Date.now(), data };
-    } catch {
-      health = { checked: true, reachable: false, at: Date.now(), data: null };
-    } finally {
-      healthPromise = null;
-    }
-    return health;
-  })();
-  return healthPromise;
+function friendly(status, payload) {
+  const detail = payload?.error?.message || payload?.message || "";
+  if (status === 401) return "OpenRouter rejected the API key. Check it in Settings.";
+  if (status === 402) return "The OpenRouter account is out of credits.";
+  if (status === 429) return "OpenRouter is rate-limiting requests. Try again in a moment.";
+  if (status === 408 || status === 504) return "The model took too long to answer.";
+  return detail ? `OpenRouter: ${detail}` : `OpenRouter returned HTTP ${status}.`;
 }
 
-export function cachedHealth() { return health; }
-
-/** Which transport a request will use right now, given settings and the last health check. */
-export function activeTransport() {
-  if (settings.transport === "direct" || isNativeApp()) return "direct";
-  if (settings.transport === "server") return "server";
-  return health.reachable ? "server" : "direct";
-}
-
-/** Human-readable summary of where reasoning requests will go. */
-export function aiStatus() {
-  const device = deviceAiConfig();
-  const transport = activeTransport();
-  const serverAi = health.data?.ai;
-  if (device) return { configured: true, source: "device", transport, provider: device.provider, label: AI_PROVIDERS[device.provider].label, model: device.model };
-  if (transport === "server" && serverAi?.configured) return { configured: true, source: "server", transport, provider: serverAi.provider, label: serverAi.label || serverAi.provider, model: serverAi.model };
-  return { configured: false, source: "none", transport, provider: null, label: "No AI provider", model: null };
-}
-
-/** Where audio transcription will go: openai (with a key), browser (on-device speech recognition), or off. */
-export function transcriptionStatus() {
-  const mode = settings.transcription || "auto";
-  const browserAvailable = Boolean(globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition);
-  const openaiKey = openaiKeyForTranscription();
-  const serverHasKey = activeTransport() === "server" && Boolean(health.data?.transcription?.configured);
-  if (mode === "off") return { mode: "off", available: false, reason: "Transcription is switched off in Settings." };
-  if (mode === "browser") return browserAvailable ? { mode: "browser", available: true } : { mode: "off", available: false, reason: "This browser has no built-in speech recognition. Chrome on Android and desktop Chrome support it." };
-  if (mode === "openai" || mode === "auto") {
-    if (openaiKey || serverHasKey) return { mode: "openai", available: true, source: openaiKey ? "device" : "server" };
-    if (mode === "auto" && browserAvailable) return { mode: "browser", available: true };
-    return { mode: "off", available: false, reason: "Add an OpenAI key in Settings for transcription, or choose browser speech recognition." };
-  }
-  return { mode: "off", available: false, reason: "Transcription is not configured." };
-}
-
-function openaiKeyForTranscription() {
-  if (settings.openaiApiKey) return settings.openaiApiKey;
-  if (settings.provider === "openai" && settings.apiKey) return settings.apiKey;
-  return "";
-}
-
-function friendlyNetworkError(error, label) {
-  if (error?.name === "AbortError") return new Error(`${label} took too long to respond.`);
-  if (error instanceof TypeError) return new Error(`The browser could not reach ${label}. In a web browser this is usually a CORS block: run the desktop server and route requests through it, or check the base URL in Settings.`);
-  return error;
-}
-
-async function fetchJsonWithTimeout(url, init, timeoutMs) {
+async function request(path, init, timeoutMs) {
+  const key = apiKey();
+  if (!key) throw new AiError("Add your OpenRouter API key in Settings to use the AI clerk.");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const response = await fetch(`${ENDPOINT}${path}`, {
+      ...init,
+      signal: controller.signal,
+      headers: { Authorization: `Bearer ${key}`, "X-Title": "Boardroom Chaos", ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers }
+    });
     const payload = await response.json().catch(() => ({}));
-    return { response, payload };
+    if (!response.ok || payload?.error) throw new AiError(friendly(response.status || payload?.error?.code, payload), response.status);
+    return payload;
+  } catch (error) {
+    if (error instanceof AiError) throw error;
+    if (error?.name === "AbortError") throw new AiError("The model took too long to answer.");
+    throw new AiError(navigator.onLine === false ? "This device is offline." : "Could not reach OpenRouter. Check the connection.");
   } finally {
     clearTimeout(timer);
   }
 }
 
-/** One JSON chat completion, direct from the browser. */
-async function directChatJson(config, { system, user, maxTokens, timeoutMs }) {
-  const label = AI_PROVIDERS[config.provider].label;
-  const request = buildChatRequest(config, { system, user, maxTokens, browser: true });
-  let result;
-  try {
-    result = await fetchJsonWithTimeout(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(request.body) }, timeoutMs);
-  } catch (error) {
-    throw friendlyNetworkError(error, label);
+function track(payload, purpose = "other") {
+  const cost = Number(payload?.usage?.cost) || 0;
+  spend.calls += 1;
+  spend.cost += cost;
+  const bucket = spend.by[purpose] || (spend.by[purpose] = { calls: 0, cost: 0 });
+  bucket.calls += 1;
+  bucket.cost += cost;
+}
+
+/** Parse JSON out of model text, tolerating code fences and stray prose around the object. */
+export function extractJson(text) {
+  const clean = String(text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
+  try { return JSON.parse(clean); } catch { /* fall through */ }
+  const start = clean.indexOf("{"), end = clean.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try { return JSON.parse(clean.slice(start, end + 1)); } catch { /* fall through */ }
   }
-  return extractJson(parseChatResponse(config, result.payload, result.response.status));
+  throw new AiError("The model's answer was not valid JSON.");
 }
 
-/** POST to a local-server endpoint, attaching the device key so the server can proxy it. */
-async function serverPost(path, body, timeoutMs) {
-  const device = deviceAiConfig();
-  let result;
-  try {
-    result = await fetchJsonWithTimeout(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...body, ai: device ? { ...device } : undefined })
-    }, timeoutMs);
-  } catch (error) {
-    throw friendlyNetworkError(error, "the local server");
-  }
-  if (!result.response.ok) throw new Error(result.payload?.error || `The local server returned HTTP ${result.response.status}.`);
-  return result.payload;
+function messageText(payload) {
+  const content = payload?.choices?.[0]?.message?.content;
+  const text = Array.isArray(content) ? content.map(part => part?.text || "").join("") : String(content || "");
+  if (!text.trim()) throw new AiError("The model returned an empty answer.");
+  return text;
 }
 
-function requireDeviceConfig() {
-  const device = deviceAiConfig();
-  if (!device) throw new Error("No AI provider is configured on this device. Open Settings and add an API key for Claude, GPT, Kimi, or DeepSeek.");
-  return device;
+/** One JSON-only chat completion. */
+export async function chatJson({ system, user, maxTokens = 1200, model = settings.model, timeoutMs = 45_000, temperature, purpose = "clerk" }) {
+  const instructions = `${system}\n\nRespond with one JSON object and nothing else.`;
+  const body = {
+    model,
+    // Claude models cache the long, unchanging system prompt (the clerk's carries the whole
+    // rulebook), so repeat calls within a few minutes pay a tenth of the price for it. Other
+    // providers cache prefixes automatically.
+    messages: [
+      { role: "system", content: model.startsWith("anthropic/") ? [{ type: "text", text: instructions, cache_control: { type: "ephemeral" } }] : instructions },
+      { role: "user", content: user }
+    ],
+    response_format: { type: "json_object" },
+    ...requestOptions(model, maxTokens)
+  };
+  if (typeof temperature === "number") body.temperature = temperature;
+  const payload = await request("/chat/completions", { method: "POST", body: JSON.stringify(body) }, timeoutMs);
+  track(payload, purpose);
+  return { data: extractJson(messageText(payload)), model: payload.model || model };
 }
 
-async function runJob({ path, body, system, user, maxTokens, timeoutMs }) {
-  await getServerHealth();
-  if (activeTransport() === "server") return serverPost(path, body, timeoutMs);
-  const device = requireDeviceConfig();
-  return { direct: await directChatJson(device, { system, user, maxTokens, timeoutMs }), provider: device.provider, model: device.model };
+/** Speech to text: a WAV recording sent to an audio-capable model. */
+export async function transcribeWav(base64Wav, { language = "en", names = [] } = {}) {
+  const payload = await request("/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({
+      model: AUDIO_MODEL,
+      ...requestOptions(AUDIO_MODEL, 400),
+      messages: [{ role: "user", content: [
+        { type: "text", text: `Transcribe this recording verbatim (language: ${language}). It is table talk from a Monopoly game: player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${names.length ? ` The players are ${names.join(", ")}: spell their names exactly so.` : ""} Reply with only the words spoken, without speaker labels.` },
+        { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } }
+      ] }]
+    })
+  }, 60_000);
+  track(payload, "voice");
+  return messageText(payload).trim().replace(/^"|"$/g, "");
 }
 
-export async function interpretVoice(transcript, context) {
-  const result = await runJob({
-    path: "/api/voice/interpret", body: { transcript, context },
-    system: VOICE_SYSTEM_PROMPT, user: voiceUserPrompt(clipped(transcript, 8000), context), maxTokens: 3500, timeoutMs: 90_000
-  });
-  if (result.direct) return { plan: normalizeVoicePlan(result.direct), model: result.model, provider: result.provider };
-  return result;
+/**
+ * Continuous listening: a clip of table talk → [{ speaker, text }]. Speakers are named only when
+ * the model is confident (a voice sample matches, or they name themselves); otherwise null.
+ * samples: [{ name, wav }] short recordings of each player, kept for this session only.
+ */
+export async function transcribeTable(base64Wav, { players = [], samples = [], language = "en", model } = {}) {
+  const names = players.map(p => p.name);
+  samples = samples.slice(0, 8);
+  model ||= samples.length ? SPEAKER_MODEL : AUDIO_MODEL;
+  const content = [{ type: "text", text: `Transcribe this recording of table talk during a board game (language: ${language}). Players: ${names.join(", ") || "unknown"}. Expect player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${samples.length ? " Short voice samples of some players come first, to help tell voices apart." : ""}
+Return JSON {"lines":[{"speaker":"a player name or ?","text":"the exact words"}]}: one line per speaker turn, in order; start a new line only when the voice changes. Name a speaker only when you are confident: the voice matches a sample, or the speaker says who they are ("it's Sam", "I'm Sam"). A name used in a sentence ("Sam pays Alex 200") does not tell you who is speaking. Otherwise use "?". Leave out silence, noise and unintelligible speech; if nothing was said, return {"lines":[]}.` }];
+  for (const sample of samples) content.push({ type: "text", text: `Voice sample: ${sample.name}` }, { type: "input_audio", input_audio: { data: sample.wav, format: "wav" } });
+  content.push({ type: "text", text: "Table audio:" }, { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } });
+  const payload = await request("/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model, ...requestOptions(model, 800), temperature: 0, response_format: { type: "json_object" }, messages: [{ role: "user", content }] })
+  }, 45_000);
+  track(payload, "audio");
+  const data = extractJson(messageText(payload));
+  const known = new Map(names.map(n => [n.toLowerCase(), n]));
+  return (Array.isArray(data.lines) ? data.lines : []).slice(0, 20).map(line => {
+    const text = String(line?.text || "").replace(/\s+/g, " ").trim().slice(0, 400);
+    let speaker = known.get(String(line?.speaker || "").trim().toLowerCase()) || null;
+    // With no voice samples, a speaker is known only when they say who they are; otherwise
+    // models tend to name whoever is mentioned ("Alex, you owe me" is not Alex talking).
+    if (speaker && !samples.length && !namesSelf(text, speaker)) speaker = null;
+    return { speaker, text };
+  }).filter(line => line.text);
 }
 
-export async function defineCondition(kind, record, context) {
-  const result = await runJob({
-    path: "/api/approval-condition", body: { kind, record, context },
-    system: APPROVAL_SYSTEM_PROMPT, user: approvalUserPrompt(kind, record, context), maxTokens: 700, timeoutMs: 45_000
-  });
-  if (result.direct) return { ...normalizeCondition(result.direct), model: result.model, provider: result.provider };
-  return result;
+const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** "I'm Sam", "it's Sam", "this is Sam", "Sam here" (but not "it's Sam's turn"). */
+export function namesSelf(text, name) {
+  const n = escapeRegExp(name);
+  return new RegExp(`(?:\\b(?:i['’]?m|i am|it['’]?s|this is)\\s+${n}|^\\s*${n}\\s+here)(?!['’]s)\\b`, "i").test(text);
 }
 
-export async function judgeDispute(packet) {
-  const result = await runJob({
-    path: "/api/judge", body: { packet },
-    system: JUDGE_SYSTEM_PROMPT, user: judgeUserPrompt(packet), maxTokens: 4000, timeoutMs: 90_000
-  });
-  if (result.direct) {
-    return {
-      judgement: normalizeJudgement(result.direct), model: result.model, provider: result.provider,
-      evidenceSnapshot: { packetHash: null, gameId: packet.game?.id || null, rulebookVersion: packet.game?.rulebookVersion || null, disputeId: packet.dispute?.id || null, linkedContractId: packet.linkedContract?.id || null, ledgerEventIds: (packet.relevantLedger || []).map(event => event.id), generatedAt: new Date().toISOString(), transport: "direct" }
-    };
-  }
-  return result;
-}
-
-/** A tiny round-trip to prove the key, model, and route work. */
-export async function testConnection() {
-  await getServerHealth(true);
-  if (activeTransport() === "server") return serverPost("/api/ai/test", {}, 30_000);
-  const device = requireDeviceConfig();
-  const result = await directChatJson(device, { system: CONNECTION_TEST_SYSTEM_PROMPT, user: CONNECTION_TEST_USER_PROMPT, maxTokens: 200, timeoutMs: 30_000 });
-  return { ok: true, provider: device.provider, label: AI_PROVIDERS[device.provider].label, model: device.model, greeting: clipped(result?.greeting, 200), transport: "direct" };
-}
-
-/** Send recorded audio to OpenAI, via the server when available or straight from the device. */
-export async function transcribeAudio(blob, { language = "en" } = {}) {
-  if (!(blob instanceof Blob) || !blob.size) throw new Error("The audio recording was empty.");
-  const status = transcriptionStatus();
-  if (status.mode !== "openai") throw new Error(status.reason || "OpenAI transcription is not available. Use browser speech recognition or type the command.");
-  const key = openaiKeyForTranscription();
-  await getServerHealth();
-  if (activeTransport() === "server") {
-    const headers = { "Content-Type": blob.type || "audio/webm", "X-Transcription-Language": String(language).slice(0, 16) };
-    if (key) headers["X-OpenAI-Key"] = key;
-    let response;
-    try { response = await fetch("/api/voice/transcribe", { method: "POST", headers, body: blob }); }
-    catch (error) { throw friendlyNetworkError(error, "the local server"); }
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "OpenAI transcription failed.");
-    return { transcript: String(data.transcript || "").trim(), model: data.model || "OpenAI transcription", provider: "OpenAI" };
-  }
-  if (!key) throw new Error("Add an OpenAI key in Settings to transcribe audio from this device.");
-  const form = buildTranscriptionForm(blob, { model: "gpt-4o-transcribe", language, contentType: blob.type });
-  let response;
-  try { response = await fetch(transcriptionEndpoint(AI_PROVIDERS.openai.defaultBaseUrl), { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form }); }
-  catch (error) { throw friendlyNetworkError(error, "OpenAI"); }
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data?.error?.message || `OpenAI transcription failed with HTTP ${response.status}.`);
-  const transcript = String(data.text || "").trim();
-  if (!transcript) throw new Error("No speech was recognized in the recording.");
-  return { transcript, model: "gpt-4o-transcribe", provider: "OpenAI" };
+/** Check the key and report remaining credit. */
+export async function testKey() {
+  const payload = await request("/key", { method: "GET" }, 20_000);
+  const data = payload?.data || {};
+  return { label: data.label || "OpenRouter key", remaining: data.limit_remaining ?? null, limit: data.limit ?? null, usage: data.usage ?? null };
 }

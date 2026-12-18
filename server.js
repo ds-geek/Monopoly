@@ -1,299 +1,149 @@
-import http from "node:http";
-import { readFile, stat } from "node:fs/promises";
-import path from "node:path";
+/*
+ * Zero-dependency server for local play and tests: `npm start`, then open http://localhost:8080.
+ * Serves the app and runs live-table rooms over WebSocket at /live/<CODE>, so phones and laptops
+ * on the same network can watch a game (the hosted version of the same relay is relay/worker.mjs).
+ */
+import { createServer } from "node:http";
+import { createHash, randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { networkInterfaces } from "node:os";
+import { extname, join, normalize, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHash } from "node:crypto";
-import { AI_PROVIDERS, normalizeAiConfig, isAiConfigured, buildChatRequest, parseChatResponse, extractJson, transcriptionEndpoint, buildTranscriptionForm } from "./public/ai-providers.js";
-import {
-  clipped, normalizeVoicePlan, normalizeCondition, normalizeJudgement,
-  VOICE_SYSTEM_PROMPT, voiceUserPrompt, APPROVAL_SYSTEM_PROMPT, approvalUserPrompt, JUDGE_SYSTEM_PROMPT, judgeUserPrompt,
-  CONNECTION_TEST_SYSTEM_PROMPT, CONNECTION_TEST_USER_PROMPT
-} from "./public/ai-prompts.js";
+import { handle, leave, newPeer, emptyRoom, isRoomCode, recipients, LIMITS } from "./relay/room.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const publicDir = path.join(__dirname, "public");
-const port = Number(process.env.PORT || 4173);
+const root = resolve(fileURLToPath(new URL("./public/", import.meta.url)));
+const port = Number(process.env.PORT) || 8080;
+const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".json": "application/json", ".webmanifest": "application/manifest+json", ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon" };
 
-/**
- * Server-side AI configuration comes from environment variables. Generic AI_* variables
- * pick any supported provider; the older DEEPSEEK_* variables still work as a fallback.
- * A request may also carry its own provider config (entered in the app's Settings page),
- * which takes precedence so the desktop server can proxy a key the player typed in.
- */
-function envAiConfig() {
-  if (process.env.AI_API_KEY) {
-    return normalizeAiConfig({
-      provider: AI_PROVIDERS[process.env.AI_PROVIDER] ? process.env.AI_PROVIDER : "deepseek",
-      apiKey: process.env.AI_API_KEY,
-      model: process.env.AI_MODEL,
-      baseUrl: process.env.AI_BASE_URL,
-      reasoningEffort: process.env.AI_REASONING_EFFORT
-    });
-  }
-  if (process.env.DEEPSEEK_API_KEY) {
-    return normalizeAiConfig({
-      provider: "deepseek",
-      apiKey: process.env.DEEPSEEK_API_KEY,
-      model: process.env.DEEPSEEK_MODEL,
-      baseUrl: process.env.DEEPSEEK_BASE_URL,
-      reasoningEffort: process.env.DEEPSEEK_REASONING_EFFORT
-    });
-  }
-  return null;
-}
-const serverAi = envAiConfig();
-const envOpenaiKey = process.env.OPENAI_API_KEY || "";
-const openaiBaseUrl = String(process.env.OPENAI_BASE_URL || AI_PROVIDERS.openai.defaultBaseUrl).replace(/\/+$/, "");
-const transcriptionModel = process.env.OPENAI_TRANSCRIPTION_MODEL || "gpt-4o-transcribe";
-
-/** Per-request override (from the app's Settings page) or the server's own environment config. */
-function resolveAiConfig(override) {
-  const requested = override && typeof override === "object" ? normalizeAiConfig(override) : null;
-  if (isAiConfigured(requested)) return requested;
-  return serverAi;
-}
-
-function resolveTranscription(override) {
-  const key = String(override?.openaiApiKey || "").trim() || envOpenaiKey;
-  return { apiKey: key, baseUrl: String(override?.openaiBaseUrl || "").trim().replace(/\/+$/, "") || openaiBaseUrl, model: transcriptionModel };
-}
-
-const mime = {
-  ".html": "text/html; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".webmanifest": "application/manifest+json; charset=utf-8",
-  ".png": "image/png",
-  ".svg": "image/svg+xml"
-};
-
-/** An error that carries the HTTP status the client should receive. */
-class HttpError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
-
-const sendJson = (res, status, body) => {
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(JSON.stringify(body));
-};
-
-async function collectBody(req, limit, tooLargeMessage) {
-  let size = 0;
-  let tooLarge = false;
-  const chunks = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > limit) {
-      // Keep draining so the 413 reply reaches the client instead of a reset connection.
-      tooLarge = true;
-      chunks.length = 0;
-      continue;
-    }
-    chunks.push(chunk);
-  }
-  if (tooLarge) throw new HttpError(413, tooLargeMessage);
-  return Buffer.concat(chunks);
-}
-
-async function readBody(req, limit = 1_000_000) {
-  const raw = (await collectBody(req, limit, "Request is too large.")).toString("utf8");
+export const server = createServer(async (req, res) => {
   try {
-    return JSON.parse(raw || "{}");
+    const path = decodeURIComponent(new URL(req.url, "http://x").pathname);
+    const file = normalize(join(root, path.endsWith("/") ? `${path}index.html` : path));
+    if (file !== root && !file.startsWith(root + sep)) { res.writeHead(403).end(); return; }
+    const body = await readFile(file);
+    res.writeHead(200, { "Content-Type": types[extname(file)] || "application/octet-stream", "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff" });
+    res.end(body);
   } catch {
-    throw new HttpError(400, "Request body must be valid JSON.");
+    res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
   }
-}
+});
 
-function readRawBody(req, limit = 15_000_000) {
-  return collectBody(req, limit, "Audio recording is too large. Keep each voice command under about one minute.");
-}
+/* ------------------------------------------------------------------ live rooms over WebSocket (RFC 6455, text frames only) ------------------------------------------------------------------ */
 
-async function fetchWithTimeout(url, init, timeoutMs) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timeout);
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const ROOM_TTL_MS = 6 * 60 * 60 * 1000; // an empty room keeps its last snapshot this long, for reconnects
+const rooms = new Map();
+
+function frame(opcode, payload) {
+  const n = payload.length;
+  const head = n < 126 ? Buffer.from([0x80 | opcode, n]) : Buffer.alloc(n < 65536 ? 4 : 10);
+  if (n >= 126) {
+    head[0] = 0x80 | opcode;
+    if (n < 65536) { head[1] = 126; head.writeUInt16BE(n, 2); } else { head[1] = 127; head.writeBigUInt64BE(BigInt(n), 2); }
   }
+  return Buffer.concat([head, payload]);
 }
 
-async function requestOpenAITranscription(transcription, audio, contentType, language = "en") {
-  if (!transcription.apiKey) throw new HttpError(503, "No OpenAI key is available for transcription. Add one in Settings or set OPENAI_API_KEY on the server.");
-  if (!audio?.length) throw new HttpError(400, "The audio recording was empty.");
-  const form = buildTranscriptionForm(new Blob([audio], { type: contentType || "audio/webm" }), { model: transcription.model, language, contentType });
-  const response = await fetchWithTimeout(transcriptionEndpoint(transcription.baseUrl), {
-    method: "POST",
-    headers: { Authorization: `Bearer ${transcription.apiKey}` },
-    body: form
-  }, 60_000);
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new HttpError(502, payload?.error?.message || `OpenAI transcription failed with HTTP ${response.status}.`);
-  const text = String(payload.text || "").trim();
-  if (!text) throw new HttpError(502, "OpenAI returned an empty transcript.");
-  return text;
-}
-
-/**
- * One JSON-only chat completion against whichever provider the config names.
- * Request shape and response parsing live in public/ai-providers.js so the browser's
- * direct mode and this proxy behave identically.
- */
-async function aiChatJson(config, { system, user, maxTokens, timeoutMs }) {
-  if (!isAiConfigured(config)) throw new HttpError(503, "No AI provider is configured. Add an API key in Settings or set AI_API_KEY on the server.");
-  const request = buildChatRequest(config, { system, user, maxTokens, browser: false });
-  const response = await fetchWithTimeout(request.url, { method: "POST", headers: request.headers, body: JSON.stringify(request.body) }, timeoutMs);
-  const payload = await response.json().catch(() => ({}));
-  let text;
-  try {
-    text = parseChatResponse(config, payload, response.status);
-  } catch (error) {
-    throw new HttpError(502, error.message);
+class Connection {
+  constructor(socket) {
+    this.socket = socket;
+    this.peer = newPeer(randomBytes(4).toString("hex"));
+    this.buffer = Buffer.alloc(0);
+    this.parts = [];
+    this.partBytes = 0;
+    this.closed = false;
   }
-  try {
-    return extractJson(text);
-  } catch {
-    throw new HttpError(502, `${AI_PROVIDERS[config.provider].label} returned a response that was not valid JSON.`);
+  send(text) { if (!this.closed) this.socket.write(frame(0x1, Buffer.from(text))); }
+  close(code = 1000, reason = "") {
+    if (this.closed) return;
+    this.closed = true;
+    const body = Buffer.alloc(2 + Buffer.byteLength(reason));
+    body.writeUInt16BE(code, 0);
+    body.write(reason, 2);
+    try { this.socket.end(frame(0x8, body)); } catch { /* already gone */ }
+    setTimeout(() => this.socket.destroy(), 1000).unref();
   }
-}
-
-function aiDescriptor(config) {
-  return config ? { provider: config.provider, label: AI_PROVIDERS[config.provider].label, model: config.model, reasoningEffort: config.reasoningEffort } : null;
-}
-
-async function serveStatic(req, res, pathname) {
-  if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "Method not allowed." });
-  const requested = pathname === "/" ? "/index.html" : pathname;
-  const filePath = path.resolve(publicDir, `.${path.posix.normalize(requested)}`);
-  // The resolved file must sit inside public/ (a sibling directory sharing the prefix does not count).
-  if (filePath !== publicDir && !filePath.startsWith(publicDir + path.sep)) return sendJson(res, 403, { error: "Forbidden" });
-  try {
-    const info = await stat(filePath);
-    if (!info.isFile()) throw new Error("Not a file");
-    const data = await readFile(filePath);
-    res.writeHead(200, {
-      "Content-Type": mime[path.extname(filePath)] || "application/octet-stream",
-      "Cache-Control": path.basename(filePath) === "sw.js" ? "no-cache" : "public, max-age=300"
-    });
-    res.end(data);
-  } catch {
-    if (!path.extname(pathname)) {
-      const data = await readFile(path.join(publicDir, "index.html"));
-      res.writeHead(200, { "Content-Type": mime[".html"], "Cache-Control": "no-cache" });
-      return res.end(data);
-    }
-    sendJson(res, 404, { error: "Not found" });
-  }
-}
-
-const apiRoutes = {
-  "GET /api/health": async (req, res) => sendJson(res, 200, {
-    ok: true,
-    version: "1.5.0",
-    ai: { configured: isAiConfigured(serverAi), source: isAiConfigured(serverAi) ? "server" : "none", ...(aiDescriptor(serverAi) || {}) },
-    transcription: { configured: Boolean(envOpenaiKey), provider: "OpenAI", model: transcriptionModel },
-    providers: Object.values(AI_PROVIDERS).map(({ id, label, defaultModel }) => ({ id, label, defaultModel })),
-    // Legacy fields kept for older clients: "deepseekConfigured" now means "a server-side reasoning provider is configured".
-    deepseekConfigured: isAiConfigured(serverAi),
-    model: serverAi?.model || null,
-    reasoningEffort: serverAi?.reasoningEffort || null,
-    privacy: "API keys entered in the app are sent only to this local server and the chosen provider. Audio goes to OpenAI for transcription; transcripts and compact game context go to the selected reasoning provider."
-  }),
-
-  "POST /api/ai/test": async (req, res) => {
-    const { ai } = await readBody(req);
-    const config = resolveAiConfig(ai);
-    const result = await aiChatJson(config, { system: CONNECTION_TEST_SYSTEM_PROMPT, user: CONNECTION_TEST_USER_PROMPT, maxTokens: 200, timeoutMs: 30_000 });
-    return sendJson(res, 200, { ok: true, ...aiDescriptor(config), greeting: clipped(result?.greeting, 200), testedAt: new Date().toISOString() });
-  },
-
-  "POST /api/voice/transcribe": async (req, res) => {
-    const contentType = String(req.headers["content-type"] || "audio/webm");
-    if (!contentType.startsWith("audio/")) return sendJson(res, 415, { error: "Send an audio recording with an audio Content-Type." });
-    const transcription = resolveTranscription({ openaiApiKey: req.headers["x-openai-key"], openaiBaseUrl: req.headers["x-openai-base-url"] });
-    if (!transcription.apiKey) return sendJson(res, 503, { error: "No OpenAI key is available for transcription. Add one in Settings or set OPENAI_API_KEY on the server." });
-    const audio = await readRawBody(req);
-    const language = String(req.headers["x-transcription-language"] || "en").trim();
-    const transcript = await requestOpenAITranscription(transcription, audio, contentType, language);
-    return sendJson(res, 200, { transcript, provider: "OpenAI", model: transcription.model, transcribedAt: new Date().toISOString() });
-  },
-
-  "POST /api/voice/interpret": async (req, res) => {
-    const { transcript, context, ai } = await readBody(req);
-    const config = resolveAiConfig(ai);
-    if (!isAiConfigured(config)) return sendJson(res, 503, { error: "No AI provider is configured. Add an API key in Settings or set AI_API_KEY on the server." });
-    const cleanTranscript = clipped(transcript, 8000);
-    if (!cleanTranscript) return sendJson(res, 400, { error: "A transcript is required." });
-    if (!context?.game || !Array.isArray(context?.players) || !Array.isArray(context?.properties)) return sendJson(res, 400, { error: "Valid compact game context is required." });
-    const raw = await aiChatJson(config, { system: VOICE_SYSTEM_PROMPT, user: voiceUserPrompt(cleanTranscript, context), maxTokens: 3500, timeoutMs: 90_000 });
-    return sendJson(res, 200, { plan: normalizeVoicePlan(raw), ...aiDescriptor(config), interpretedAt: new Date().toISOString() });
-  },
-
-  "POST /api/approval-condition": async (req, res) => {
-    const { kind, record, context, ai } = await readBody(req);
-    const config = resolveAiConfig(ai);
-    if (!isAiConfigured(config)) return sendJson(res, 503, { error: "No AI provider is configured. Add an API key in Settings or set AI_API_KEY on the server." });
-    if (!record || !kind) return sendJson(res, 400, { error: "A proposal kind and record are required." });
-    const raw = await aiChatJson(config, { system: APPROVAL_SYSTEM_PROMPT, user: approvalUserPrompt(kind, record, context || {}), maxTokens: 700, timeoutMs: 45_000 });
-    let conditionData;
-    try { conditionData = normalizeCondition(raw); } catch (error) { throw new HttpError(502, error.message); }
-    return sendJson(res, 200, { ...conditionData, ...aiDescriptor(config), generatedAt: new Date().toISOString() });
-  },
-
-  "POST /api/judge": async (req, res) => {
-    const { packet, ai } = await readBody(req);
-    const config = resolveAiConfig(ai);
-    if (!isAiConfigured(config)) return sendJson(res, 503, { error: "No AI provider is configured. Add an API key in Settings or set AI_API_KEY on the server." });
-    if (!packet?.dispute || !Array.isArray(packet?.rules)) return sendJson(res, 400, { error: "A valid evidence packet is required." });
-    const packetHash = createHash("sha256").update(JSON.stringify(packet)).digest("hex");
-    const raw = await aiChatJson(config, { system: JUDGE_SYSTEM_PROMPT, user: judgeUserPrompt(packet), maxTokens: 4000, timeoutMs: 90_000 });
-    return sendJson(res, 200, {
-      judgement: normalizeJudgement(raw),
-      ...aiDescriptor(config),
-      evidenceSnapshot: {
-        packetHash,
-        gameId: packet.game?.id || null,
-        rulebookVersion: packet.game?.rulebookVersion || null,
-        disputeId: packet.dispute?.id || null,
-        linkedContractId: packet.linkedContract?.id || null,
-        ledgerEventIds: (packet.relevantLedger || []).map(event => event.id),
-        generatedAt: new Date().toISOString()
+  /** Feed raw bytes; calls deliver(text) for each complete text message. */
+  receive(chunk, deliver) {
+    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
+    while (this.buffer.length >= 2 && !this.closed) {
+      const b0 = this.buffer[0], b1 = this.buffer[1];
+      const fin = (b0 & 0x80) !== 0, opcode = b0 & 0x0f;
+      let length = b1 & 0x7f, offset = 2;
+      if (length === 126) { if (this.buffer.length < 4) return; length = this.buffer.readUInt16BE(2); offset = 4; }
+      else if (length === 127) {
+        if (this.buffer.length < 10) return;
+        const big = this.buffer.readBigUInt64BE(2);
+        if (big > BigInt(LIMITS.maxMessageBytes)) return this.close(1009, "Too large");
+        length = Number(big); offset = 10;
       }
-    });
-  }
-};
-
-const apiPaths = new Set(Object.keys(apiRoutes).map(key => key.split(" ")[1]));
-
-const server = http.createServer(async (req, res) => {
-  try {
-    let pathname;
-    try {
-      pathname = decodeURIComponent(new URL(req.url || "/", "http://localhost").pathname);
-    } catch {
-      throw new HttpError(400, "Malformed request path.");
+      if (!(b1 & 0x80)) return this.close(1002, "Client frames must be masked");
+      if (length > LIMITS.maxMessageBytes) return this.close(1009, "Too large");
+      if (this.buffer.length < offset + 4 + length) return;
+      const mask = this.buffer.subarray(offset, offset + 4);
+      const payload = Buffer.from(this.buffer.subarray(offset + 4, offset + 4 + length));
+      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i & 3];
+      this.buffer = this.buffer.subarray(offset + 4 + length);
+      if (opcode === 0x8) return this.close(1000);
+      if (opcode === 0x9) { this.socket.write(frame(0xA, payload)); continue; }
+      if (opcode === 0xA) continue;
+      if (opcode === 0x2) return this.close(1003, "Text only");
+      if (opcode !== 0x1 && opcode !== 0x0) return this.close(1002, "Unknown opcode");
+      if ((opcode === 0x1) === (this.parts.length > 0)) return this.close(1002, "Bad fragmentation");
+      this.parts.push(payload);
+      this.partBytes += payload.length;
+      if (this.partBytes > LIMITS.maxMessageBytes) return this.close(1009, "Too large");
+      if (fin) {
+        const text = Buffer.concat(this.parts).toString("utf8");
+        this.parts = []; this.partBytes = 0;
+        deliver(text);
+      }
     }
-    const handler = apiRoutes[`${req.method} ${pathname}`];
-    if (handler) return await handler(req, res);
-    if (apiPaths.has(pathname)) return sendJson(res, 405, { error: "Method not allowed." });
-    if (pathname.startsWith("/api/")) return sendJson(res, 404, { error: "Unknown API route." });
-    return await serveStatic(req, res, pathname);
-  } catch (error) {
-    const timedOut = error?.name === "AbortError";
-    const status = timedOut ? 504 : Number(error?.status) || 500;
-    const message = timedOut ? "AI provider request timed out." : error?.message || "Server error.";
-    if (status >= 500) console.error(error);
-    if (res.headersSent) return res.end();
-    sendJson(res, status, { error: message });
   }
+}
+
+server.on("upgrade", (req, socket, head) => {
+  const code = /^\/live\/([A-Z0-9]{6})$/.exec(new URL(req.url, "http://x").pathname)?.[1];
+  const key = req.headers["sec-websocket-key"];
+  if (!isRoomCode(code) || String(req.headers.upgrade).toLowerCase() !== "websocket" || !key || req.headers["sec-websocket-version"] !== "13") {
+    socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+    return;
+  }
+  const accept = createHash("sha1").update(key + GUID).digest("base64");
+  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  socket.setNoDelay(true);
+
+  const entry = rooms.get(code) || { room: emptyRoom(), connections: new Set(), idle: null };
+  rooms.set(code, entry);
+  clearTimeout(entry.idle);
+  const connection = new Connection(socket);
+  entry.connections.add(connection);
+  socket.setTimeout(90_000, () => connection.close(1001, "Idle")); // clients ping every 25 s
+
+  const peers = () => [...entry.connections].map(c => c.peer);
+  const byPeer = peer => [...entry.connections].find(c => c.peer === peer);
+  const route = (out, sender) => { for (const { to, text } of out) for (const target of recipients(to, peers(), sender)) byPeer(target)?.send(text); };
+  const deliver = text => {
+    const result = handle(entry.room, peers(), connection.peer, text);
+    route(result.out, connection.peer);
+    for (const k of result.kick) [...entry.connections].find(c => c.peer.id === k.id)?.close(k.code, k.reason);
+    if (result.close) connection.close(result.close.code, result.close.reason);
+  };
+  const gone = () => {
+    if (!entry.connections.delete(connection)) return;
+    connection.closed = true;
+    route(leave(entry.room, peers(), connection.peer).out, connection.peer);
+    if (!entry.connections.size) entry.idle = setTimeout(() => rooms.delete(code), ROOM_TTL_MS).unref();
+  };
+  socket.on("data", chunk => connection.receive(chunk, deliver));
+  socket.on("close", gone);
+  socket.on("error", gone);
+  if (head?.length) connection.receive(head, deliver);
 });
 
-server.listen(port, "0.0.0.0", () => {
-  console.log(`Boardroom Chaos running at http://localhost:${port}`);
-  console.log(`Server-side AI provider: ${isAiConfigured(serverAi) ? `${AI_PROVIDERS[serverAi.provider].label} · ${serverAi.model}` : "not configured (players can add a key in Settings)"}`);
-  console.log(`OpenAI transcription: ${envOpenaiKey ? transcriptionModel : "not configured (players can add a key in Settings)"}`);
-});
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  server.listen(port, () => {
+    const lan = Object.values(networkInterfaces()).flat().filter(i => i?.family === "IPv4" && !i.internal).map(i => `http://${i.address}:${port}`);
+    console.log(`Boardroom Chaos on http://localhost:${port}${lan.length ? `\nOn this network: ${lan.join("  ")}` : ""}`);
+  });
+}
