@@ -7,11 +7,16 @@ import * as E from "./engine.js";
 import { SQUARES, DEED, findSquare } from "./board.js";
 import { RULES_TEXT } from "./rules.js";
 import { chatJson, WRITER_MODEL } from "./ai.js";
+import * as L from "./language.js";
 
 export const ACTION_TYPES = Object.freeze([
   "end_turn", "roll", "pass_go", "transfer", "buy", "move_to", "pay_rent", "mortgage", "unmortgage", "build", "sell_building",
-  "go_to_jail", "collect_pot", "take_loan", "repay_loan", "buy_shares", "file_trade", "file_contract", "sign", "note", "add_player"
+  "go_to_jail", "collect_pot", "take_loan", "repay_loan", "buy_shares", "sell_shares", "file_trade", "file_contract", "sign", "vote", "withdraw",
+  "pay_tax", "pay_bail", "use_jail_card", "draw_card", "card", "waive", "pay_due", "start_auction", "bid", "close_auction", "cancel_auction",
+  "note", "add_player"
 ]);
+/** Effects a physical Chance or Community Chest card can have (the card action's kind). */
+export const CARD_KINDS = Object.freeze(["collect", "pay", "collect_each", "pay_each", "repairs", "jail_card", "go_to_jail", "move_to", "back_three"]);
 
 /* ------------------------------------------------------------------ local parser ------------------------------------------------------------------ */
 
@@ -38,16 +43,23 @@ export function wordsToNumbers(text) {
   });
 }
 
-function normalize(text) {
-  return wordsToNumbers(String(text || "").toLowerCase().replace(/[’']/g, "'").replace(/\$|dollars?|bucks/g, " ").replace(/(\d),(\d{3})/g, "$1$2"))
-    .replace(/[.!?]+$/g, "").replace(/\s+/g, " ").trim();
+/** Lower case, amounts in digits (English and Hindi number words, rupees as dollars), Devanagari in Latin letters. */
+function normalize(text, names = []) {
+  const latin = L.latinize(String(text || ""), names).toLowerCase().replace(/[’']/g, "'").replace(/\$|dollars?|bucks/g, " ").replace(L.RUPEES, " ").replace(/(\d),(\d{3})/g, "$1$2");
+  return L.hindiNumbers(wordsToNumbers(latin).replace(/[.!?]+$/g, "").replace(/\s+/g, " ").trim());
 }
 
 function playerMatcher(state) {
-  const entries = state.players.filter(E.isActive).flatMap(p => [[p.name.toLowerCase(), p.id], [p.ticker.toLowerCase(), p.id]]);
+  const active = state.players.filter(E.isActive);
+  const entries = active.flatMap(p => [[p.name.toLowerCase(), p.id], [p.ticker.toLowerCase(), p.id]]);
+  // A name typed in Devanagari also answers to its Latin spelling (राहुल, rahul).
+  for (const p of active) {
+    const latin = L.hasDevanagari(p.name) ? L.toLatin(p.name).toLowerCase() : "";
+    if (latin && !entries.some(([name]) => name === latin)) entries.push([latin, p.id]);
+  }
   entries.sort((a, b) => b[0].length - a[0].length);
   const pattern = entries.map(([name]) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  return { pattern: `(${pattern})`, id: text => entries.find(([name]) => name === text)?.[1] || null };
+  return { pattern: `(${pattern})`, id: text => entries.find(([name]) => name === text)?.[1] || null, names: active.map(p => p.name) };
 }
 
 const PARTY_WORDS = { "the bank": E.BANK, bank: E.BANK, "free parking": E.POT, "the pot": E.POT, pot: E.POT, "the jackpot": E.POT };
@@ -70,6 +82,16 @@ function parseClause(clause, state, players) {
   if ((m = clause.match(new RegExp(`^${P} (?:goes|go|went|is sent|was sent) to jail$`)))) return { type: "go_to_jail", player: players.id(m[1]) };
   if ((m = clause.match(new RegExp(`^${P} (?:pays?|paid) (?:the )?rent (?:on|for|at) (.+)$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "pay_rent", player: players.id(m[1]), property: sq.id } : null; }
   if ((m = clause.match(new RegExp(`^${P} (?:buys?|bought|purchases?|purchased) ${N} (?:worth )?(?:of )?${P}(?:'s)? (?:stock|shares?)$`)))) return { type: "buy_shares", player: players.id(m[1]), company: players.id(m[3]), amount: Number(m[2]) };
+  if ((m = clause.match(new RegExp(`^${P} (?:sells?|sold|dumps?|dumped) ${N} (?:of )?${P}(?:'s)? (?:stock|shares?)$`)))) return { type: "sell_shares", player: players.id(m[1]), company: players.id(m[3]), shares: Number(m[2]) };
+  if (/^draw(?: (?:a|the))?(?: (?:chance|community chest|chest))?(?: card)?$/.test(clause)) return { type: "draw_card" };
+  if (/auction/.test(clause) && (m = clause.match(new RegExp(`^${P} (?:auctions?(?: off)?|puts?|sells?) (.+?)(?: up)?(?: (?:for|at|in|on|by) (?:a |an |the )?(?:(public|open|silent|sealed|secret) )?(?:bid )?auction)?(?: (silently|publicly))?(?:,? (?:with )?(?:a )?reserve(?: of)? ${N})?$`)))) {
+    const sq = square(m[2]);
+    const silent = /silent|sealed|secret/.test(m[3] || "") || m[4] === "silently";
+    return sq && DEED[sq.id] ? { type: "start_auction", player: players.id(m[1]), property: sq.id, mode: silent ? "silent" : "public", reserve: m[5] ? Number(m[5]) : 0 } : null;
+  }
+  if ((m = clause.match(new RegExp(`^${P} (?:bids?|bid) ${N} (?:on|for) (.+)$`)))) { const sq = square(m[3]); return sq && DEED[sq.id] ? { type: "bid", player: players.id(m[1]), property: sq.id, amount: Number(m[2]) } : null; }
+  if ((m = clause.match(/^(?:close|end|finish) (?:the )?(?:auction (?:on|for) (.+)|(.+?) auction)$/))) { const sq = square(m[1] || m[2]); return sq && DEED[sq.id] ? { type: "close_auction", property: sq.id } : null; }
+  if ((m = clause.match(/^(?:cancel|call off|stop) (?:the )?(?:auction (?:on|for) (.+)|(.+?) auction)$/))) { const sq = square(m[1] || m[2]); return sq && DEED[sq.id] ? { type: "cancel_auction", property: sq.id } : null; }
   if ((m = clause.match(new RegExp(`^${P} (?:buys?|bought|purchases?|purchased) (.+?)(?: for ${N})?$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "buy", player: players.id(m[1]), property: sq.id, price: m[3] ? Number(m[3]) : null } : null; }
   if ((m = clause.match(new RegExp(`^${P} (?:landed|lands|is|moves?|moved|goes|went) (?:on|to) (.+)$`)))) { const sq = square(m[2]); return sq ? { type: "move_to", player: players.id(m[1]), square: sq.index } : null; }
   if ((m = clause.match(/^(un)?mortgage (.+)$/))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: m[1] ? "unmortgage" : "mortgage", property: sq.id } : null; }
@@ -82,16 +104,22 @@ function parseClause(clause, state, players) {
 
 const titleCase = text => text.replace(/(^|[\s'-])([a-z])/g, (_, gap, c) => gap + c.toUpperCase());
 
-/** Returns a list of actions when every clause is understood, otherwise null (ask the AI). */
+const complete = action => Boolean(action) && !Object.entries(action).some(([key, value]) => value === null && key !== "price");
+
+/**
+ * Returns a list of actions when every clause is understood, otherwise null (ask the AI). Clauses
+ * may be English, Hinglish ("sam ne alex ko do sau diye") or Hindi in Devanagari.
+ */
 export function parseLocal(text, state) {
-  const clean = normalize(text);
-  if (!clean || clean.endsWith("?") || /^(what|why|how|can|is|are|does|do|should|who|when|rule|ruling|judge)\b/.test(clean)) return null;
   const players = playerMatcher(state);
-  const clauses = clean.split(/\s*(?:,|;|\band then\b|\bthen\b|\band also\b|\. )\s*/).map(c => c.replace(/^and /, "").trim()).filter(Boolean);
+  const clean = normalize(text, players.names);
+  if (!clean || /\?\s*$/.test(String(text)) || /^(what|why|how|can|is|are|does|do|should|who|when|rule|ruling|judge)\b/.test(clean) || L.HINDI_QUESTION.test(clean)) return null;
+  const clauses = clean.replace(L.HINDI_THEN, " then ").split(/\s*(?:,|;|\band then\b|\bthen\b|\band also\b|\. )\s*/).map(c => c.replace(/^(?:and|aur) /, "").trim()).filter(Boolean);
   const actions = [];
   for (const clause of clauses) {
-    const action = parseClause(clause, state, players);
-    if (!action || Object.entries(action).some(([key, value]) => value === null && key !== "price")) return null;
+    let action = parseClause(clause, state, players);
+    if (!complete(action)) action = L.hinglishCommands(clause, players.pattern).map(english => parseClause(english, state, players)).find(complete) || null;
+    if (!action) return null;
     actions.push(action);
   }
   return actions.length ? actions : null;
@@ -124,9 +152,14 @@ export function normalizeAction(raw) {
   if (!ACTION_TYPES.includes(type)) return null;
   const a = { type };
   const copy = (key, fn) => { if (raw[key] !== undefined && raw[key] !== null && raw[key] !== "") a[key] = fn(raw[key]); };
-  ["player", "from", "to", "property", "filing", "proposer", "counterparty", "company"].forEach(key => copy(key, v => str(v, 60)));
+  ["player", "from", "to", "property", "filing", "proposer", "counterparty", "company", "due", "auction"].forEach(key => copy(key, v => str(v, 60)));
+  copy("mode", v => (/silent|sealed|secret/i.test(str(v, 10)) ? "silent" : "public"));
+  copy("choice", v => (str(v, 5).toLowerCase() === "no" ? "no" : "yes"));
+  copy("kind", v => str(v, 20));
+  copy("reason", v => str(v, 60));
+  ["shares", "perHouse", "perHotel"].forEach(key => copy(key, num));
   copy("name", v => str(v, 20));
-  ["amount", "price", "square", "d1", "d2", "dice"].forEach(key => copy(key, num));
+  ["amount", "price", "square", "d1", "d2", "dice", "reserve"].forEach(key => copy(key, num));
   copy("memo", v => str(v, 120));
   copy("title", v => str(v, 100));
   copy("terms", v => str(v, 2000));
@@ -135,6 +168,12 @@ export function normalizeAction(raw) {
   if (type === "file_trade") { a.proposerGives = normalizeAssets(raw.proposerGives); a.counterpartyGives = normalizeAssets(raw.counterpartyGives); }
   return a;
 }
+
+const cardText = a => ({
+  collect: `collect ${usd(a.amount)} from the bank`, pay: `pay the bank ${usd(a.amount)}`, collect_each: `collect ${usd(a.amount)} from each player`,
+  pay_each: `pay each player ${usd(a.amount)}`, repairs: `repairs at ${usd(a.perHouse)} a house and ${usd(a.perHotel)} a hotel`, jail_card: "keep a Get Out of Jail Free card",
+  go_to_jail: "go to Jail", move_to: `advance to ${SQUARES[a.square]?.name || "a square"}`, back_three: "go back three spaces"
+})[a.kind] || "a card";
 
 const who = (state, id) => (id === E.BANK ? "the bank" : id === E.POT ? "Free Parking" : state.players.find(p => p.id === id)?.name || id);
 const deedName = id => DEED[id]?.name || id;
@@ -168,10 +207,29 @@ export function describeAction(state, a) {
     case "take_loan": return `${who(state, a.player)} borrows ${usd(a.amount)} from the bank`;
     case "repay_loan": return `${who(state, a.player)} repays their bank loan`;
     case "buy_shares": {
-      const stock = state.stocks[a.company], q = E.shareQuote(state, a.company, a.amount);
+      const stock = state.stocks[a.company], q = E.shareQuote(state, a.company, a.amount, a.player);
       const ticker = stock?.ticker || a.company;
-      return q.shares ? `${who(state, a.player)} buys ${q.shares} new ${ticker} share${q.shares === 1 ? "" : "s"} at the market price, ${E.sharePrice(q.price)}: ${usd(q.cost)} to ${who(state, a.company)}` : `${who(state, a.player)} buys ${usd(a.amount)} of ${ticker} stock at the market price`;
+      const paid = [q.toCompany && `${usd(q.toCompany)} to ${who(state, a.company)}`, q.toExchange && `${usd(q.toExchange)} to the exchange`].filter(Boolean).join(" and ");
+      return q.shares ? `${who(state, a.player)} buys ${q.shares} ${ticker} share${q.shares === 1 ? "" : "s"} at market, ${E.sharePrice(q.avg)} average: ${paid}` : `${who(state, a.player)} buys ${usd(a.amount)} of ${ticker} stock at market`;
     }
+    case "sell_shares": {
+      const stock = state.stocks[a.company], q = E.sellQuote(state, a.company, a.shares);
+      const ticker = stock?.ticker || a.company;
+      return q.shares ? `${who(state, a.player)} sells ${q.shares} ${ticker} share${q.shares === 1 ? "" : "s"} at market, about ${E.sharePrice(q.avg)} each: ${usd(q.proceeds)} from the exchange` : `${who(state, a.player)} sells ${ticker} shares at market`;
+    }
+    case "vote": return `${who(state, a.player)} votes ${a.choice === "no" ? "no" : "yes"} on ${state.filings.find(f => f.id === a.filing)?.title || "the filing"}`;
+    case "withdraw": return `${who(state, a.player)} withdraws ${state.filings.find(f => f.id === a.filing)?.title || "the filing"}`;
+    case "pay_tax": return `${who(state, state.turn.playerId)} pays the tax on this square`;
+    case "pay_bail": return `${who(state, a.player)} pays ${usd(state.settings.bail)} bail`;
+    case "use_jail_card": return `${who(state, a.player)} uses a Get Out of Jail Free card`;
+    case "draw_card": return `${who(state, state.turn.playerId)} draws ${state.turn.landing?.deck === "chest" ? "a Community Chest" : "a Chance"} card`;
+    case "card": return `${who(state, state.turn.playerId)}'s card: ${cardText(a)}`;
+    case "waive": return `Nothing to do on this square${a.reason ? ` (${a.reason})` : ""}`;
+    case "pay_due": { const due = state.dues.find(d => d.id === a.due); return due ? `${who(state, due.playerId)} pays ${usd(due.amount)}: ${due.label}` : "Pay a bill"; }
+    case "start_auction": return `${who(state, a.player)} puts ${DEED[a.property]?.name || "a deed"} up for a ${a.mode === "silent" ? "silent auction (the bank keeps 20%)" : "public auction (the bank keeps 5%)"}${a.reserve ? `, reserve ${usd(a.reserve)}` : ""}`;
+    case "bid": return `${who(state, a.player)} bids ${usd(a.amount)} on ${auctionName(state, a)}`;
+    case "close_auction": return `Close the auction on ${auctionName(state, a)}: sell to the best bid`;
+    case "cancel_auction": return `Call off the auction on ${auctionName(state, a)}`;
     case "file_trade": return `File trade: ${who(state, a.proposer)} gives ${(a.proposerGives || []).map(x => assetText(state, x)).join(" + ") || "nothing"} ⇄ ${who(state, a.counterparty)} gives ${(a.counterpartyGives || []).map(x => assetText(state, x)).join(" + ") || "nothing"}${a.terms ? `; terms: “${a.terms}”` : ""}`;
     case "file_contract": return `File contract “${a.title || "Contract"}” between ${(a.parties || []).map(id => who(state, id)).join(", ")}`;
     case "sign": return `${who(state, a.player)} signs ${state.filings.find(f => f.id === a.filing)?.title || "the filing"}`;
@@ -181,6 +239,14 @@ export function describeAction(state, a) {
   }
 }
 const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+/** The open auction an action names, by id or by its property (a property has at most one open auction). */
+const auctionOf = (state, a) => E.openAuctions(state).find(x => x.id === a.auction || (!a.auction && x.propertyId === a.property));
+const auctionName = (state, a) => DEED[auctionOf(state, a)?.propertyId || a.property]?.name || "the deed";
+function openAuctionFor(s, a) {
+  const auction = auctionOf(s, a);
+  if (!auction) throw new E.GameError(`There is no open auction on ${DEED[a.property]?.name || "that deed"}.`);
+  return auction;
+}
 
 /** Apply a confirmed plan. All or nothing: the first failing step aborts the whole batch. */
 export function applyActions(state, actions, rng = Math.random) {
@@ -210,6 +276,33 @@ function applyOne(s, a, rng) {
     case "take_loan": return E.takeLoan(s, a.player, a.amount);
     case "repay_loan": { const loan = E.openLoans(s, a.player)[0]; if (!loan) throw new E.GameError("No open bank loan."); return E.repayLoan(s, loan.id); }
     case "buy_shares": return E.buyShares(s, a.player, a.company, a.amount);
+    case "sell_shares": return E.sellShares(s, a.player, a.company, a.shares);
+    case "vote": {
+      const f = s.filings.find(item => item.id === a.filing);
+      const company = a.company || Object.keys(f?.votes || {}).find(id => (f.votes[id].snapshot[a.player] || 0) > 0 && !f.votes[id].ballots[a.player]);
+      if (!company) throw new E.GameError(`${who(s, a.player)} has no vote left on that filing.`);
+      return E.castVote(s, a.filing, company, a.player, a.choice === "no" ? "no" : "yes");
+    }
+    case "withdraw": return E.withdrawFiling(s, a.filing, a.player);
+    case "pay_tax": return E.payLandingTax(s);
+    case "pay_bail": return E.payBail(s, a.player);
+    case "use_jail_card": return E.useJailCard(s, a.player);
+    case "draw_card": return E.drawCard(s, rng);
+    case "card": {
+      if (!CARD_KINDS.includes(a.kind)) throw new E.GameError("Unknown card.");
+      return E.applyCard(s, { type: a.kind, amount: a.amount, perHouse: a.perHouse, perHotel: a.perHotel, square: a.square });
+    }
+    case "waive": return E.waiveLanding(s, a.reason || "waived");
+    case "pay_due": return E.payDue(s, a.due);
+    case "start_auction": return E.openAuction(s, { sellerId: a.player, propertyId: a.property, mode: a.mode === "silent" ? "silent" : "public", reserve: a.reserve || 0 });
+    case "bid": {
+      const auction = openAuctionFor(s, a);
+      // Said out loud, a sealed bid is no longer sealed.
+      if (auction.mode === "silent") throw new E.GameError(`Bids on ${DEED[auction.propertyId].name} are sealed: tap Place a sealed bid on the Deals tab and type it in private.`);
+      return E.placeBid(s, auction.id, a.player, a.amount);
+    }
+    case "close_auction": return E.closeAuction(s, openAuctionFor(s, a).id);
+    case "cancel_auction": { const auction = openAuctionFor(s, a); return E.cancelAuction(s, auction.id, auction.sellerId); }
     case "file_trade": return E.fileTrade(s, { proposerId: a.proposer, counterpartyId: a.counterparty, gives: { [a.proposer]: a.proposerGives || [], [a.counterparty]: a.counterpartyGives || [] }, title: a.title, terms: a.terms }, rng);
     case "file_contract": return E.fileContract(s, { parties: a.parties, title: a.title, terms: a.terms });
     case "sign": return E.signFiling(s, a.filing, a.player);
@@ -226,11 +319,12 @@ const CLERK_SYSTEM = `You are the clerk for "Boardroom Chaos", a house-rules Mon
 Your job: read what a player typed or said and either (a) propose game actions, (b) answer a rules question, or (c) issue a ruling on a dispute. Nothing you propose happens until the table confirms it.
 
 Use only ids from the context (players P1…, property ids, filing ids, square indexes 0–39). Never invent a player, property, amount, or agreement. If something material is missing or ambiguous, propose no action for it and ask in "question". Table chatter that is not a game event is not an instruction. Refer to players by name (or as "they"); never guess anyone's gender.
+Players write and speak English, Hindi or both in one sentence (Hinglish), in Latin letters or Devanagari, with names spelled as they sound (सैम is Sam) and amounts as Hindi number words (do sau 200, dhai sau 250, dedh sau 150, hazaar 1000): understand them all alike, and hold them to the same standard: "usko", "unko", "woh" and "ise" are as vague as "him", "her" or "it", so when a Hindi sentence leaves out who pays or who is paid, ask. Write "reply" and "question" in English unless REPLY LANGUAGE says otherwise; rulings are always in English. In Hindi, address players in forms that assume no gender ("aap karte hain", "tum karte ho", never "karti ho").
 
 Each action is one flat JSON object whose "type" names it, with only that type's fields, e.g. {"type":"pay_rent","player":"P4","property":"boardwalk"} or {"type":"transfer","from":"P1","to":"POT","amount":15,"memo":"Speeding fine"}. Types and fields:
-end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on another company's new shares at the market price; company is that company's player id from the context, never its ticker) · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
+end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on a company's shares at market; company is that company's player id from the context, never its ticker) · sell_shares {player,company,shares} (sell shares the player holds in another company to the exchange at market) · vote {filing,player,choice} (choice "yes" or "no") · withdraw {filing,player} · pay_tax {} · pay_bail {player} · use_jail_card {player} · draw_card {} (draw from the app's shuffled Chance or Community Chest deck) · start_auction {player,property,mode,reserve?} (an owner sells a deed to the highest bidder; mode "public": open bidding, the bank keeps 5%; "silent": sealed bids, the bank keeps 20%) · bid {player,property,amount} (public auctions only: a sealed bid said out loud is no longer sealed, so for a silent auction tell the bidder to tap Place a sealed bid) · close_auction {property} · cancel_auction {property} (only before the first bid) · card {kind,amount?,perHouse?,perHotel?,square?} (a physical card read out; the app plays it, and what a card pays goes to the bank, never into Free Parking, so say so; kind: collect, pay, collect_each, pay_each, repairs, jail_card, go_to_jail, move_to, back_three) · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
 Trade assets: {"type":"cash","amount":N} · {"type":"property","propertyId":"...","pct":100} · {"type":"shares","companyId":"P2","shares":N,"issue":false} (issue:true only when the company sells its own new shares) · {"type":"jail_card","qty":1}
-Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer. Buying a company's new shares at the market price is buy_shares, not a trade.
+Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer. Buying a company's shares at the market price is buy_shares and selling them at market is sell_shares, not a trade.
 You cannot file mergers or company policies: players start those in the Deals tab (New, then Merger or Policy). Explain the fees and steps instead, with no action.
 
 Rulings: cite rule ids, rely only on the rules, signed filings, state, and ledger; never enforce unrecorded promises or invent penalties. If facts are missing, say so and suggest the table vote.
@@ -252,23 +346,29 @@ export function clerkContext(s) {
     stocks: Object.fromEntries(Object.entries(s.stocks).map(([id, st]) => [id, { ticker: st.ticker, price: st.price, holdings: st.holdings, status: st.status }])),
     filings: s.filings.slice(0, 15).map(f => ({ id: f.id, kind: f.kind, title: f.title, parties: f.parties, status: f.status, terms: f.terms || undefined, condition: f.regulator?.condition?.text, settleRound: f.settleRound || undefined, signed: Object.keys(f.signatures) })),
     pot: s.pot,
+    // Sealed bids stay sealed: the clerk sees who has bid, never how much.
+    auctions: E.openAuctions(s).map(x => ({ id: x.id, property: x.propertyId, seller: x.sellerId, mode: x.mode, reserve: x.reserve || undefined, highBid: x.mode === "public" ? E.highBid(x) || undefined : undefined, bidders: x.mode === "public" ? E.rankedBids(x).map(b => b.playerId) : E.sealedBidders(s, x) })),
     news: E.activeEvents(s).map(e => e.text),
     rules: { jackpotTax: s.settings.jackpotTax, breakingNews: s.settings.breakingNews, goSalary: E.goSalary(s) },
     recentLedger: s.ledger.slice(-25).map(e => `r${e.round} ${e.text}`)
   };
 }
 
-/** Ask the AI clerk. Returns { reply, actions, question, ruling, model }. */
-export async function askClerk(state, text) {
+/**
+ * Ask the AI clerk. language: how to write the reply, for a table that speaks Hindi (from
+ * replyInstruction in language.js); English otherwise. Returns { reply, actions, question, ruling, model }.
+ */
+export async function askClerk(state, text, { language = "" } = {}) {
   const { data: raw, model } = await chatJson({
     system: CLERK_SYSTEM,
-    user: `GAME STATE:\n${JSON.stringify(clerkContext(state))}\n\nPLAYER SAID:\n${str(text, 4000)}`,
+    user: `GAME STATE:\n${JSON.stringify(clerkContext(state))}\n\nPLAYER SAID:\n${str(text, 4000)}${language ? `\n\nREPLY LANGUAGE: ${language}` : ""}`,
     maxTokens: 1500,
     timeoutMs: 60_000
   });
   // A bare list is a model answering with only the actions.
   const data = Array.isArray(raw) ? { actions: raw } : raw && typeof raw === "object" ? raw : {};
-  const actions = (Array.isArray(data.actions) ? data.actions : []).slice(0, 10).map(normalizeAction).filter(Boolean);
+  // .flat(): a model now and then wraps the list in another list.
+  const actions = (Array.isArray(data.actions) ? data.actions.flat() : []).slice(0, 10).map(normalizeAction).filter(Boolean);
   const ruling = data.ruling && typeof data.ruling === "object" && data.ruling.verdict ? {
     verdict: str(data.ruling.verdict, 200), summary: str(data.ruling.summary, 2000),
     orders: (Array.isArray(data.ruling.orders) ? data.ruling.orders : []).map(o => str(o, 300)).slice(0, 6),
@@ -296,8 +396,12 @@ export async function writeCondition(state, filing) {
   return { text, mechanic: house.mechanic, source: model };
 }
 
-const NEWS_SYSTEM = `You write the "Boardroom Bulletin" for a Monopoly game where each player runs a listed company. For each stock move below, write one punchy, funny business-news headline (max 90 characters) that invents a plausible silly reason for the move. Mention the ticker. Keep it light; no real companies or people.
-Return JSON: {"headlines":[{"companyId":"P1","text":"..."}]}`;
+const NEWS_SYSTEM = `You run the market desk of the "Boardroom Bulletin" for a Monopoly game where each player runs a listed company. Each round the exchange closes and moves every stock by a formula: it pulls the price toward a fair value (book value times a multiple from rent income, debt, cash, colour sets, a CEO in Jail), adds a little momentum and some noise. You get each close, the formula's fair value and drivers, and what happened at the table this round.
+For each company give:
+- score: the analysts' read from -1 (sell) to 1 (buy) on what the formula may have missed: a fresh deal, a rival closing in on a colour set, a big rent stream starting, a desperate loan, a CEO going to Jail, a run of bad luck. Most reads sit between -0.4 and 0.4; give 0 when there is nothing to add. Base it on the numbers and events given, not on the ticker.
+- reason: the read's reason in at most 12 plain words, e.g. "two hotels just went up on Boardwalk".
+- headline: one punchy, funny business-news headline (max 90 characters) about the move that mentions the ticker and, when there is one, the real reason. Keep it light; no real companies or people.
+Return JSON: {"companies":[{"companyId":"P1","score":0.2,"reason":"...","headline":"..."}]}`;
 
 const NEWS_TEMPLATES = {
   up: ["{T} rallies {C}% after the CEO is seen confidently pointing at a whiteboard", "{T} up {C}%: analysts upgrade it to 'probably fine'", "{T} climbs {C}% on rumours of a very good snack budget", "Investors pile into {T} (+{C}%) after it finds a coupon for houses"],
@@ -306,23 +410,72 @@ const NEWS_TEMPLATES = {
   shock: ["BREAKING: {T} swings {C}% on a leaked memo titled 'Totally Normal Plans'", "Chaos at {T}! Shares move {C}% after the board votes by coin toss"]
 };
 
-/** House-written headlines for when no key is set (or the AI call fails). */
+/**
+ * House-written headlines for when no key is set (or the AI call fails). A move with a reason that points
+ * the same way (cash running low on a fall, rent income on a rise) says so; the rest get a joke.
+ */
 export function localHeadlines(moves, rng = Math.random) {
   return moves.map(m => {
     const bucket = m.shock ? "shock" : m.change > 0.5 ? "up" : m.change < -0.5 ? "down" : "flat";
+    const pct = Math.abs(Math.round(m.change));
+    const reason = bucket === "up" || bucket === "down" ? (m.why || []).find(w => typeof w === "object" && Math.sign(w.effect) === (bucket === "up" ? 1 : -1))?.label : null;
+    if (reason) return { companyId: m.companyId, text: `${m.ticker} ${bucket === "up" ? "climbs" : "falls"} ${pct}%: ${reason}` };
     const pool = NEWS_TEMPLATES[bucket];
-    const text = pool[Math.floor(rng() * pool.length)].replace("{T}", m.ticker).replace("{C}", Math.abs(Math.round(m.change)));
+    const text = pool[Math.floor(rng() * pool.length)].replace("{T}", m.ticker).replace("{C}", pct);
     return { companyId: m.companyId, text };
   });
 }
 
-export async function writeHeadlines(state, moves) {
+const RECENT_KINDS = new Set(["antitrust", "bankrupt", "breaking", "buildings", "card", "card_drawn", "deal_signal", "delinquent", "divestiture", "jackpot", "jail",
+  "levy", "loan", "loan_repaid", "merger", "purchase", "rent", "settled", "shares", "tariff", "tax_square", "transfer"]);
+
+/** What the market desk sees: each close with the formula's fair value and drivers, and the round's events. */
+export function marketDeskBrief(state, moves) {
+  // The round just played: the entries between the last two closes.
+  const closes = [];
+  state.ledger.forEach((e, i) => { if (e.type === "market") closes.push(i); });
+  const end = closes.length ? closes[closes.length - 1] : state.ledger.length;
+  const start = closes.length > 1 ? closes[closes.length - 2] + 1 : 0;
+  const recent = state.ledger.slice(start, end).filter(e => RECENT_KINDS.has(e.type)).slice(-25).map(e => e.text);
+  return {
+    round: state.round,
+    companies: moves.map(m => {
+      const v = E.marketView(state, m.companyId);
+      return {
+        companyId: m.companyId, ticker: m.ticker, owner: who(state, m.companyId), from: m.from, to: m.to, changePct: m.change, shock: m.shock,
+        fair: v?.fair ?? m.fair, book: v?.book, drivers: (m.why || []).map(w => (typeof w === "object" ? `${w.label} (${w.effect >= 0 ? "+" : ""}${Math.round(w.effect * 100)}%)` : String(w))),
+        cash: v?.cash, debts: v?.debts, revenueLast3Rounds: v?.revenue, colourSets: v?.sets, sharesOnExchange: v?.exchange
+      };
+    }),
+    thisRound: recent
+  };
+}
+
+/**
+ * One writer call per close: the analysts' read (a score from -1 to 1 and a reason, which marketReaction
+ * turns into at most a 5% move) and a headline for each company. Tickers are accepted for ids.
+ */
+export async function readMarket(state, moves) {
   const { data } = await chatJson({
     system: NEWS_SYSTEM,
-    user: JSON.stringify(moves.map(m => ({ companyId: m.companyId, ticker: m.ticker, owner: who(state, m.companyId), from: m.from, to: m.to, changePct: m.change, shock: m.shock }))),
-    maxTokens: 500, timeoutMs: 30_000, temperature: 1, model: WRITER_MODEL, purpose: "writer"
+    user: JSON.stringify(marketDeskBrief(state, moves)),
+    maxTokens: 900, timeoutMs: 30_000, temperature: 1, model: WRITER_MODEL, purpose: "writer"
   });
-  const items = (Array.isArray(data.headlines) ? data.headlines : []).map(h => ({ companyId: str(h.companyId, 10), text: str(h.text, 140) })).filter(h => h.text);
-  if (!items.length) throw new Error("No headlines.");
-  return items;
+  const idOf = raw => {
+    const id = str(raw, 10);
+    return state.stocks[id] ? id : Object.keys(state.stocks).find(key => state.stocks[key].ticker === id.toUpperCase()) || id;
+  };
+  const rows = Array.isArray(data.companies) ? data.companies : Array.isArray(data.headlines) ? data.headlines : [];
+  const known = rows.map(r => ({ ...r, companyId: idOf(r?.companyId ?? r?.ticker) })).filter(r => moves.some(m => m.companyId === r.companyId));
+  const headlines = known.map(r => ({ companyId: r.companyId, text: str(r.headline ?? r.text, 140) })).filter(h => h.text);
+  const readings = known.filter(r => Number.isFinite(Number(r.score))).map(r => ({ companyId: r.companyId, score: Math.max(-1, Math.min(1, Number(r.score))), reason: str(r.reason, 120) }));
+  if (!headlines.length && !readings.length) throw new Error("No market read.");
+  return { headlines, readings };
+}
+
+/** Headlines only (older callers). */
+export async function writeHeadlines(state, moves) {
+  const { headlines } = await readMarket(state, moves);
+  if (!headlines.length) throw new Error("No headlines.");
+  return headlines;
 }

@@ -10,8 +10,10 @@
  */
 import * as C from "./clerk.js";
 import { DEED } from "./board.js";
+import * as L from "./language.js";
 
-const WAKE = /^\s*(?:(?:hey|ok|okay|hi|so)[\s,]+)?(?:clerk|clark|klerk|clerks|clerk's)\b[\s,.:;!?-]*(.*)$/i;
+// "Clerk, …" in English or Hindi ("arre clerk", "क्लर्क", "clerk ji": the honorific belongs to the wake word).
+const WAKE = /^\s*(?:(?:hey|ok|okay|hi|so|arre|arey|suno|हे|अरे|ओके|सुनो)[\s,]+)?(?:clerk's|clerks|clerk|clark|klerk|klark|क्लर्क|क्लार्क)(?:[\s,]*(ji|jee|sahab|saab|sahib|जी|साहब))?(?![\p{L}\p{M}\p{N}])[\s,.:;!?।-]*(.*)$/iu;
 const APPLY = /^(?:please\s+)?(?:apply(?: (?:it|that))?|confirm|do it|yes|yep|yeah|go ahead|approved?|make it so)\b/i;
 const DISMISS = /^(?:cancel|dismiss|no|nope|never ?mind|ignore (?:that|it)|scratch that)\b/i;
 const UNDO = /^(?:undo(?: that)?|take (?:that|it) back|reverse that)\b/i;
@@ -20,9 +22,19 @@ const PLACES = /\b(?:mediterranean|baltic|reading|oriental|vermont|connecticut|c
 /** What the monitor may propose. Deals, contracts and new players need the clerk. */
 export const MONITOR_ACTIONS = new Set(["transfer", "buy", "pay_rent", "move_to", "go_to_jail", "collect_pot", "mortgage", "unmortgage", "build", "sell_building", "pass_go", "roll", "end_turn", "take_loan", "repay_loan", "buy_shares", "note"]);
 const MIN_CONFIDENCE = 0.6;
+/**
+ * A yes, no or undo, in English or in Hindi (in either script). In Hindi only a short answer counts
+ * ("haan, kar do", not a sentence), and never one that starts with a player's name (Han, Mat, Na).
+ */
+const said = (english, hindi, text, names = []) => {
+  if (english.test(text)) return true;
+  const words = L.toLatin(text).toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim().split(" ");
+  return words.length <= 4 && !names.includes(words[0]) && hindi.test(words.join(" "));
+};
 const REPEAT_MS = 90_000;
 
 export const MONITOR_SYSTEM = `You listen to table talk during a house-rules Monopoly game ("Boardroom Chaos") in which an app is the bank. Find game events that people state as done or agreed ("Sam pays Alex 200", "I'll buy it", "you're on my railroad, that's 50") and turn each into app actions. Skip jokes, questions, hypotheticals, haggling that is not agreed, and anything the recent ledger already shows.
+Talk may be English, Hindi or both in one sentence (Hinglish), in Latin letters or Devanagari, with names spelled as they sound (सैम is Sam): understand it all alike. Hindi amounts: do sau 200, dhai sau 250, dedh sau 150, saade teen sau 350, hazaar 1000. "Sam ne Alex ko 200 diye" is Sam paying Alex 200; "Priya ne Boardwalk khareeda" is Priya buying it. Write summaries in English.
 Use only ids from the context (players P1…, property ids, square indexes 0-39). Resolve "I", "you" and "it" from the speaker and the current turn (usually the square just landed on). If an amount or a person is unclear, skip the event.
 Each action is one flat JSON object whose "type" names it, e.g. {"type":"transfer","from":"P3","to":"P4","amount":150,"memo":"Debt"}. Types and fields: transfer {from,to,amount,memo} (from/to may be "BANK" or "POT") · buy {player,property,price?} · pay_rent {player,property} · move_to {player,square} · go_to_jail {player} · collect_pot {player} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · pass_go {player} · roll {d1,d2} · end_turn {} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on another company's new shares at the market price; company is its player id) · note {text}
 Return JSON: {"events":[{"summary":"one short sentence that uses names, not he or she","actions":[...],"confidence":0.0,"quote":"the words you relied on"}]}, with an empty list when nothing happened.`;
@@ -40,12 +52,12 @@ export function monitorContext(s) {
   };
 }
 
-/** Is a line worth a model call? Game words, a place, or a player and a number. */
+/** Is a line worth a model call? Game words or a place (in English or Hindi), or a player and a number. */
 export function worthAsking(text, state) {
-  if (GAME_WORDS.test(text) || PLACES.test(text)) return true;
-  const names = state.players.filter(p => !p.out).map(p => p.name.toLowerCase());
-  const lower = text.toLowerCase();
-  return /\d/.test(text) && names.some(name => lower.includes(name));
+  const names = state.players.filter(p => !p.out).map(p => p.name);
+  const latin = L.hindiNumbers(L.latinize(text, names).toLowerCase().replace(/\s+/g, " ").trim());
+  if (GAME_WORDS.test(latin) || PLACES.test(latin) || L.HINDI_GAME_WORDS.test(latin)) return true;
+  return /\d/.test(latin) && names.some(name => latin.includes(name.toLowerCase()));
 }
 
 /**
@@ -88,7 +100,7 @@ export function createMonitor(deps) {
       const { data, model: used } = await chatJson({ system: MONITOR_SYSTEM, user: JSON.stringify({ game: monitorContext(state), talk }), maxTokens: 700, timeoutMs: 30_000, model: model(), temperature: 0, purpose: "monitor" });
       for (const event of (Array.isArray(data?.events) ? data.events : []).slice(0, 4)) {
         const confidence = Math.max(0, Math.min(1, Number(event?.confidence) || 0));
-        const actions = (Array.isArray(event?.actions) ? event.actions : []).slice(0, 6).map(C.normalizeAction).filter(a => a && MONITOR_ACTIONS.has(a.type));
+        const actions = (Array.isArray(event?.actions) ? event.actions.flat() : []).slice(0, 6).map(C.normalizeAction).filter(a => a && MONITOR_ACTIONS.has(a.type));
         if (confidence < MIN_CONFIDENCE || !actions.length || !fresh(actions)) continue;
         onProposal({ actions, text: String(event.quote || "").trim().slice(0, 200), summary: String(event.summary || "").trim().slice(0, 200), speaker: null, source: used, confidence });
       }
@@ -109,18 +121,22 @@ export function createMonitor(deps) {
     if (transcript.length > 40) transcript.shift();
 
     const wake = WAKE.exec(text);
+    // Players' first names, in lower case: "Han pays Sam 20" is not "haan" (yes).
+    const names = (getState()?.players || []).filter(p => !p.out).map(p => p.name.toLowerCase().split(" ")[0]);
+    // What follows the wake word. "Clerk ji" is polite, unless a player is called Ji: then it is "clerk, Ji …".
+    const after = wake ? (wake[1] && names.includes(wake[1].toLowerCase()) ? `${wake[1]} ${wake[2]}` : wake[2]) : "";
     // Right after the clerk asked "shall I apply it?", a plain yes or no answers it.
     if (!wake && now() < answerUntil) {
-      if (APPLY.test(text)) { answerUntil = 0; onCommand("apply", line); return "apply"; }
-      if (DISMISS.test(text)) { answerUntil = 0; onCommand("dismiss", line); return "dismiss"; }
+      if (said(APPLY, L.HINDI_YES, text, names)) { answerUntil = 0; onCommand("apply", line); return "apply"; }
+      if (said(DISMISS, L.HINDI_NO, text, names)) { answerUntil = 0; onCommand("dismiss", line); return "dismiss"; }
     }
     if (wake || now() < armedUntil) {
-      const rest = (wake ? wake[1] : text).trim();
+      const rest = (wake ? after : text).trim();
       armedUntil = 0;
       if (wake && !rest) { armedUntil = now() + 8000; onCommand("armed", line); return "armed"; }
-      if (APPLY.test(rest)) { onCommand("apply", line); return "apply"; }
-      if (DISMISS.test(rest)) { onCommand("dismiss", line); return "dismiss"; }
-      if (UNDO.test(rest)) { onCommand("undo", line); return "undo"; }
+      if (said(APPLY, L.HINDI_YES, rest, names)) { onCommand("apply", line); return "apply"; }
+      if (said(DISMISS, L.HINDI_NO, rest, names)) { onCommand("dismiss", line); return "dismiss"; }
+      if (said(UNDO, L.HINDI_UNDO, rest, names)) { onCommand("undo", line); return "undo"; }
       onClerk(rest, line);
       return "clerk";
     }

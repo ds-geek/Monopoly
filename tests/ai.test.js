@@ -53,7 +53,7 @@ test("the writer model words the regulator's condition, and a wording without it
   s = E.filePolicy(s, { companyId: "P1", title: "Loyalty", terms: "Shareholders pay half rent." }, () => 0.3);
   const policy = s.filings[0];
   assert.equal(policy.regulator.mechanic, "levy", "the regulator drew the condition at review");
-  const effect = "Sam pays a $75 levy into the Free Parking pot when the policy takes effect.";
+  const effect = "Sam pays a $75 levy to the bank and the Free Parking pot, half each, when the policy takes effect.";
   answer = { text: "Loyalty has a price, Sam: a small fee to the pot.", mechanic: "supermajority" };
   await assert.rejects(C.writeCondition(s, policy), /left out what the condition costs/);
   assert.equal(asked().effect, effect, "the writer is told the exact cost");
@@ -69,7 +69,7 @@ test("the writer model words the regulator's condition, and a wording without it
   s = E.fileTrade(s, { proposerId: "P2", counterpartyId: "P3", gives: { P2: [{ type: "cash", amount: 10 }], P3: [] } }, () => 0.3);
   answer = { text: "Ten dollars each, into the pot: $10 from Alex and Priya alike." };
   assert.equal((await C.writeCondition(s, s.filings[0])).mechanic, "levy");
-  assert.equal(asked().effect, "Each side pays a $10 levy into the Free Parking pot when it settles.");
+  assert.equal(asked().effect, "Each side pays a $10 levy to the bank and the Free Parking pot, half each, when it settles.");
   answer = { ok: true };
   await AI.chatJson({ system: "Be brief.", user: "hi", model: "anthropic/claude-sonnet-5.5" });
   assert.equal(typeof sent.messages[0].content, "object", "Claude gets a cacheable prompt");
@@ -120,7 +120,7 @@ test("conditions and headlines go to the writer model, whatever the clerk uses",
   const [headlines] = sent;
   assert.equal(headlines.model, AI.WRITER_MODEL);
   assert.deepEqual(headlines.reasoning, { effort: "low" }, "this model always thinks a little");
-  assert.equal(headlines.max_tokens, 2000);
+  assert.equal(headlines.max_tokens, 2400, "900 for the market desk, plus room to think");
   assert.equal(headlines.temperature, 1);
   assert.deepEqual(headlines.provider, { require_parameters: true });
   assert.ok(AI.sessionSpend().by.writer, "counted apart from the clerk");

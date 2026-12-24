@@ -4,6 +4,7 @@ import { SQUARES, DEEDS, GROUP_COLORS } from "./board.js";
 import { RULES, RULEBOOK_VERSION } from "./rules.js";
 import { renderBoard, tokenLabels, inkOn } from "./boardview.js";
 import { describeAction } from "./clerk.js";
+import { CARD_BY_ID, DECK_NAMES } from "./cards.js";
 import {
   esc, usd, usd2, sel, chk, plural, icon, btn, dot, who, groupColor, squareName, ownersLine, buildingsBadge,
   sparkline, changeChip, die, statusChip, assetText, empty, safeColor, playerColor
@@ -11,13 +12,15 @@ import {
 
 /* ------------------------------------------------------------------ setup ------------------------------------------------------------------ */
 
-export function setupView(ui, { hasKey }) {
+export function setupView(ui, { hasKey, live = false }) {
   const st = ui.setup;
   const count = st.names.length;
+  const joined = new Set((st.joined || []).map(x => x.toLowerCase()));
   const rows = st.names.map((name, i) => `
     <div class="name-row">
       <span class="dot lg" style="--c:${E.PLAYER_COLORS[i]}"></span>
       <input name="setup-name-${i}" value="${esc(name)}" placeholder="Player ${i + 1}" maxlength="20" autocomplete="off" enterkeyhint="${i < count - 1 ? "next" : "done"}" aria-label="Player ${i + 1} name">
+      ${name.trim() && joined.has(name.trim().toLowerCase()) ? `<span class="chip joined" title="Joined from their own device">${icon("live", "xs")} device</span>` : ""}
       ${count > E.MIN_PLAYERS ? btn(icon("close"), "setup-remove", { index: i }, "icon ghost", ` aria-label="Remove player ${i + 1}"`) : ""}
     </div>`).join("");
   const stepper = `<div class="stepper" role="group" aria-label="Number of players">
@@ -41,14 +44,15 @@ export function setupView(ui, { hasKey }) {
       <div class="card-head"><h2>Players <span class="muted small">${E.MIN_PLAYERS}–${E.MAX_PLAYERS}</span></h2>${stepper}</div>
       <div class="names">${rows}</div>
       ${count < E.MAX_PLAYERS ? btn(`${icon("plus")} Add player`, "setup-add", {}, "ghost wide") : ""}
-      <p class="muted small">Someone arriving late can join mid-game from Settings or the player strip.</p>
+      <p class="muted small">${live ? "Players with the live link can add their own names from their phones or laptops; they get their seats when you start." : `Playing on several devices? Tap ${icon("live", "xs")} at the top to go live and send everyone the link: they add their own names and play from their own screens.`} Someone arriving late can join mid-game from the player strip.</p>
     </div>
     <div class="card">
       <h2>House rules</h2>
       ${`<label class="field"><span class="lbl">Starting cash</span><select name="setup-cash">${[1000, 1500, 2000, 2500].map(v => `<option value="${v}"${sel(v, st.startingCash)}>${usd(v)}</option>`).join("")}</select></label>`}
       <div class="lbl">Regulator</div>
       <div class="radio-cards">${modes}</div>
-      <label class="switch"><input type="checkbox" name="setup-parking"${chk(st.freeParking)}><span></span><span>Free Parking jackpot<small class="muted">taxes, fees and bail feed a pot</small></span></label>
+      <label class="switch"><input type="checkbox" name="setup-parking"${chk(st.freeParking)}><span></span><span>Free Parking jackpot<small class="muted">part of every tax, fee and bail feeds a pot</small></span></label>
+      ${st.freeParking ? `<label class="field"><span class="lbl">Free Parking gets</span><select name="setup-pot-share">${[[0.5, "Half of each tax, fine and fee (the bank keeps the rest)"], [1, "All of it (the pot grows fast)"], [0.25, "A quarter of it"]].map(([v, label]) => `<option value="${v}"${sel(v, st.potShare ?? 0.5)}>${label}</option>`).join("")}</select></label>` : ""}
       <label class="switch"><input type="checkbox" name="setup-jackpot-tax"${chk(st.jackpotTax)}><span></span><span>Jackpot tax<small class="muted">the pot is taxed 10% to 110% by bracket, and not fairly</small></span></label>
       <label class="switch"><input type="checkbox" name="setup-breaking-news"${chk(st.breakingNews)}><span></span><span>Breaking news<small class="muted">random tariffs, rent holidays, stimulus checks and audits</small></span></label>
     </div>
@@ -80,7 +84,8 @@ function playerStrip(s) {
   }).join("")}${join}</div>`;
 }
 
-function diceBlock(s, ui) {
+/** The dice: rolled by the app, or a real roll entered. remote: on a player's own device; roll: may it use the app's dice. */
+export function diceBlock(s, ui, { remote = false, roll = true } = {}) {
   const t = s.turn, p = E.currentPlayer(s);
   const shown = t.dice ? `<div class="dice-shown${ui.rollFx ? " roll" : ""}">${die(t.dice[0])}${die(t.dice[1])}<span class="dice-total">${t.dice[0] + t.dice[1]}${t.dice[0] === t.dice[1] ? '<small>doubles</small>' : ""}</span></div>` : "";
   if (!t.canRoll) return shown;
@@ -97,6 +102,13 @@ function diceBlock(s, ui) {
       ${[0, 1].map(k => `<div class="pick">${[1, 2, 3, 4, 5, 6].map(n => `<button type="button" class="pickdie${ui.realDice[k] === n ? " on" : ""}" data-act="pick-die" data-die="${k}" data-n="${n}" aria-label="Die ${k + 1}: ${n}">${die(n, "sm")}</button>`).join("")}</div>`).join("")}
       ${btn(realReady ? `Move ${ui.realDice[0] + ui.realDice[1]} squares` : "Pick both dice", "roll-real", {}, "primary wide", realReady ? "" : " disabled")}
     </div>` : "";
+  if (remote && !roll) {
+    const picker = waiting ? "" : `<div class="real-dice">
+      ${[0, 1].map(k => `<div class="pick">${[1, 2, 3, 4, 5, 6].map(n => `<button type="button" class="pickdie${ui.realDice?.[k] === n ? " on" : ""}" data-act="pick-die" data-die="${k}" data-n="${n}" aria-label="Die ${k + 1}: ${n}">${die(n, "sm")}</button>`).join("")}</div>`).join("")}
+      ${btn(realReady ? `Move ${ui.realDice[0] + ui.realDice[1]} squares` : "Pick both dice", "roll-real", {}, "primary wide", realReady ? "" : " disabled")}
+    </div>`;
+    return `${shown}${again}${jail}<p class="muted small">The host keeps the app's dice: roll your own and enter them.</p>${picker}`;
+  }
   return `${shown}${again}${jail}
     <div class="row roll-row">
       ${btn(`${icon("dice")} ${t.rolled ? "Roll again" : "Roll dice"}`, "roll", {}, "primary xl grow", waiting ? ' disabled title="Settle this square first"' : "")}
@@ -110,6 +122,18 @@ function rentPreview(s, p, propertyId) {
 }
 
 function cardHelper(s, ui, landing) {
+  const deckName = DECK_NAMES[landing.deck];
+  const left = s.decks ? s.decks[landing.deck].order.length - s.decks[landing.deck].next : 0;
+  const physical = ui.cardMode === "physical";
+  return `
+    <div class="card-draw">
+      ${btn(`${icon("card")} Draw a ${esc(deckName)} card`, "draw-card", {}, "primary xl wide")}
+      <p class="muted small center">From the app's shuffled deck: ${plural(left, "card")} left before it's reshuffled.</p>
+    </div>
+    <details class="physical"${physical ? " open" : ""}><summary data-act="card-mode">We drew a physical card instead</summary>${physicalCard(s, ui, landing)}</details>`;
+}
+
+function physicalCard(s, ui, landing) {
   const amt = ui.cardAmount || "";
   const amounts = [10, 15, 20, 25, 50, 100, 150, 200];
   const targets = SQUARES.filter(sq => ["go", "street", "railroad", "utility", "jail"].includes(sq.kind) && (sq.kind !== "street" || ["illinois", "st-charles", "boardwalk"].includes(sq.id)) || sq.id === "reading-railroad");
@@ -136,7 +160,16 @@ function cardHelper(s, ui, landing) {
     </div>`;
 }
 
-function landingCard(s, ui) {
+/** The card drawn this turn, face up: it may have moved the token on to a new square. */
+export function drawnCard(s) {
+  const card = CARD_BY_ID[s.turn?.lastCard?.id];
+  if (!card) return "";
+  return `<div class="drawn-card ${card.deck}"><small>${esc(DECK_NAMES[card.deck])}</small><p>${esc(card.text)}</p></div>`;
+}
+
+/** The square the current player landed on, and what settles it. remote: on the player's own device, where the bank's
+ * auction and waivers stay with the host. */
+export function landingCard(s, ui, { remote = false } = {}) {
   const t = s.turn, l = t.landing, p = E.currentPlayer(s);
   if (!l) return t.canRoll ? "" : `<div class="landing quiet"><p class="muted">${esc(p.name)} is on ${esc(squareName(p.position))}.</p></div>`;
   const sq = SQUARES[l.square];
@@ -147,7 +180,7 @@ function landingCard(s, ui) {
     case "buy": {
       const d = E.prop(s, l.propertyId);
       body = l.done ? done : `
-        <div class="row">${btn(`Buy for ${usd(d.price)}`, "buy-landing", {}, "primary grow")}${btn("Auction", "open-sheet", { sheet: "auction", id: d.id })}</div>
+        <div class="row">${btn(`Buy for ${usd(d.price)}`, "buy-landing", {}, "primary grow")}${remote ? "" : btn("Auction", "open-sheet", { sheet: "auction", id: d.id })}</div>
         <div class="row">${btn("Details", "open-sheet", { sheet: "property", id: d.id }, "ghost")}${btn("Pass", "waive", { reason: "passed" }, "ghost")}</div>`;
       return `<div class="landing">${head(d.name, `Unowned · ${usd(d.price)}`, groupColor(d.group))}${body}</div>`;
     }
@@ -158,14 +191,14 @@ function landingCard(s, ui) {
       const tariff = E.activeEvents(s).find(e => e.kind === "tariff" && e.group === d.group);
       body = l.done ? done : `
         <p>Owned by ${ownersLine(s, d)}${q ? ` · <b>${usd(q.total)}</b> <span class="muted">(${esc(q.note)}${q.halved ? ", antitrust half rent" : ""})</span>` : ""}</p>
-        <div class="row">${btn(q ? (q.total ? `Pay ${usd(q.total)} rent` : "No rent due: record it") : "Pay rent", "pay-rent", {}, "primary grow")}${btn("Waive", "waive", { reason: "rent waived" }, "ghost")}</div>
+        <div class="row">${btn(q ? (q.total ? `Pay ${usd(q.total)} rent` : "No rent due: record it") : "Pay rent", "pay-rent", {}, "primary grow")}${remote ? "" : btn("Waive", "waive", { reason: "rent waived" }, "ghost")}</div>
         ${q?.total && tariff ? `<p class="note warn">${esc(tariff.title)}: the owner then pays the bank ${usd(q.total * tariff.factor)}.</p>` : ""}
         ${passes.map(pass => `<div class="row">${btn(`${icon("card")} Use ${esc(who(s, pass.grantorId))}'s rent-free pass`, "pay-rent", { pass: pass.id }, "grow")}</div>`).join("")}`;
       return `<div class="landing">${head(d.name, "", groupColor(d.group))}${body}</div>`;
     }
     case "tax":
-      body = l.done ? done : `<div class="row">${btn(`Pay ${usd(l.amount)}`, "pay-tax", {}, "primary grow")}${btn("Waive", "waive", { reason: "tax waived" }, "ghost")}</div>
-        <p class="muted small">Goes to ${s.settings.freeParking ? "the Free Parking pot" : "the bank"}.</p>`;
+      body = l.done ? done : `<div class="row">${btn(`Pay ${usd(l.amount)}`, "pay-tax", {}, "primary grow")}${remote ? "" : btn("Waive", "waive", { reason: "tax waived" }, "ghost")}</div>
+        <p class="muted small">Goes ${esc(E.feeTo(s))}.</p>`;
       return `<div class="landing">${head(sq.name, usd(l.amount))}${body}</div>`;
     case "parking": {
       const taxed = s.settings.jackpotTax && s.pot > 0 ? E.jackpotTax(s.pot) : null;
@@ -196,6 +229,11 @@ export function attentionItems(s) {
   }
   for (const r of s.reviews.filter(r => r.status === "auction_due")) {
     items.push(`<div class="todo warn"><div>Antitrust: <b>${esc(who(s, r.companyId))}</b> must auction one unimproved property.</div>${btn("Run auction", "open-sheet", { sheet: "divest", id: r.id }, "sm")}</div>`);
+  }
+  for (const a of E.openAuctions(s)) {
+    const d = E.prop(s, a.propertyId), top = a.mode === "public" ? E.highBid(a) : null;
+    const state = a.mode === "public" ? (top ? `high bid ${usd(top.amount)} (${esc(who(s, top.playerId))})` : "no bids yet") : plural(E.rankedBids(a).length, "sealed bid");
+    items.push(`<div class="todo"><div>${icon("gavel", "xs")} ${esc(d.name)}: ${esc(who(s, a.sellerId))}'s ${E.AUCTION_NAMES[a.mode]} · ${state}</div>${btn("Bid", "goto", { tab: "deals", focus: a.id }, "sm ghost")}</div>`);
   }
   for (const f of s.filings.filter(E.isOpenFiling)) {
     let text = "";
@@ -242,6 +280,7 @@ export function playView(s, ui) {
   <section class="turn card" style="--c:${safeColor(p.color)}">
     <div class="turn-head"><span class="turn-badge">Round ${s.round}</span><h2>${esc(p.name)}'s turn</h2><span class="muted">on ${esc(squareName(p.position))}</span></div>
     ${diceBlock(s, ui)}
+    ${drawnCard(s)}
     ${landingCard(s, ui)}
   </section>
   ${todo.length ? `<section class="card"><h3>Needs attention</h3>${todo.join("")}</section>` : ""}
@@ -312,7 +351,45 @@ export function filingCard(s, f, { focus = false } = {}) {
   </article>`;
 }
 
+/**
+ * An auction on the Deals tab: public ones show the bid to beat and take raises; silent ones show who has
+ * bid but never how much, and take sealed bids in a private sheet.
+ */
+export function auctionCard(s, a, ui, { me = null, watch = false } = {}) {
+  const d = E.prop(s, a.propertyId);
+  const fee = Math.round(E.AUCTION_FEES[a.mode] * 100);
+  const ranked = E.rankedBids(a);
+  const top = ranked[0];
+  const seller = who(s, a.sellerId);
+  const share = a.pct < 100 ? `${a.pct}% of ` : "";
+  if (a.status !== "open") {
+    const line = a.status === "sold" ? `sold to ${esc(who(s, a.winnerId))} for ${usd(a.price)} (bank fee ${usd(a.fee)})` : a.status === "unsold" ? "no sale" : esc(a.note || a.status);
+    return `<div class="auction closed"><span class="band" style="--g:${groupColor(d.group)}"></span><div>${esc(share)}${esc(d.name)} · ${esc(seller)}'s ${E.AUCTION_NAMES[a.mode]}: ${line}</div></div>`;
+  }
+  const bidders = watch ? [] : E.activePlayers(s).filter(p => p.id !== a.sellerId && (!me || p.id === me));
+  const draft = ui.bids?.[a.id] || {};
+  const bidder = bidders.some(p => p.id === draft.bidder) ? draft.bidder : (bidders.find(p => p.id === s.turn.playerId) || bidders[0])?.id;
+  const min = Math.max(a.reserve, 1, a.mode === "public" && top ? top.amount + 1 : 1);
+  const steps = a.mode === "public" ? [top ? top.amount + 10 : Math.max(min, Math.round(d.price / 2)), top ? top.amount + 50 : d.price, top ? top.amount + 100 : Math.round(d.price * 1.5)] : [];
+  const controls = !bidders.length ? "" : a.mode === "public" ? `
+      <div class="row">${me ? "" : `<select name="bidder-${a.id}" class="grow" aria-label="Bidder">${bidders.map(p => `<option value="${p.id}"${sel(p.id, bidder)}>${esc(p.name)}</option>`).join("")}</select>`}<input name="bid-amount-${a.id}" inputmode="numeric" class="w6${me ? " grow" : ""}" placeholder="${usd(min)}" value="${esc(draft.amount ?? "")}" aria-label="Bid">${btn("Bid", "bid", { id: a.id }, "primary")}</div>
+      <div class="chips">${steps.map(v => `<button type="button" class="chip-btn" data-act="bid-step" data-id="${a.id}" data-amount="${v}">${usd(v)}</button>`).join("")}</div>`
+    : `<div class="row">${btn(`${icon("lock", "xs")} ${me && ranked.some(b => b.playerId === me) ? "Change my sealed bid" : "Place a sealed bid"}`, "open-sheet", { sheet: "bid", id: a.id, ...(me ? { bidder: me } : {}) }, "primary grow")}</div>`;
+  const status = a.mode === "public"
+    ? (top ? `<p>Bid to beat: <b>${usd(top.amount)}</b> by ${esc(who(s, top.playerId))} <span class="muted">· ${plural(a.bids.length, "bid")}</span></p>` : `<p class="muted">No bids yet${a.reserve ? ` · reserve ${usd(a.reserve)}` : ""}.</p>`)
+    : `<p>${ranked.length ? `Sealed bids from ${E.sealedBidders(s, a).map(id => esc(who(s, id))).join(", ")}` : "No sealed bids yet"}${a.reserve ? ` <span class="muted">· reserve ${usd(a.reserve)}</span>` : ""}. Amounts stay hidden until the close.</p>`;
+  const owner = !watch && (!me || me === a.sellerId);
+  return `<section class="card auction${ui.focus === a.id ? " focus" : ""}" id="auction-${a.id}" style="--g:${groupColor(d.group)}">
+    <div class="auction-head"><span class="band"></span><div><small>${esc(seller)}'s ${E.AUCTION_NAMES[a.mode]} · the bank keeps ${fee}%</small><b>${esc(share)}${esc(d.name)}</b></div>${btn("Deed", "open-sheet", { sheet: "property", id: d.id }, "sm ghost")}</div>
+    ${status}
+    ${controls}
+    ${owner ? `<div class="row">${btn(`${icon("gavel", "xs")} Close: sell to the best bid`, "close-auction", { id: a.id }, "grow")}${a.bids.length ? "" : btn("Call off", "cancel-auction", { id: a.id }, "ghost")}</div>` : ""}
+  </section>`;
+}
+
 export function dealsView(s, ui) {
+  const auctions = E.openAuctions(s);
+  const pastAuctions = (s.auctions || []).filter(a => a.status !== "open").slice(0, 6);
   const open = s.filings.filter(E.isOpenFiling);
   const live = s.filings.filter(f => f.status === "active");
   const closed = s.filings.filter(f => !E.isOpenFiling(f) && !live.includes(f));
@@ -320,9 +397,10 @@ export function dealsView(s, ui) {
   return `
   <div class="view-head"><h2>Deals</h2>${btn(`${icon("plus")} New`, "open-sheet", { sheet: "filing" }, "primary")}</div>
   <p class="muted small">Every trade, contract, company policy and merger is a filing: ${usd(s.settings.legalFee)} legal fee${s.settings.mergerFee ? ` (+${usd(s.settings.mergerFee)} for mergers)` : ""}; regulator ${esc(mode.label)} — ${esc(mode.odds)}. Signed filings settle ${plural(s.settings.lagRounds, "round")} later, automatically.</p>
-  ${open.length ? open.map(f => filingCard(s, f, { focus: ui.focus === f.id })).join("") : empty("No open filings. Tap <b>New</b> to propose a trade, write a contract, set a company policy or launch a merger.", "deals")}
+  ${auctions.length ? `<h3 class="sec">${icon("gavel", "xs")} Auctions</h3>${auctions.map(a => auctionCard(s, a, ui)).join("")}` : ""}
+  ${open.length ? open.map(f => filingCard(s, f, { focus: ui.focus === f.id })).join("") : empty("No open filings. Tap <b>New</b> to propose a trade, write a contract, set a company policy or launch a merger. To sell a deed to the highest bidder, open it and tap <b>Sell at auction</b>.", "deals")}
   ${live.length ? `<h3 class="sec">In force</h3>${live.map(f => filingCard(s, f)).join("")}` : ""}
-  ${closed.length ? `<details class="history"${ui.dealsHistory ? " open" : ""}><summary data-act="toggle-history">History (${closed.length})</summary>${closed.map(f => filingCard(s, f)).join("")}</details>` : ""}`;
+  ${closed.length || pastAuctions.length ? `<details class="history"${ui.dealsHistory ? " open" : ""}><summary data-act="toggle-history">History (${closed.length + pastAuctions.length})</summary>${pastAuctions.map(a => auctionCard(s, a, ui)).join("")}${closed.map(f => filingCard(s, f)).join("")}</details>` : ""}`;
 }
 
 /* ------------------------------------------------------------------ market ------------------------------------------------------------------ */
@@ -334,14 +412,15 @@ export function marketView(s) {
   const maxWorth = Math.max(1, ...standings.map(r => Math.abs(r.total)));
   return `
   <div class="view-head"><h2>Market</h2></div>
-  <p class="muted small">Tap a stock to buy its new shares at the market price, or to trade shares with a holder.</p>
+  <p class="muted small">Tap a stock to buy or sell at market, see why it trades where it does, or deal with a holder. Prices move with every trade and close each round toward fair value.</p>
   <section class="stocks">${stocks.map(([id, st]) => {
     const owner = s.players.find(p => p.id === id);
     const book = st.status === "listed" ? E.bookValue(s, id) : 0;
     return `<button type="button" class="stock card${st.status !== "listed" ? " delisted" : ""}" data-act="open-sheet" data-sheet="stock" data-id="${esc(id)}" style="--c:${safeColor(owner.color)}">
       <div class="stock-top"><span class="tick" style="--c:${safeColor(owner.color)}">${esc(st.ticker)}</span><span class="muted">${esc(owner.name)}</span></div>
       ${st.status === "listed" ? `<div class="stock-mid"><b class="price">${usd2(st.price)}</b>${changeChip(st.change)}</div>${sparkline(st.history)}
-      <div class="muted small">book ${usd2(book)} · ${st.outstanding} sh</div>` : `<div class="muted">Delisted</div>`}
+      <div class="muted small">fair ${usd2(E.marketView(s, id)?.fair ?? book)} · ${st.outstanding} sh${E.exchangeShares(st) ? ` · ${E.exchangeShares(st)} for sale` : ""}</div>
+      ${st.why?.length ? `<div class="why-chip ${st.why[0].effect >= 0 ? "up" : "down"}">${esc(st.why[0].label)}</div>` : ""}` : `<div class="muted">Delisted</div>`}
     </button>`;
   }).join("")}</section>
   <section class="card bank">
@@ -451,6 +530,22 @@ export function heardCards(s, heard) {
       <ul>${h.actions.map(a => `<li>${esc(describeAction(s, a))}</li>`).join("")}</ul>
       <div class="row">${btn(`${icon("check")} Apply`, "heard-apply", { id: h.id }, "primary sm grow")}${btn("Dismiss", "heard-dismiss", { id: h.id }, "ghost sm")}</div>
     </div>`).join("");
+}
+
+/** Requests from players' own devices: a device asking into a seat, and moves held for the host (R-30). */
+export function remoteCards(s, remote) {
+  if (!s || s.ended || !remote) return "";
+  const claims = remote.claims.map(c => `<div class="heard-item remote" role="group" aria-label="A device asks to join">
+      <div class="heard-head">${icon("user", "xs")}<b>${esc(c.name)}'s device asks to play ${esc(who(s, c.seat))}</b></div>
+      <p class="muted small">Let it in only if that's really ${esc(who(s, c.seat))}: they can then make ${esc(who(s, c.seat))}'s moves from it.</p>
+      <div class="row">${btn(`${icon("check")} Let in`, "remote-allow", { id: c.id }, "primary sm grow")}${btn("Refuse", "remote-deny", { id: c.id }, "ghost sm")}</div>
+    </div>`);
+  const asks = remote.asks.map(a => `<div class="heard-item remote" role="group" aria-label="A move from a player's device">
+      <div class="heard-head">${icon("live", "xs")}<b>From ${esc(who(s, a.seat))}'s device</b></div>
+      <ul><li>${esc(a.text)}</li></ul>
+      <div class="row">${btn(`${icon("check")} Apply`, "remote-apply", { key: a.key }, "primary sm grow")}${btn("Refuse", "remote-refuse", { key: a.key }, "ghost sm")}</div>
+    </div>`);
+  return [...claims, ...asks].join("");
 }
 
 /** The floating tray: the latest caption and the heard proposals. Hidden while a sheet is open. */

@@ -5,10 +5,12 @@
  */
 import { SQUARES, DEEDS, GROUP_SIZES, BOARD_SIZE, JAIL_INDEX, OWNABLE_KINDS, deed } from "./board.js";
 import { RULEBOOK_VERSION } from "./rules.js";
+import { CARD_DECKS, CARD_BY_ID, DECK_NAMES, shuffleDeck } from "./cards.js";
+import { toLatin } from "./language.js";
 
 export const BANK = "BANK";
 export const POT = "POT";
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 8;
 export const PLAYER_COLORS = Object.freeze(["#ef4444", "#3b82f6", "#22c55e", "#eab308", "#a855f7", "#f97316", "#06b6d4", "#f472b6"]);
@@ -54,10 +56,24 @@ const DEFAULT_SETTINGS = Object.freeze({
   mergerFee: 200,
   dividendRate: 0.2,
   taxInterval: 5,
+  potShare: 0.5,
   jackpotTax: false,
   breakingNews: false
 });
 const STOCK = Object.freeze({ initialShares: 100, authorizedShares: 150, minPrice: 1, maxPrice: 200 });
+/**
+ * The market (R-26, R-27). impact: each share bought lifts the price 0.5%, and selling it back undoes
+ * exactly that. sellFee: the exchange keeps 1% of what it pays. exchangeCap: the exchange holds at most
+ * 30% of a company's shares. At each close the price moves `pull` of the way to fair value, keeps a bit of
+ * the last move (momentum), and gets noise and the odd shock. Deals and the analysts nudge it too.
+ */
+export const MARKET = Object.freeze({
+  impact: 0.005, sellFee: 0.01, exchangeCap: 0.3,
+  pull: 0.35, momentum: 0.15, noise: 0.06, shockChance: 0.05, maxMove: 0.35,
+  analyst: 0.05, dealWeight: 0.3, dealCap: 0.1, dealBand: Object.freeze([0.5, 2]), revenueRounds: 3
+});
+/** How much of each tax, fine and fee goes into the Free Parking pot; the bank keeps the rest. */
+export const POT_SHARES = Object.freeze({ 1: "all", 0.5: "half", 0.25: "a quarter" });
 const BANK_RULES = Object.freeze({ totalCash: 20580, reserve: 1000, minLoan: 50, maxLoan: 500, term: 3, baseRate: 8, sensitivity: 18, minRate: 5, maxRate: 30, maxSpread: 3 });
 const LEDGER_LIMIT = 1500;
 const OPEN_FILING = new Set(["awaiting_condition", "awaiting_signatures", "scheduled", "stalled"]);
@@ -147,7 +163,8 @@ const ownersOf = p => p.owners || [];
 const ownedPct = (p, id) => ownersOf(p).find(o => o.id === id)?.pct || 0;
 const ownedTotal = p => round2(ownersOf(p).reduce((sum, o) => sum + o.pct, 0));
 const signature = p => ownersOf(p).map(o => `${o.id}:${o.pct}`).join("|");
-const soleOwner = (p, id) => ownersOf(p).length === 1 && ownersOf(p)[0].id === id && Math.abs(ownersOf(p)[0].pct - 100) < 0.001;
+/** Owns all of the deed: mortgaging and building charge or pay every owner, so this matters for who may do them alone. */
+export const soleOwner = (p, id) => ownersOf(p).length === 1 && ownersOf(p)[0].id === id && Math.abs(ownersOf(p)[0].pct - 100) < 0.001;
 
 function setOwners(s, id, owners) {
   s.props[id].owners = owners
@@ -167,7 +184,23 @@ const groupHasBuildings = (s, group) => DEEDS.some(d => d.kind === "street" && d
 
 /* ------------------------------------------------------------------ money ------------------------------------------------------------------ */
 
-const feeTarget = s => (s.settings.freeParking ? POT : BANK);
+/** A tax, fine or fee (R-19): with Free Parking on, settings.potShare of it goes into the pot and the rest to the bank. */
+function payFee(s, from, amount) {
+  const value = whole(amount);
+  const toPot = s.settings.freeParking ? Math.floor(value * (s.settings.potShare ?? 1)) : 0;
+  if (toPot) pay(s, from, POT, toPot);
+  if (value > toPot) pay(s, from, BANK, value - toPot);
+  return toPot;
+}
+const potNote = n => (n ? ` (${money(n)} into Free Parking)` : "");
+/** Where fees go, in words: "into the Free Parking pot", "to the bank", or a split. */
+export function feeTo(s, { mid = false } = {}) {
+  if (!s.settings.freeParking) return "to the bank";
+  const share = s.settings.potShare ?? 1;
+  if (share >= 1) return "into the Free Parking pot";
+  const split = share === 0.5 ? "to the bank and the Free Parking pot, half each" : "to the bank, a quarter of it into the Free Parking pot";
+  return mid ? `${split},` : split;
+}
 const cashHolder = (s, id) => getPlayer(s, id);
 
 function debit(s, id, amount) {
@@ -226,7 +259,8 @@ export function allocate(total, weights) {
 
 /** Three characters from the name, keeping its number: "Player 3" lists as PL3, never as another seat's number. */
 function makeTicker(name, index, taken) {
-  const upper = String(name || "").toUpperCase();
+  // A name in Devanagari (राहुल) or with accents (José) is spelled in plain capitals first: RAH, JOS.
+  const upper = toLatin(String(name || "")).normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
   const letters = upper.replace(/[^A-Z]/g, "");
   const digits = (upper.match(/\d+/g) || []).join("").slice(-2);
   const base = (digits ? letters.slice(0, 3 - digits.length) + digits : letters.slice(0, 3)).padEnd(3, "X");
@@ -252,7 +286,8 @@ function listStock(ticker, companyId, price) {
   return {
     ticker, status: "listed", price, prev: price, change: 0,
     authorized: STOCK.authorizedShares, outstanding: STOCK.initialShares,
-    holdings: { [companyId]: STOCK.initialShares }, history: [price]
+    holdings: { [companyId]: STOCK.initialShares }, history: [price],
+    revenue: [0], flow: 0, fair: price, why: []
   };
 }
 
@@ -264,6 +299,7 @@ export function createGame(names, options = {}) {
   if (Number.isFinite(Number(options.startingCash)) && Number(options.startingCash) >= 500) settings.startingCash = Math.min(10000, whole(options.startingCash));
   if (REGULATOR_MODES[options.regulator]) settings.regulator = options.regulator;
   if (typeof options.freeParking === "boolean") settings.freeParking = options.freeParking;
+  if (Object.hasOwn(POT_SHARES, String(Number(options.potShare)))) settings.potShare = Number(options.potShare);
   for (const key of Object.keys(GAME_RULES)) if (typeof options[key] === "boolean") settings[key] = options[key];
 
   const tickers = new Set();
@@ -296,6 +332,8 @@ export function createGame(names, options = {}) {
     rulings: [],
     news: [],
     events: [],
+    decks: freshDecks(options.rng || Math.random),
+    auctions: [],
     ended: null,
     ledger: []
   };
@@ -370,6 +408,8 @@ export function rentQuote(s, visitorId, id, diceTotal = 0, exempt = []) {
 function collectRevenue(s, companyId, amount) {
   const stock = s.stocks[companyId];
   if (!stock || stock.status !== "listed") { credit(s, companyId, amount); return; }
+  if (!Array.isArray(stock.revenue) || !stock.revenue.length) stock.revenue = [0];
+  stock.revenue[stock.revenue.length - 1] += whole(amount);
   const pool = whole(amount * s.settings.dividendRate);
   credit(s, companyId, amount - pool);
   for (const part of allocate(pool, Object.entries(stock.holdings).map(([id, shares]) => ({ id, weight: shares })))) {
@@ -497,11 +537,162 @@ export function recordAuction(state, id, winnerId, price) {
   });
 }
 
+/* ------------------------------------------------------------------ property auctions ------------------------------------------------------------------ */
+
+/** What the bank keeps from the seller when a property sells at auction (R-29). */
+export const AUCTION_FEES = Object.freeze({ public: 0.05, silent: 0.2 });
+export const AUCTION_NAMES = Object.freeze({ public: "public auction", silent: "silent auction" });
+const AUCTION_STATUSES = new Set(["open", "sold", "unsold", "cancelled", "void"]);
+
+/** The open auction for a property, if any: while it runs, the deed can't be traded, mortgaged or built on. */
+export const auctionFor = (s, propertyId) => (s.auctions || []).find(a => a.status === "open" && a.propertyId === propertyId) || null;
+export const openAuctions = s => (s.auctions || []).filter(a => a.status === "open");
+const groupOnAuction = (s, group) => openAuctions(s).some(a => deed(a.propertyId).group === group);
+
+function findAuction(s, auctionId) {
+  const auction = (s.auctions || []).find(a => a.id === auctionId);
+  if (!auction) fail("Auction not found.");
+  if (auction.status !== "open") fail("That auction is closed.");
+  return auction;
+}
+
+/** Each bidder's best bid, highest first; a tie goes to the earlier bid. */
+export function rankedBids(auction) {
+  const best = {};
+  for (const b of auction.bids) if (!best[b.playerId] || b.amount > best[b.playerId].amount) best[b.playerId] = b;
+  return Object.values(best).sort((x, y) => y.amount - x.amount || x.seq - y.seq);
+}
+
+/** Who has a sealed bid in, in seat order: listing them by rank, or by when they last bid, would give the amounts away. */
+export const sealedBidders = (s, auction) => s.players.filter(p => auction.bids.some(b => b.playerId === p.id)).map(p => p.id);
+
+/** The bid to beat at a public auction; silent auctions keep theirs sealed until the close. */
+export const highBid = auction => rankedBids(auction)[0] || null;
+
+function voidAuctions(s, test, note) {
+  for (const a of openAuctions(s)) if (test(a)) { a.status = "void"; a.closedRound = s.round; a.note = note; log(s, "auction_closed", `The auction for ${deed(a.propertyId).name} is off: ${note}.`, { auctionId: a.id }); }
+}
+
+/**
+ * Put a property (or the owner's share of it) up for auction (R-29). Public: open, rising bids, and the bank
+ * keeps 5% of the price. Silent: one sealed bid each, which a bidder may change until the close, and the
+ * bank keeps 20%. Every other active player may bid; the reserve is the lowest price the seller accepts.
+ */
+export function openAuction(state, { sellerId, propertyId, mode = "public", reserve = 0 }) {
+  return act(state, s => {
+    const seller = getPlayer(s, sellerId);
+    if (!isActive(seller)) fail(`${seller.name} is not in the game.`);
+    if (!Object.hasOwn(AUCTION_FEES, String(mode))) fail("Choose a public or a silent auction.");
+    const p = prop(s, propertyId);
+    const pct = ownedPct(p, sellerId);
+    if (!pct) fail(`${seller.name} doesn't own ${p.name}.`);
+    if (p.kind === "street" && groupHasBuildings(s, p.group)) fail(`Sell the buildings on the ${p.group} group before auctioning ${p.name}.`);
+    if (auctionFor(s, p.id)) fail(`${p.name} is already up for auction.`);
+    const promised = s.filings.find(f => isOpenFiling(f) && Object.values(f.gives || {}).flat().some(a => a.type === "property" && a.propertyId === p.id));
+    if (promised) fail(`${p.name} is named in the open deal “${promised.title}”. Settle or withdraw it first.`);
+    const floor = whole(reserve);
+    if (floor < 0 || floor > 100_000) fail("Enter a reserve of $0 or more.");
+    if (others(s, sellerId).length < 1) fail("Nobody is left to bid.");
+    const auction = { id: nextId(s, "auc"), propertyId: p.id, sellerId, pct: round2(pct), mode, reserve: floor, round: s.round, bids: [], seq: 0, status: "open" };
+    s.auctions = [auction, ...(s.auctions || []).filter(a => a.status === "open"), ...(s.auctions || []).filter(a => a.status !== "open").slice(0, 20)];
+    const share = pct < 100 ? `${round2(pct)}% of ` : "";
+    log(s, "auction_open", `${seller.name} put ${share}${p.name} up for a ${AUCTION_NAMES[mode]}${floor ? ` with a ${money(floor)} reserve` : ""}. Everyone else may bid${mode === "silent" ? " once, in secret" : ""}; the bank keeps ${Math.round(AUCTION_FEES[mode] * 100)}% of the price from ${seller.name}.`, { auctionId: auction.id, propertyId: p.id });
+  });
+}
+
+const others = (s, id) => activePlayers(s).filter(p => p.id !== id);
+
+/** Bid at an open auction: at a public one, more than the current high bid; at a silent one, a sealed bid that replaces your last. */
+export function placeBid(state, auctionId, bidderId, amount) {
+  return act(state, s => {
+    const auction = findAuction(s, auctionId);
+    const bidder = getPlayer(s, bidderId);
+    if (!isActive(bidder)) fail(`${bidder.name} is not in the game.`);
+    const name = deed(auction.propertyId).name;
+    if (bidderId === auction.sellerId) fail(`${bidder.name} is selling ${name} and can't bid on it.`);
+    const bid = whole(amount);
+    if (bid < 1) fail("Enter a bid.");
+    if (bid < auction.reserve) fail(`The reserve on ${name} is ${money(auction.reserve)}.`);
+    if (bid > bidder.cash) fail(`${bidder.name} has ${money(bidder.cash)}: a bid must be covered by cash.`);
+    auction.seq += 1;
+    if (auction.mode === "public") {
+      const top = highBid(auction);
+      if (top && bid <= top.amount) fail(`The bid to beat on ${name} is ${money(top.amount)}.`);
+      auction.bids.push({ playerId: bidderId, amount: bid, round: s.round, seq: auction.seq });
+      log(s, "bid", `${bidder.name} bids ${money(bid)} for ${name}.`, { auctionId, playerId: bidderId, amount: bid });
+    } else {
+      const had = auction.bids.some(b => b.playerId === bidderId);
+      auction.bids = [...auction.bids.filter(b => b.playerId !== bidderId), { playerId: bidderId, amount: bid, round: s.round, seq: auction.seq }];
+      log(s, "bid", `${bidder.name} ${had ? "changed their" : "placed a"} sealed bid on ${name}.`, { auctionId, playerId: bidderId });
+    }
+  });
+}
+
+/**
+ * Close an auction: the best bid whose bidder is still in the game and can pay wins; a bidder who can't is
+ * passed over. The winner pays the seller, and the seller pays the bank its fee. Sealed bids are read out.
+ */
+export function closeAuction(state, auctionId) {
+  return act(state, s => {
+    const auction = findAuction(s, auctionId);
+    const p = prop(s, auction.propertyId);
+    const seller = getPlayer(s, auction.sellerId);
+    const pct = Math.min(auction.pct, ownedPct(p, auction.sellerId));
+    auction.closedRound = s.round;
+    if (!isActive(seller) || pct <= 0) {
+      auction.status = "void"; auction.note = `${seller.name} no longer owns ${p.name}`;
+      log(s, "auction_closed", `The auction for ${p.name} is off: ${auction.note}.`, { auctionId });
+      return;
+    }
+    if (p.kind === "street" && groupHasBuildings(s, p.group)) fail(`Sell the buildings on the ${p.group} group first: ${p.name} can't change hands while its group has buildings.`);
+    const ranked = rankedBids(auction);
+    const passed = [];
+    const win = ranked.find(b => {
+      const bidder = s.players.find(x => x.id === b.playerId);
+      const ok = Boolean(bidder) && isActive(bidder) && bidder.cash >= b.amount;
+      if (!ok) passed.push(b);
+      return ok;
+    });
+    const sealed = auction.mode === "silent" && ranked.length ? ` Sealed bids: ${ranked.map(b => `${nameOf(s, b.playerId)} ${money(b.amount)}`).join(", ")}.` : "";
+    const passedText = passed.length ? ` ${passed.map(b => nameOf(s, b.playerId)).join(" and ")} couldn't pay and ${passed.length === 1 ? "was" : "were"} passed over.` : "";
+    if (!win) {
+      auction.status = "unsold";
+      log(s, "auction_closed", `${p.name} didn't sell (${ranked.length ? "no bid could be paid" : "no bids"}): it stays with ${seller.name}.${passedText}${sealed}`, { auctionId });
+      return;
+    }
+    const fee = whole(win.amount * AUCTION_FEES[auction.mode]);
+    pay(s, win.playerId, seller.id, win.amount);
+    pay(s, seller.id, BANK, fee);
+    const owners = ownersOf(p).map(o => ({ ...o }));
+    const from = owners.find(o => o.id === seller.id);
+    from.pct -= pct;
+    const to = owners.find(o => o.id === win.playerId);
+    if (to) to.pct += pct; else owners.push({ id: win.playerId, pct });
+    setOwners(s, p.id, owners);
+    Object.assign(auction, { status: "sold", winnerId: win.playerId, price: win.amount, fee });
+    const share = pct < 100 ? `${round2(pct)}% of ` : "";
+    log(s, "auction_closed", `${nameOf(s, win.playerId)} won ${share}${p.name} for ${money(win.amount)} at a ${AUCTION_NAMES[auction.mode]}. The bank kept ${money(fee)} (${Math.round(AUCTION_FEES[auction.mode] * 100)}%), so ${seller.name} nets ${money(win.amount - fee)}.${passedText}${sealed}`, { auctionId, winnerId: win.playerId, price: win.amount, fee });
+  });
+}
+
+/** The seller can call an auction off until the first bid; after that it runs to the close (the reserve protects them). */
+export function cancelAuction(state, auctionId, byId = null) {
+  return act(state, s => {
+    const auction = findAuction(s, auctionId);
+    if (byId && byId !== auction.sellerId) fail("Only the seller can call off an auction.");
+    // A seller can't fish for prices: once someone bids, the auction runs to its close (every bid met the reserve).
+    if (auction.bids.length) fail(`Bids are in on ${deed(auction.propertyId).name}, so the auction can't be called off: close it and the best bid wins.`);
+    auction.status = "cancelled"; auction.closedRound = s.round;
+    log(s, "auction_closed", `${nameOf(s, auction.sellerId)} called off the auction for ${deed(auction.propertyId).name}.`, { auctionId });
+  });
+}
+
 export function setMortgage(state, id, mortgaged) {
   return act(state, s => {
     const p = prop(s, id);
     if (!ownersOf(p).length) fail("Only an owned property can be mortgaged.");
     if (p.mortgaged === mortgaged) return;
+    if (auctionFor(s, id)) fail(`${p.name} is up for auction: its mortgage can't change until the auction closes.`);
     if (mortgaged && p.kind === "street" && groupHasBuildings(s, p.group)) fail("Sell every building in the colour group first.");
     const total = mortgaged ? p.mortgage : whole(p.mortgage * 1.1);
     const parts = allocate(total, ownersOf(p).map(o => ({ id: o.id, weight: o.pct })));
@@ -519,6 +710,7 @@ export function changeBuildings(state, id, delta) {
     if (p.kind !== "street") fail("Only streets can have houses.");
     if (![1, -1].includes(delta)) fail("Build or sell one building at a time.");
     if (!ownsWholeGroup(s, id)) fail(`You need the whole ${p.group} group, with identical ownership, to build.`);
+    if (delta > 0 && groupOnAuction(s, p.group)) fail(`A ${p.group} property is up for auction: no building in the group until it closes.`);
     const group = DEEDS.filter(d => d.kind === "street" && d.group === p.group).map(d => prop(s, d.id));
     if (group.some(g => g.mortgaged)) fail("Unmortgage every property in the group before building.");
     const target = p.buildings + delta;
@@ -642,7 +834,7 @@ export function rollDice(state, a, b) {
 
 function settleBail(s, p, reason) {
   const amount = s.settings.bail;
-  if (p.cash >= amount) { pay(s, p.id, feeTarget(s), amount); log(s, "bail", `${p.name} paid ${money(amount)} bail ${reason}.`, { playerId: p.id }); return; }
+  if (p.cash >= amount) { const pot = payFee(s, p.id, amount); log(s, "bail", `${p.name} paid ${money(amount)} bail ${reason}${potNote(pot)}.`, { playerId: p.id }); return; }
   s.dues.push({ id: nextId(s, "due"), kind: "bail", playerId: p.id, amount, round: s.round, status: "due", label: "Jail bail" });
   log(s, "bail", `${p.name} owes ${money(amount)} bail ${reason} and must raise it.`, { playerId: p.id });
 }
@@ -666,9 +858,9 @@ export function payBail(state, playerId) {
   return act(state, s => {
     const p = getPlayer(s, playerId);
     if (!p.inJail) fail(`${p.name} is not in Jail.`);
-    pay(s, p.id, feeTarget(s), s.settings.bail);
+    const pot = payFee(s, p.id, s.settings.bail);
     p.inJail = false; p.jailTries = 0;
-    log(s, "bail", `${p.name} paid ${money(s.settings.bail)} bail and is free to roll.`, { playerId });
+    log(s, "bail", `${p.name} paid ${money(s.settings.bail)} bail and is free to roll${potNote(pot)}.`, { playerId });
   });
 }
 
@@ -678,6 +870,7 @@ export function useJailCard(state, playerId) {
     if (!p.inJail) fail(`${p.name} is not in Jail.`);
     if (p.jailCards < 1) fail(`${p.name} has no Get Out of Jail Free card.`);
     p.jailCards -= 1; p.inJail = false; p.jailTries = 0;
+    passJailCards(s, p.id, null, 1);
     log(s, "jail", `${p.name} used a Get Out of Jail Free card.`, { playerId });
   });
 }
@@ -699,9 +892,9 @@ export function payLandingTax(state) {
     const landing = s.turn.landing;
     if (landing?.kind !== "tax" || landing.done) fail("There is no tax square to pay.");
     const p = currentPlayer(s);
-    pay(s, p.id, feeTarget(s), landing.amount);
+    const pot = payFee(s, p.id, landing.amount);
     resolveLanding(s, "paid", ["tax"]);
-    log(s, "tax_square", `${p.name} paid ${money(landing.amount)} ${SQUARES[landing.square].name}.`, { playerId: p.id, amount: landing.amount });
+    log(s, "tax_square", `${p.name} paid ${money(landing.amount)} ${SQUARES[landing.square].name}${potNote(pot)}.`, { playerId: p.id, amount: landing.amount });
   });
 }
 
@@ -726,45 +919,121 @@ export function waiveLanding(state, reason = "waived") {
   });
 }
 
-/** Chance / Community Chest: the table reads the physical card, the app does the arithmetic. */
-export function applyCard(state, card) {
-  return act(state, s => {
-    const p = currentPlayer(s);
-    const amount = whole(card.amount);
-    const others = activePlayers(s).filter(o => o.id !== p.id);
-    switch (card.type) {
-      case "collect": pay(s, BANK, p.id, amount); log(s, "card", `${p.name} collected ${money(amount)} from the bank (card).`); break;
-      case "pay": pay(s, p.id, BANK, amount); log(s, "card", `${p.name} paid the bank ${money(amount)} (card).`); break;
-      case "collect_each": others.forEach(o => pay(s, o.id, p.id, amount)); log(s, "card", `${p.name} collected ${money(amount)} from each player (card).`); break;
-      case "pay_each": others.forEach(o => pay(s, p.id, o.id, amount)); log(s, "card", `${p.name} paid each player ${money(amount)} (card).`); break;
-      case "repairs": {
-        const perHouse = whole(card.perHouse), perHotel = whole(card.perHotel);
-        let houses = 0, hotels = 0;
-        for (const d of DEEDS) {
-          const share = ownedPct(prop(s, d.id), p.id) / 100;
-          const b = s.props[d.id].buildings;
-          if (b === 5) hotels += share; else houses += b * share;
-        }
-        const total = whole(houses * perHouse + hotels * perHotel);
-        pay(s, p.id, BANK, total);
-        log(s, "card", `${p.name} paid ${money(total)} for repairs (${round2(houses)} houses, ${round2(hotels)} hotels).`);
-        break;
-      }
-      case "jail_card": p.jailCards += 1; log(s, "card", `${p.name} kept a Get Out of Jail Free card.`); break;
-      case "go_to_jail": resolveLanding(s, "card", ["card"]); sendToJail(s, p, "drew a card"); return;
-      case "move_to": {
-        resolveLanding(s, "card", ["card"]);
-        const target = whole(card.square);
-        if (target < 0 || target >= BOARD_SIZE) fail("Choose a square on the board.");
-        if (target < p.position || target === 0) salary(s, p, target === 0 ? "advanced to GO" : "passed GO");
-        landOn(s, p, target);
-        return;
-      }
-      case "back_three": resolveLanding(s, "card", ["card"]); landOn(s, p, (p.position + BOARD_SIZE - 3) % BOARD_SIZE); return;
-      default: fail("Unknown card.");
+const freshDecks = rng => ({ chance: { order: shuffleDeck("chance", rng), next: 0, holder: null }, chest: { order: shuffleDeck("chest", rng), next: 0, holder: null } });
+
+/**
+ * A payment a card asks for (R-28). A payer who is short gets a bill for it instead, so the card still
+ * takes effect: a drawn card can't be put back, and nobody gets stuck on the square.
+ */
+function cardPay(s, fromId, toId, amount, label) {
+  if (!amount) return true;
+  if (getPlayer(s, fromId).cash >= amount) { pay(s, fromId, toId, amount); return true; }
+  s.dues.push({ id: nextId(s, "due"), kind: "card", playerId: fromId, to: toId, amount, round: s.round, status: "due", label });
+  return false;
+}
+
+/** What a card does to the current player: the same effects for a drawn card and a physical one read out. */
+function cardEffect(s, p, card) {
+  const amount = whole(card.amount);
+  const others = activePlayers(s).filter(o => o.id !== p.id);
+  const deckName = DECK_NAMES[s.turn.landing?.deck] || "Card";
+  const owes = (who, n, to) => `${who} couldn't pay, so ${who === p.name ? "they owe" : "owes"} ${to} ${money(n)} (a bill)`;
+  switch (card.type) {
+    case "collect": pay(s, BANK, p.id, amount); log(s, "card", `${p.name} collected ${money(amount)} from the bank (card).`); break;
+    case "pay":
+      log(s, "card", cardPay(s, p.id, BANK, amount, `${deckName}: pay the bank`) ? `${p.name} paid the bank ${money(amount)} (card).` : `${owes(p.name, amount, "the bank")}: ${deckName}.`);
+      break;
+    case "collect_each": {
+      const short = others.filter(o => !cardPay(s, o.id, p.id, amount, `${deckName}: ${money(amount)} owed to ${p.name}`));
+      log(s, "card", `${p.name} collected ${money(amount)} from each player (card).${short.length ? ` ${short.map(o => o.name).join(" and ")} couldn't pay and ${short.length === 1 ? "owes" : "owe"} it as a bill.` : ""}`);
+      break;
     }
-    resolveLanding(s, "card", ["card"]);
+    case "pay_each": {
+      // All or nothing: a player who can't pay everyone owes each of them a bill, so nobody is paid first.
+      if (p.cash >= amount * others.length) { others.forEach(o => pay(s, p.id, o.id, amount)); log(s, "card", `${p.name} paid each player ${money(amount)} (card).`); }
+      else {
+        others.forEach(o => { if (amount) s.dues.push({ id: nextId(s, "due"), kind: "card", playerId: p.id, to: o.id, amount, round: s.round, status: "due", label: `${deckName}: ${money(amount)} owed to ${o.name}` }); });
+        if (amount && others.length) log(s, "card", `${p.name} owes each player ${money(amount)} (card) and can't pay it all now: ${others.length === 1 ? "a bill" : `${others.length} bills`}.`);
+      }
+      break;
+    }
+    case "repairs": {
+      const perHouse = whole(card.perHouse), perHotel = whole(card.perHotel);
+      let houses = 0, hotels = 0;
+      for (const d of DEEDS) {
+        const share = ownedPct(prop(s, d.id), p.id) / 100;
+        const b = s.props[d.id].buildings;
+        if (b === 5) hotels += share; else houses += b * share;
+      }
+      const total = whole(houses * perHouse + hotels * perHotel);
+      const paid = cardPay(s, p.id, BANK, total, `${deckName}: repairs`);
+      log(s, "card", `${p.name} ${paid ? "paid" : "owes the bank"} ${money(total)} for repairs (${round2(houses)} houses, ${round2(hotels)} hotels)${paid ? "" : ", as a bill"}.`);
+      break;
+    }
+    case "jail_card": p.jailCards += 1; log(s, "card", `${p.name} kept a Get Out of Jail Free card.`); break;
+    case "go_to_jail": resolveLanding(s, "card", ["card"]); sendToJail(s, p, "drew a card"); return;
+    case "move_to": case "move_nearest": {
+      resolveLanding(s, "card", ["card"]);
+      const target = card.type === "move_to" ? whole(card.square) : nextSquareOfKind(p.position, card.kind);
+      if (target < 0 || target >= BOARD_SIZE) fail("Choose a square on the board.");
+      if (target < p.position || target === 0) salary(s, p, target === 0 ? "advanced to GO" : "passed GO");
+      landOn(s, p, target);
+      return;
+    }
+    case "back_three": resolveLanding(s, "card", ["card"]); landOn(s, p, (p.position + BOARD_SIZE - 3) % BOARD_SIZE); return;
+    default: fail("Unknown card.");
+  }
+  resolveLanding(s, "card", ["card"]);
+}
+
+const nextSquareOfKind = (from, kind) => {
+  for (let step = 1; step <= BOARD_SIZE; step += 1) if (SQUARES[(from + step) % BOARD_SIZE].kind === kind) return (from + step) % BOARD_SIZE;
+  return -1;
+};
+
+/** Chance / Community Chest from the table's own cards: someone reads the card, the app does the arithmetic. */
+export function applyCard(state, card) {
+  return act(state, s => cardEffect(s, currentPlayer(s), card || {}));
+}
+
+/**
+ * Draw the next card from the app's shuffled deck (R-28) and play it. A Get Out of Jail Free card
+ * leaves the deck while someone holds it; an empty deck is reshuffled.
+ */
+export function drawCard(state, rng = Math.random) {
+  return act(state, s => {
+    const l = s.turn.landing;
+    if (!l || l.kind !== "card" || l.done) fail("Draw a card when the player lands on Chance or Community Chest.");
+    const p = currentPlayer(s);
+    if (!s.decks) s.decks = freshDecks(rng);
+    const deck = s.decks[l.deck];
+    let card = null;
+    for (let guard = 0; guard <= deck.order.length + 1 && !card; guard += 1) {
+      if (deck.next >= deck.order.length) {
+        deck.order = shuffleDeck(l.deck, rng); deck.next = 0;
+        log(s, "deck", `The ${DECK_NAMES[l.deck]} deck was reshuffled.`);
+      }
+      const next = CARD_BY_ID[deck.order[deck.next]];
+      deck.next += 1;
+      if (!(next.effect.type === "jail_card" && deck.holder)) card = next; // someone still holds it
+    }
+    if (!card) fail("That deck has no cards left to draw.");
+    s.turn.lastCard = { id: card.id, deck: l.deck };
+    log(s, "card_drawn", `${p.name} drew ${DECK_NAMES[l.deck]}: ${card.text}`, { playerId: p.id, cardId: card.id });
+    if (card.effect.type === "jail_card") deck.holder = p.id;
+    cardEffect(s, p, card.effect);
   });
+}
+
+/**
+ * The app decks' Get Out of Jail Free cards follow whoever holds them: passed on in a deal, a merger or
+ * a bankruptcy (to null: back into the deck), and returned to the deck when used.
+ */
+function passJailCards(s, fromId, toId, count = Infinity) {
+  for (const name of ["chance", "chest"]) {
+    const deck = s.decks?.[name];
+    if (count > 0 && deck?.holder === fromId) { deck.holder = toId; count -= 1; }
+  }
 }
 
 /* ------------------------------------------------------------------ bank loans ------------------------------------------------------------------ */
@@ -835,50 +1104,249 @@ export function bookValue(s, companyId) {
   return stock?.outstanding ? Math.max(1, netWorth(s, companyId) / stock.outstanding) : 0;
 }
 
-function moveMarket(s, rng) {
-  const moves = [];
-  for (const [companyId, stock] of Object.entries(s.stocks)) {
-    if (stock.status !== "listed") continue;
-    const book = bookValue(s, companyId);
-    const noise = (rng() - 0.5) * 0.14;
-    const pull = clamp(0.15 * (book / stock.price - 1), -0.08, 0.08);
-    const shock = rng() < 0.07 ? (rng() - 0.5) * 0.4 : 0;
-    const change = clamp(noise + pull + shock, -0.3, 0.3);
-    stock.prev = stock.price;
-    stock.price = clamp(round2(stock.price * (1 + change)), STOCK.minPrice, STOCK.maxPrice);
-    stock.change = stock.prev ? round2((stock.price / stock.prev - 1) * 100) : 0;
-    stock.history.push(stock.price);
-    if (stock.history.length > 30) stock.history.shift();
-    moves.push({ companyId, ticker: stock.ticker, from: stock.prev, to: stock.price, change: stock.change, shock: Boolean(shock) });
-  }
-  s.lastMoves = { round: s.round, moves };
-  log(s, "market", `Market close: ${moves.map(m => `${m.ticker} ${sharePrice(m.to)} (${m.change >= 0 ? "+" : ""}${m.change}%)`).join(" · ")}.`, { moves });
+/** Shares the exchange (the bank) holds after players sold them at market: the next buyers get these first. */
+export const exchangeShares = stock => stock?.holdings?.[BANK] || 0;
+const latestClose = stock => stock.history?.length ? stock.history[stock.history.length - 1] : stock.price;
+const pctMove = (to, from) => (from ? round2((to / from - 1) * 100) : 0);
+
+/** Move a price between closes (a trade, a deal, a news story): the change is measured from the latest close. */
+function markMove(stock, price) {
+  stock.price = clamp(round2(price), STOCK.minPrice, STOCK.maxPrice);
+  stock.prev = latestClose(stock);
+  stock.change = pctMove(stock.price, stock.prev);
 }
 
-/** What a budget buys: whole new shares at the market price, the total rounded to the dollar. */
-export function shareQuote(s, companyId, budget) {
+/**
+ * A market order for `qty` shares fills along the price: buying lifts it by MARKET.impact a share
+ * (×(1 + 0.005·qty)) and selling divides it by the same, so a round trip ends where it started.
+ * The order pays (or gets) the average price along the way.
+ */
+function fill(stock, qty, side) {
+  const lift = 1 + MARKET.impact * qty;
+  const after = side > 0 ? Math.min(STOCK.maxPrice, stock.price * lift) : Math.max(STOCK.minPrice, stock.price / lift);
+  return { avg: (stock.price + after) / 2, after };
+}
+
+/** Who can sell to a buyer: the exchange's shares first, then new shares, which a company can't sell itself. */
+function buyable(s, companyId, buyerId) {
   const stock = s.stocks[companyId];
-  const available = stock?.status === "listed" ? stock.authorized - stock.outstanding : 0;
-  const price = stock?.price || 0;
-  const shares = price > 0 ? Math.max(0, Math.min(available, Math.floor(whole(budget) / price + 1e-9))) : 0;
-  return { shares, price, cost: whole(shares * price), available };
+  if (stock?.status !== "listed") return { fromExchange: 0, issuable: 0 };
+  return { fromExchange: exchangeShares(stock), issuable: buyerId === companyId ? 0 : stock.authorized - stock.outstanding };
 }
 
-/** Buy a company's new shares at the market price: the money goes to the company, the shares to the buyer. */
+/**
+ * What a budget buys at market: whole shares, the total rounded to the dollar. Big orders move the
+ * price as they fill (R-26), so the average can sit a little above today's price.
+ */
+export function shareQuote(s, companyId, budget, buyerId = null) {
+  const stock = s.stocks[companyId];
+  const price = stock?.price || 0;
+  const { fromExchange, issuable } = buyable(s, companyId, buyerId);
+  const available = fromExchange + issuable;
+  const cost = qty => whole(qty * fill(stock, qty, 1).avg);
+  let shares = 0;
+  if (price > 0) while (shares < available && cost(shares + 1) <= whole(budget)) shares += 1;
+  const f = shares ? fill(stock, shares, 1) : { avg: price, after: price };
+  const exchange = Math.min(shares, fromExchange);
+  const total = cost(shares);
+  const toExchange = exchange ? cost(exchange) : 0;
+  return { shares, price, avg: round2(f.avg), after: round2(f.after), cost: total, available, exchange, issued: shares - exchange, toExchange, toCompany: total - toExchange };
+}
+
+/** Shares the exchange will still take of a company: it holds at most MARKET.exchangeCap of them. */
+export const exchangeRoom = stock => (stock?.status === "listed" ? Math.max(0, Math.floor(stock.outstanding * MARKET.exchangeCap) - exchangeShares(stock)) : 0);
+
+/** Shares a holder has promised in open deals: they can't be sold at market until the deal settles or fails. */
+export function promisedShares(s, holderId, companyId) {
+  let n = 0;
+  for (const f of s.filings) {
+    if (!isOpenFiling(f)) continue;
+    for (const a of f.gives?.[holderId] || []) if (a.type === "shares" && !a.issue && a.companyId === companyId) n += whole(a.shares);
+  }
+  return n;
+}
+
+/**
+ * What selling shares at market pays (R-26): the exchange pays the average price as the order presses it
+ * down, keeps a 1% fee, and rounds to the dollar.
+ */
+export function sellQuote(s, companyId, shares) {
+  const stock = s.stocks[companyId];
+  const qty = whole(shares);
+  const price = stock?.price || 0;
+  const room = exchangeRoom(stock);
+  if (!stock || stock.status !== "listed" || qty < 1) return { shares: 0, price, avg: price, after: price, gross: 0, fee: 0, proceeds: 0, room };
+  const f = fill(stock, qty, -1);
+  const gross = qty * f.avg;
+  const proceeds = whole(gross * (1 - MARKET.sellFee));
+  return { shares: qty, price, avg: round2(f.avg), after: round2(f.after), gross: whole(gross), fee: Math.max(0, whole(gross) - proceeds), proceeds, room };
+}
+
+/** Buy at market: the exchange's shares first (paid to the bank), then new shares (paid to the company). */
 export function buyShares(state, buyerId, companyId, budget) {
   return act(state, s => {
     const buyer = getPlayer(s, buyerId);
     if (!isActive(buyer)) fail(`${buyer.name} is not in the game.`);
     const stock = s.stocks[companyId];
     if (!stock || stock.status !== "listed") fail("That stock is not listed.");
-    if (buyerId === companyId) fail(`${buyer.name} can't buy its own new shares. Buy shares back from a holder with a deal.`);
-    const q = shareQuote(s, companyId, budget);
-    if (!q.available) fail(`${stock.ticker} has no new shares left: all ${stock.authorized} authorized shares are out.`);
+    const q = shareQuote(s, companyId, budget, buyerId);
+    if (buyerId === companyId && !q.available) fail(`${buyer.name} can buy back only shares the exchange holds, and it holds no ${stock.ticker} right now.`);
+    if (!q.available) fail(`${stock.ticker} has no shares for sale: all ${stock.authorized} authorized shares are out and the exchange holds none.`);
     if (q.shares < 1) fail(`${money(budget)} doesn't buy one ${stock.ticker} share at ${sharePrice(q.price)}.`);
-    pay(s, buyerId, companyId, q.cost);
-    moveShares(s, companyId, companyId, buyerId, q.shares, true);
-    log(s, "shares", `${buyer.name} bought ${q.shares} new ${stock.ticker} shares at ${sharePrice(q.price)}: ${money(q.cost)} to ${nameOf(s, companyId)}.`, { buyerId, companyId, shares: q.shares, cost: q.cost });
+    if (q.toExchange) pay(s, buyerId, BANK, q.toExchange);
+    if (q.toCompany) pay(s, buyerId, companyId, q.toCompany);
+    if (q.exchange) moveShares(s, companyId, BANK, buyerId, q.exchange, false);
+    if (q.issued) moveShares(s, companyId, companyId, buyerId, q.issued, true);
+    const from = stock.price;
+    markMove(stock, q.after);
+    stock.flow = whole(stock.flow) + q.shares;
+    const noun = `${stock.ticker} share${q.shares === 1 ? "" : "s"}`;
+    const what = buyerId === companyId ? `bought back ${q.shares} of its own shares from the exchange`
+      : !q.issued ? `bought ${q.shares} ${noun} from the exchange`
+        : !q.exchange ? `bought ${q.shares} new ${noun}`
+          : `bought ${q.shares} ${noun} (${q.exchange} from the exchange and ${q.issued} new)`;
+    log(s, "shares", `${buyer.name} ${what} at ${sharePrice(q.avg)} average: ${money(q.cost)}. ${stock.ticker} moves ${sharePrice(from)} → ${sharePrice(stock.price)}.`, { buyerId, companyId, shares: q.shares, cost: q.cost, avg: q.avg });
   });
+}
+
+/** Sell at market: the exchange (the bank) pays the average price and the order presses the price down. */
+export function sellShares(state, sellerId, companyId, shares) {
+  return act(state, s => {
+    const seller = getPlayer(s, sellerId);
+    if (!isActive(seller)) fail(`${seller.name} is not in the game.`);
+    const stock = s.stocks[companyId];
+    if (!stock || stock.status !== "listed") fail("That stock is not listed.");
+    if (sellerId === companyId) fail(`${seller.name} can't sell its own shares on the exchange. Sell them to a player in a deal, or let buyers take new shares.`);
+    const qty = whole(shares);
+    if (qty < 1) fail("Sell at least one share.");
+    const held = holding(s, companyId, sellerId), promised = promisedShares(s, sellerId, companyId);
+    if (held < qty) fail(`${seller.name} holds ${held} ${stock.ticker} share${held === 1 ? "" : "s"}, not ${qty}.`);
+    if (held - promised < qty) fail(`${seller.name} can sell ${Math.max(0, held - promised)} ${stock.ticker} share${held - promised === 1 ? "" : "s"} now: ${promised} more ${promised === 1 ? "is" : "are"} promised in an open deal.`);
+    const room = exchangeRoom(stock);
+    if (room < qty) fail(room
+      ? `The exchange will take only ${room} more ${stock.ticker} share${room === 1 ? "" : "s"} right now: it holds at most ${Math.round(MARKET.exchangeCap * 100)}% of a company. Sell the rest to a player in a deal.`
+      : `The exchange already holds all the ${stock.ticker} shares it will take (${Math.round(MARKET.exchangeCap * 100)}%). Sell to a player in a deal, or wait for buyers.`);
+    const q = sellQuote(s, companyId, qty);
+    moveShares(s, companyId, sellerId, BANK, qty, false);
+    pay(s, BANK, sellerId, q.proceeds);
+    const from = stock.price;
+    markMove(stock, q.after);
+    stock.flow = whole(stock.flow) - qty;
+    log(s, "shares", `${seller.name} sold ${qty} ${stock.ticker} share${qty === 1 ? "" : "s"} on the exchange at ${sharePrice(q.avg)} average: ${money(q.proceeds)}${q.fee ? ` after the ${money(q.fee)} fee` : ""}. ${stock.ticker} moves ${sharePrice(from)} → ${sharePrice(stock.price)}.`, { sellerId, companyId, shares: qty, proceeds: q.proceeds, avg: q.avg });
+  });
+}
+
+/** Colour groups the company owns outright: a moat that keeps rent coming. */
+const colourSets = (s, companyId) => Object.keys(GROUP_SIZES).filter(group => {
+  const deeds = DEEDS.filter(d => d.kind === "street" && d.group === group);
+  return deeds.length && deeds.every(d => soleOwner(prop(s, d.id), companyId));
+}).length;
+
+/**
+ * What the fundamentals say a share is worth (R-27): book value per share times a multiple that rewards
+ * rent income, a little debt and colour sets, and punishes heavy or overdue debt, unpaid bills, a thin
+ * cash buffer and a CEO in Jail. `drivers` lists the reasons, largest first.
+ */
+export function marketView(s, companyId) {
+  const stock = s.stocks[companyId];
+  const p = s.players.find(pl => pl.id === companyId);
+  if (!stock || stock.status !== "listed" || !p) return null;
+  const b = netWorthBreakdown(s, companyId);
+  const assets = b.cash + b.property + b.stocks;
+  const debtRatio = assets > 0 ? b.debts / assets : b.debts > 0 ? 1 : 0;
+  const revenue = (stock.revenue || []).slice(-MARKET.revenueRounds).reduce((sum, r) => sum + whole(r), 0);
+  const start = s.settings.startingCash;
+  const drivers = [];
+  const add = (key, effect, label) => { if (Math.abs(effect) >= 0.005) drivers.push({ key, effect: round2(effect), label }); };
+
+  const yieldOnEquity = revenue / Math.max(b.total, start * 0.2);
+  if (revenue > 0) add("rent", clamp(0.8 * yieldOnEquity, 0, 0.5), `rent income of ${money(revenue)} in the last ${MARKET.revenueRounds} rounds`);
+  else if (s.round > MARKET.revenueRounds + 1) add("rent", -0.05, "no rent coming in");
+
+  if (debtRatio > 0 && debtRatio <= 0.25) add("debt", 0.06 * Math.min(1, debtRatio / 0.15), "a little debt to grow on");
+  else if (debtRatio > 0.25 && debtRatio <= 0.45) { const e = 0.06 - (debtRatio - 0.25) * 0.6; add("debt", e, e >= 0 ? "debt still manageable" : "debt getting heavy"); }
+  else if (debtRatio > 0.45) add("debt", Math.max(-0.6, -0.06 - (debtRatio - 0.45) * 1.2), `too much debt (${Math.round(debtRatio * 100)}% of assets)`);
+  if (openLoans(s, companyId).some(l => l.status === "delinquent")) add("overdue", -0.25, "an overdue bank loan");
+  if (openDues(s, companyId).length) add("bills", -0.1, "unpaid bills");
+
+  if (b.cash < start * 0.05) add("cash", -0.25, "almost out of cash");
+  else if (b.cash < start * 0.1) add("cash", -0.12, "cash running low");
+  else if (assets > 0 && b.cash / assets < 0.08) add("cash", -0.06, "a thin cash buffer");
+
+  const sets = colourSets(s, companyId);
+  if (sets) add("sets", Math.min(0.18, 0.06 * sets), sets === 1 ? "owns a colour set" : `owns ${sets} colour sets`);
+  if (p.inJail) add("jail", -0.04, "the CEO is in Jail");
+  if (s.reviews.some(r => r.companyId === companyId && r.status === "auction_due")) add("antitrust", -0.05, "under antitrust review");
+
+  drivers.sort((x, y) => Math.abs(y.effect) - Math.abs(x.effect));
+  const multiple = clamp(1 + drivers.reduce((sum, d) => sum + d.effect, 0), 0.25, 2);
+  const book = stock.outstanding ? b.total / stock.outstanding : 0;
+  const fair = b.total > 0 ? clamp(round2(book * multiple), STOCK.minPrice, STOCK.maxPrice) : STOCK.minPrice;
+  return { companyId, ticker: stock.ticker, price: stock.price, fair, book: round2(book), multiple: round2(multiple), drivers, debtRatio: round2(debtRatio), cash: b.cash, debts: b.debts, equity: b.total, revenue, flow: whole(stock.flow), exchange: exchangeShares(stock), sets };
+}
+
+/** The close at each new round: fundamentals, the last move's momentum, noise and the odd shock. */
+function moveMarket(s, rng) {
+  const moves = [];
+  for (const [companyId, stock] of Object.entries(s.stocks)) {
+    if (stock.status !== "listed") continue;
+    const view = marketView(s, companyId);
+    const from = latestClose(stock);
+    const pull = MARKET.pull * clamp(view.fair / stock.price - 1, -0.75, 1);
+    const momentum = MARKET.momentum * clamp((stock.change || 0) / 100, -0.3, 0.3);
+    const noise = (rng() - 0.5) * 2 * MARKET.noise;
+    const shockDraw = rng() < MARKET.shockChance ? rng() - 0.5 : 0;
+    const shock = shockDraw ? Math.sign(shockDraw) * (0.08 + Math.abs(shockDraw) * 0.34) : 0;
+    const move = clamp(pull + momentum + noise + shock, -MARKET.maxMove, MARKET.maxMove);
+    const to = clamp(round2(stock.price * (1 + move)), STOCK.minPrice, STOCK.maxPrice);
+    const flow = whole(stock.flow);
+    const why = view.drivers.slice(0, 3).map(d => ({ label: d.label, effect: d.effect }));
+    if (Math.abs(flow) >= Math.max(3, stock.outstanding * 0.05)) why.unshift({ label: flow > 0 ? `buyers took ${flow} shares` : `sellers dumped ${-flow} shares`, effect: flow > 0 ? 0.01 : -0.01 });
+    // A shock has no reason in the books, so the close names it for the ticker, the stock sheet and the analysts.
+    if (shock) why.unshift({ label: shock > 0 ? "takeover rumours" : "a market scare", effect: round2(shock) });
+    stock.prev = from; stock.price = to; stock.change = pctMove(to, from);
+    stock.history.push(to);
+    if (stock.history.length > 30) stock.history.shift();
+    stock.fair = view.fair;
+    stock.why = why.slice(0, 3);
+    stock.flow = 0;
+    stock.revenue = [...(stock.revenue || [0]), 0].slice(-(MARKET.revenueRounds + 1));
+    moves.push({ companyId, ticker: stock.ticker, from, to, change: stock.change, shock: Boolean(shock), fair: view.fair, why: stock.why.map(w => ({ ...w })) });
+  }
+  s.lastMoves = { round: s.round, moves, reacted: false };
+  log(s, "market", `Market close: ${moves.map(m => `${m.ticker} ${sharePrice(m.to)} (${m.change >= 0 ? "+" : ""}${m.change}%)`).join(" · ")}.`, { moves });
+}
+
+/**
+ * The analysts' read of the round, once per close (from the AI, or none): each score from -1 (sell)
+ * to +1 (buy) moves that stock up to MARKET.analyst, folded into the close it follows.
+ */
+export function marketReaction(state, round, readings) {
+  return act(state, s => {
+    const lm = s.lastMoves;
+    if (!lm || lm.round !== whole(round) || lm.reacted) return;
+    const applied = [];
+    for (const r of Array.isArray(readings) ? readings : []) {
+      const companyId = String(r?.companyId || "");
+      const stock = s.stocks[companyId];
+      const move = lm.moves.find(m => m.companyId === companyId);
+      const score = clamp(Number(r?.score) || 0, -1, 1);
+      if (!stock || stock.status !== "listed" || !move || move.analyst !== undefined) continue;
+      const factor = 1 + MARKET.analyst * score;
+      const close = latestClose(stock);
+      const justClosed = stock.price === close;
+      const newClose = clamp(round2(close * factor), STOCK.minPrice, STOCK.maxPrice);
+      stock.history[stock.history.length - 1] = newClose;
+      if (justClosed) { stock.price = newClose; stock.change = pctMove(newClose, move.from); }
+      else markMove(stock, stock.price * factor);
+      move.to = newClose; move.change = pctMove(newClose, move.from); move.analyst = round2(MARKET.analyst * score * 100);
+      const reason = String(r?.reason || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      if (reason) move.reason = reason;
+      if (move.analyst) applied.push(`${stock.ticker} ${move.analyst > 0 ? "+" : ""}${move.analyst}%${reason ? ` (${reason})` : ""}`);
+    }
+    lm.reacted = true;
+    if (applied.length) log(s, "analysts", `Analysts react: ${applied.join(" · ")}.`, { round: lm.round });
+  }, { afterEnd: true });
 }
 
 /* ------------------------------------------------------------------ filings ------------------------------------------------------------------ */
@@ -915,6 +1383,7 @@ function checkAssets(s, giverId, assets) {
       const p = prop(s, a.propertyId);
       if (!(a.pct > 0 && a.pct <= 100)) fail("A property share must be more than 0% and at most 100%.");
       if (p.kind === "street" && groupHasBuildings(s, p.group)) fail(`Sell the buildings on the ${p.group} group before trading ${p.name}.`);
+      if (auctionFor(s, p.id)) fail(`${p.name} is up for auction: it can't go into a deal until the auction closes.`);
       deeds[a.propertyId] = (deeds[a.propertyId] || 0) + a.pct;
     }
     if (a.type === "shares") {
@@ -942,9 +1411,17 @@ function checkAssets(s, giverId, assets) {
   if (cards > getPlayer(s, giverId).jailCards) fail(`${nameOf(s, giverId)} has ${getPlayer(s, giverId).jailCards || "no"} Get Out of Jail Free card${getPlayer(s, giverId).jailCards === 1 ? "" : "s"} to give.`);
 }
 
+/** Add a company's shareholder vote to a filing, unless no one but the exchange holds its shares. */
+function addVote(s, f, companyId) {
+  const box = voteBox(s, companyId);
+  if (box.total > 0) f.votes[companyId] = box;
+}
+
 function voteBox(s, companyId) {
   const stock = s.stocks[companyId];
-  return { snapshot: { ...stock.holdings }, total: stock.outstanding, ballots: {} };
+  const snapshot = { ...stock.holdings };
+  delete snapshot[BANK];
+  return { snapshot, total: stock.outstanding - exchangeShares(stock), ballots: {} };
 }
 
 export function voteTally(box, threshold = 50) {
@@ -964,10 +1441,10 @@ function openFiling(s, filing, rng) {
   const sponsor = filing.parties[0];
   const fees = [[s.settings.legalFee, "legal fee"]];
   if (filing.kind === "merger") fees.push([s.settings.mergerFee, "merger fee"]);
-  for (const [amount] of fees) pay(s, sponsor, feeTarget(s), amount);
+  const pot = fees.reduce((sum, [amount]) => sum + payFee(s, sponsor, amount), 0);
   filing.fee = fees.reduce((sum, [amount]) => sum + amount, 0);
   s.filings.unshift(filing);
-  log(s, "filing", `${nameOf(s, sponsor)} filed “${filing.title}” (${money(filing.fee)} in fees).`, { filingId: filing.id, kind: filing.kind });
+  log(s, "filing", `${nameOf(s, sponsor)} filed “${filing.title}” (${money(filing.fee)} in fees${pot ? `, ${money(pot)} of it into Free Parking` : ""}).`, { filingId: filing.id, kind: filing.kind });
   const mode = REGULATOR_MODES[s.settings.regulator] || REGULATOR_MODES.classic;
   if (filing.kind !== "contract") {
     const draw = clamp(Number(rng()), 0, 0.999999);
@@ -1004,7 +1481,7 @@ export function fileTrade(state, input, rng = Math.random) {
     checkAssets(s, b, gives[b]);
     const f = newFiling(s, "trade", [a, b], input.title || `${nameOf(s, a)} ⇄ ${nameOf(s, b)}`, input.terms);
     f.gives = gives;
-    for (const asset of [...gives[a], ...gives[b]]) if (asset.type === "shares" && asset.issue) f.votes[asset.companyId] = voteBox(s, asset.companyId);
+    for (const asset of [...gives[a], ...gives[b]]) if (asset.type === "shares" && asset.issue) addVote(s, f, asset.companyId);
     openFiling(s, f, rng);
   });
 }
@@ -1027,7 +1504,7 @@ export function filePolicy(state, input, rng = Math.random) {
     assertActiveParties(s, [companyId]);
     if (!String(input.terms || "").trim()) fail("Write the policy.");
     const f = newFiling(s, "policy", [companyId], input.title || `${nameOf(s, companyId)} policy`, input.terms);
-    f.votes[companyId] = voteBox(s, companyId);
+    addVote(s, f, companyId);
     openFiling(s, f, rng);
     refreshFiling(s, f);
   });
@@ -1042,8 +1519,8 @@ export function fileMerger(state, input, rng = Math.random) {
     const a = s.stocks[acquirerId], t = s.stocks[targetId];
     const f = newFiling(s, "merger", [acquirerId, targetId], input.title || `${a.ticker} acquires ${t.ticker}`, input.terms);
     f.ratio = round2(t.price / Math.max(1, a.price));
-    f.votes[acquirerId] = voteBox(s, acquirerId);
-    f.votes[targetId] = voteBox(s, targetId);
+    addVote(s, f, acquirerId);
+    addVote(s, f, targetId);
     openFiling(s, f, rng);
     refreshFiling(s, f);
   });
@@ -1119,7 +1596,7 @@ const roundsText = n => `${NUMBER_WORDS[n] || n} round${n === 1 ? "" : "s"}`;
 /** The condition's effect in plain words, with its exact cost: what the app enforces, whatever the regulator's wording. */
 export function conditionEffect(s, f, cond = f?.regulator?.condition) {
   if (!cond) return "";
-  const to = s.settings.freeParking ? "into the Free Parking pot" : "to the bank";
+  const to = feeTo(s, { mid: true });
   const v = cond.value;
   switch (cond.mechanic) {
     case "levy": {
@@ -1207,7 +1684,7 @@ function chargeLevy(s, f, cond) {
   for (const id of payers) {
     const p = getPlayer(s, id);
     if (p.cash < cond.value) fail(`${p.name} can't pay the ${money(cond.value)} regulator levy.`);
-    pay(s, id, feeTarget(s), cond.value);
+    payFee(s, id, cond.value);
   }
   log(s, "levy", `Regulator levy on “${f.title}”: ${payers.map(id => nameOf(s, id)).join(" and ")} paid ${money(cond.value)}${payers.length > 1 ? " each" : ""}.`, { filingId: f.id, amount: cond.value });
 }
@@ -1344,10 +1821,36 @@ function executeTrade(s, f) {
         if (giver.jailCards < asset.qty) fail(`${giver.name} no longer has the promised Jail card.`);
         giver.jailCards -= asset.qty;
         getPlayer(s, to).jailCards += asset.qty;
+        passJailCards(s, from, to, asset.qty);
       }
     }
   }
   log(s, "settled", `“${f.title}” settled.`, { filingId: f.id });
+  dealSignal(s, f);
+}
+
+/**
+ * Shares swapped for cash alone tell the market what they are worth: the price moves part of the way
+ * to the deal price, more for a bigger block, at most MARKET.dealCap (R-27). A price under half or over
+ * twice the market is a gift or a premium for control, and moves nothing.
+ */
+function dealSignal(s, f) {
+  const [a, b] = f.parties;
+  for (const [seller, buyer] of [[a, b], [b, a]]) {
+    const sold = f.gives[seller] || [], paid = f.gives[buyer] || [];
+    if (sold.length !== 1 || sold[0].type !== "shares" || !paid.length || !paid.every(x => x.type === "cash")) continue;
+    const stock = s.stocks[sold[0].companyId];
+    const shares = sold[0].shares, cash = paid.reduce((sum, x) => sum + x.amount, 0);
+    if (!stock || stock.status !== "listed" || shares < 1 || cash < 1) continue;
+    const implied = cash / shares, ratio = implied / stock.price;
+    if (ratio < MARKET.dealBand[0] || ratio > MARKET.dealBand[1]) continue; // a gift or a price for control, not a market price
+    const weight = MARKET.dealWeight * Math.min(1, shares / Math.max(1, stock.outstanding * 0.1));
+    const move = clamp((ratio - 1) * weight, -MARKET.dealCap, MARKET.dealCap);
+    if (Math.abs(move) < 0.005) continue;
+    const from = stock.price;
+    markMove(stock, from * (1 + move));
+    log(s, "deal_signal", `${shares} ${stock.ticker} shares changed hands at ${sharePrice(implied)} each: ${stock.ticker} moves ${sharePrice(from)} → ${sharePrice(stock.price)}.`, { filingId: f.id, companyId: sold[0].companyId });
+  }
 }
 
 /** Rent relief: the counterparty owes the proposer one rent-free landing for the next few rounds. */
@@ -1364,6 +1867,7 @@ function executeMerger(s, f) {
   if (!isActive(acquirer) || !isActive(target)) fail("Both companies must still be active.");
   acquirer.cash += target.cash; target.cash = 0;
   acquirer.jailCards += target.jailCards; target.jailCards = 0;
+  passJailCards(s, target.id, acquirer.id);
   for (const d of DEEDS) {
     const p = prop(s, d.id);
     const share = ownedPct(p, targetId);
@@ -1390,11 +1894,17 @@ function executeMerger(s, f) {
   aStock.authorized = Math.max(aStock.authorized, aStock.outstanding + 25);
   tStock.status = "delisted"; tStock.holdings = {}; tStock.outstanding = 0;
   for (const loan of openLoans(s, targetId)) loan.borrowerId = acquirerId;
-  for (const due of s.dues) if (due.playerId === targetId && due.status === "due") due.playerId = acquirerId;
+  for (const due of s.dues) {
+    if (due.status !== "due") continue;
+    if (due.playerId === targetId) due.playerId = acquirerId;
+    if (due.to === targetId) due.to = acquirerId;
+    if (due.playerId === due.to) { due.status = "void"; due.note = "the two companies merged"; }
+  }
   for (const other of s.filings) {
     if (other.id !== f.id && isOpenFiling(other) && other.parties.includes(targetId)) { other.status = "void"; other.note = "Void: a party merged away."; }
   }
   closeReviews(s, targetId, `${target.name} merged into ${acquirer.name}`);
+  voidAuctions(s, a => a.sellerId === targetId, `${target.name} merged into ${acquirer.name}`);
   target.out = "merged"; target.mergedInto = acquirerId; target.inJail = false;
   log(s, "merger", `${acquirer.name} absorbed ${target.name}. ${tStock.ticker} shares converted at ${f.ratio} ${aStock.ticker} each; ${target.name} no longer takes turns.`, { filingId: f.id });
   if (activePlayers(s).length <= 1) finish(s, "one company owns the board");
@@ -1435,7 +1945,11 @@ export function payDue(state, dueId) {
   return act(state, s => {
     const due = s.dues.find(d => d.id === dueId);
     if (!due || due.status !== "due") fail("Nothing is owed on that bill.");
-    pay(s, due.playerId, due.to === BANK ? BANK : feeTarget(s), due.amount);
+    const payee = due.to && due.to !== BANK ? s.players.find(x => x.id === due.to) : null;
+    if (payee && !isActive(payee)) fail(`${payee.name} is out of the game: that bill can't be paid to them.`);
+    if (payee) pay(s, due.playerId, payee.id, due.amount);
+    else if (due.to === BANK) pay(s, due.playerId, BANK, due.amount);
+    else payFee(s, due.playerId, due.amount);
     due.status = "paid";
     due.paidRound = s.round;
     log(s, "due_paid", `${nameOf(s, due.playerId)} paid ${money(due.amount)} — ${due.label}.`, { dueId });
@@ -1510,6 +2024,7 @@ export function completeDivestiture(state, reviewId, propertyId, buyerId, price)
     if (amount <= 0) fail("Enter the winning bid.");
     const p = prop(s, propertyId);
     if (!divestible(s, review.companyId, propertyId)) fail("That property no longer qualifies.");
+    voidAuctions(s, a => a.propertyId === propertyId, "the regulator ordered a forced sale");
     pay(s, buyerId, review.companyId, amount);
     setOwners(s, propertyId, [{ id: buyerId, pct: 100 }]);
     review.status = "done";
@@ -1654,7 +2169,7 @@ function drawNews(s, rng) {
   const until = s.round + 1;
   const end = `until the end of round ${until}`;
   const e = { id: nextId(s, "news"), kind, round: s.round, until: null };
-  const to = s.settings.freeParking ? "into the Free Parking pot" : "to the bank";
+  const to = feeTo(s);
   if (RENT_NEWS.has(kind)) {
     const group = pick(groups), label = groupLabel(group);
     Object.assign(e, { group, until });
@@ -1702,17 +2217,10 @@ function drawNews(s, rng) {
 /** Announce a story and apply its one-off effect; timed stories act through rent, GO and building costs. */
 function announceNews(s, e) {
   if (e.kind === "stimulus") for (const p of s.players.filter(isActive)) pay(s, BANK, p.id, e.amount);
-  if (e.kind === "audit") pay(s, e.playerId, feeTarget(s), e.amount);
+  if (e.kind === "audit") payFee(s, e.playerId, e.amount);
   if (e.kind === "refund") pay(s, BANK, e.playerId, e.amount);
   if (e.kind === "market") {
-    for (const stock of Object.values(s.stocks)) {
-      if (stock.status !== "listed") continue;
-      stock.prev = stock.price;
-      stock.price = clamp(round2(stock.price * e.factor), STOCK.minPrice, STOCK.maxPrice);
-      stock.change = stock.prev ? round2((stock.price / stock.prev - 1) * 100) : 0;
-      stock.history.push(stock.price);
-      if (stock.history.length > 30) stock.history.shift();
-    }
+    for (const stock of Object.values(s.stocks)) if (stock.status === "listed") markMove(stock, stock.price * e.factor);
   }
   if (e.kind === "amnesty") for (const p of s.players.filter(pl => isActive(pl) && pl.inJail)) { p.inJail = false; p.jailTries = 0; }
   s.events.unshift(e);
@@ -1746,6 +2254,16 @@ export function setGameRule(state, key, value) {
   });
 }
 
+/** How much of each tax, fine and fee feeds Free Parking: all, half or a quarter (the bank keeps the rest). */
+export function setPotShare(state, share) {
+  return act(state, s => {
+    const value = Number(share);
+    if (!Object.hasOwn(POT_SHARES, String(value))) fail("Free Parking can get all, half or a quarter of each fee.");
+    s.settings.potShare = value;
+    log(s, "rules", `Free Parking now gets ${POT_SHARES[value]} of every tax, fine and fee; the bank keeps the rest.`, { key: "potShare", value });
+  });
+}
+
 /* ------------------------------------------------------------------ bankruptcy and the end ------------------------------------------------------------------ */
 
 export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math.random) {
@@ -1776,16 +2294,20 @@ export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math
       const shares = stock.holdings[debtorId];
       if (!shares || companyId === debtorId) continue;
       delete stock.holdings[debtorId];
-      if (toPlayer) stock.holdings[creditorId] = (stock.holdings[creditorId] || 0) + shares;
-      else stock.outstanding -= shares;
+      // A player creditor takes the shares; the bank puts them on the exchange for the next buyer.
+      const to = toPlayer ? creditorId : BANK;
+      stock.holdings[to] = (stock.holdings[to] || 0) + shares;
     }
     const own = s.stocks[debtorId];
     own.status = "delisted"; own.holdings = {}; own.outstanding = 0;
     if (toPlayer) getPlayer(s, creditorId).jailCards += debtor.jailCards;
+    passJailCards(s, debtorId, toPlayer ? creditorId : null);
     debtor.jailCards = 0; debtor.inJail = false; debtor.out = "bankrupt";
     for (const loan of openLoans(s, debtorId)) loan.status = "written_off";
     for (const due of openDues(s, debtorId)) due.status = "void";
+    for (const due of openDues(s).filter(d => d.to === debtorId)) { due.status = "void"; due.note = `${debtor.name} went bankrupt`; }
     for (const f of s.filings) if (isOpenFiling(f) && f.parties.includes(debtorId)) { f.status = "void"; f.note = `Void: ${debtor.name} went bankrupt.`; }
+    voidAuctions(s, a => a.sellerId === debtorId, `${debtor.name} went bankrupt`);
     closeReviews(s, debtorId, `${debtor.name} went bankrupt`);
     log(s, "bankrupt", `${debtor.name} went bankrupt to ${nameOf(s, creditorId)}.`, { debtorId, creditorId });
     if (activePlayers(s).length <= 1) finish(s, "last company standing");
@@ -1894,7 +2416,7 @@ export function validate(s) {
     && (e.factor === undefined || (typeof e.factor === "number" && e.factor >= 0 && e.factor <= 10)) && (e.amount === undefined || int(e.amount, 0, 100_000));
   if (!s.events.every(story)) invalid("Invalid breaking news.");
   if (!int(s.round, 1)) invalid("Invalid round.");
-  if (!s.settings || !Object.hasOwn(REGULATOR_MODES, String(s.settings.regulator))) invalid("Invalid game settings.");
+  if (!s.settings || !Object.hasOwn(REGULATOR_MODES, String(s.settings.regulator)) || !Object.hasOwn(POT_SHARES, String(s.settings.potShare))) invalid("Invalid game settings.");
   if (!s.stocks || typeof s.stocks !== "object" || !s.props || typeof s.props !== "object") invalid("This is not a Boardroom Chaos game.");
   const ids = new Set();
   for (const p of s.players) {
@@ -1922,8 +2444,30 @@ export function validate(s) {
     const held = Object.values(stock.holdings).reduce((sum, n) => sum + n, 0);
     if (held !== stock.outstanding) invalid(`${stock.ticker} holdings do not add up.`);
     if (stock.outstanding > stock.authorized) invalid(`${stock.ticker} exceeds its authorized shares.`);
-    if (Object.keys(stock.holdings).some(id => !ids.has(id))) invalid(`Unknown ${stock.ticker} shareholder.`);
+    if (Object.keys(stock.holdings).some(id => !ids.has(id) && id !== BANK)) invalid(`Unknown ${stock.ticker} shareholder.`);
+    if (Object.values(stock.holdings).some(n => !int(n, 0))) invalid(`Invalid ${stock.ticker} holding.`);
+    if (typeof stock.price !== "number" || !(stock.price >= STOCK.minPrice && stock.price <= STOCK.maxPrice)) invalid(`Invalid ${stock.ticker} price.`);
+    if (!Array.isArray(stock.revenue) || stock.revenue.length > 8 || !stock.revenue.every(r => int(r, 0, 1_000_000)) || !int(stock.flow ?? 0, -100_000, 100_000)) invalid(`Invalid ${stock.ticker} market data.`);
+    if (!Array.isArray(stock.why) || stock.why.length > 4 || !stock.why.every(w => typeof w?.label === "string" && typeof w.effect === "number")) invalid(`Invalid ${stock.ticker} market data.`);
+    if (typeof stock.fair !== "number" || !(stock.fair >= 0 && stock.fair <= STOCK.maxPrice)) invalid(`Invalid ${stock.ticker} fair value.`);
   }
+  if (s.lastMoves != null && (typeof s.lastMoves !== "object" || !int(s.lastMoves.round, 1) || !Array.isArray(s.lastMoves.moves)
+    || !s.lastMoves.moves.every(m => Object.hasOwn(s.stocks, String(m?.companyId)) && (m.analyst === undefined || (typeof m.analyst === "number" && Math.abs(m.analyst) <= MARKET.analyst * 100 + 0.001))))) invalid("Invalid market close.");
+  for (const name of ["chance", "chest"]) {
+    const d = s.decks?.[name], all = CARD_DECKS[name].map(c => c.id);
+    if (!d || !Array.isArray(d.order) || d.order.length !== all.length || new Set(d.order).size !== all.length || !d.order.every(id => all.includes(id))
+      || !int(d.next, 0, all.length) || !(d.holder === null || ids.has(d.holder))) invalid(`Invalid ${DECK_NAMES[name]} deck.`);
+  }
+  for (const p of s.players) if (["chance", "chest"].filter(name => s.decks[name].holder === p.id).length > (p.jailCards || 0)) invalid(`${p.name}'s Get Out of Jail Free cards don't match the decks.`);
+  if (s.turn?.lastCard != null && !CARD_BY_ID[s.turn.lastCard.id]) invalid("Invalid card.");
+  if (!Array.isArray(s.auctions) || s.auctions.length > 40) invalid("Invalid auctions.");
+  for (const a of s.auctions) {
+    if (typeof a?.id !== "string" || !DEEDS.some(d => d.id === a.propertyId) || !ids.has(a.sellerId) || !Object.hasOwn(AUCTION_FEES, String(a.mode)) || !AUCTION_STATUSES.has(a.status)
+      || !int(a.reserve, 0, 100_000) || !(a.pct > 0 && a.pct <= 100) || !int(a.seq, 0) || !Array.isArray(a.bids)
+      || !a.bids.every(b => ids.has(b?.playerId) && b.playerId !== a.sellerId && int(b.amount, 1, 1_000_000) && int(b.seq, 1, a.seq))) invalid("Invalid auction.");
+  }
+  const auctioned = openAuctions(s).map(a => a.propertyId);
+  if (new Set(auctioned).size !== auctioned.length) invalid("A property has two open auctions.");
   if (!ids.has(s.turn?.playerId)) invalid("Invalid turn.");
   if (s.turn.landing && !int(s.turn.landing.square, 0, BOARD_SIZE - 1)) invalid("Invalid landing square.");
   for (const f of s.filings) {
@@ -1940,7 +2484,7 @@ export function validate(s) {
       }
     }
   }
-  if (!s.loans.every(l => ids.has(l?.borrowerId)) || !s.dues.every(d => ids.has(d?.playerId)) || !s.reviews.every(r => ids.has(r?.companyId))
+  if (!s.loans.every(l => ids.has(l?.borrowerId)) || !s.dues.every(d => ids.has(d?.playerId) && (d.to === undefined || d.to === BANK || (ids.has(d.to) && (d.to !== d.playerId || d.status !== "due")))) || !s.reviews.every(r => ids.has(r?.companyId))
     || !s.passes.every(p => ids.has(p?.holderId) && ids.has(p.grantorId))) invalid("A loan, bill, review or pass names an unknown company.");
   if (s.ended && (!Array.isArray(s.ended.standings) || !s.ended.standings.every(row => ids.has(row?.id)))) invalid("Invalid final standings.");
   return true;
@@ -1982,6 +2526,18 @@ function upgrade(s) {
   if (s && s.schemaVersion === 6) {
     s.events = Array.isArray(s.events) ? s.events : [];
     if (s.settings && typeof s.settings === "object") for (const key of Object.keys(GAME_RULES)) s.settings[key] = s.settings[key] === true;
+    s.schemaVersion = 7;
+  }
+  // 2.4: prices follow the fundamentals, and shares can be sold to the exchange.
+  if (s && s.schemaVersion === 7) {
+    for (const stock of Object.values(s.stocks && typeof s.stocks === "object" ? s.stocks : {})) {
+      if (!stock || typeof stock !== "object") continue;
+      stock.revenue = [0]; stock.flow = 0; stock.why = []; stock.fair = stock.price;
+    }
+    if (s.lastMoves && typeof s.lastMoves === "object") s.lastMoves.reacted = true;
+    s.decks = freshDecks(Math.random);
+    s.auctions = [];
+    if (s.settings && typeof s.settings === "object") s.settings.potShare = DEFAULT_SETTINGS.potShare; // the table asked for a slower jackpot
     s.schemaVersion = SCHEMA_VERSION;
   }
   return s;
@@ -1995,7 +2551,7 @@ export function importGame(text) {
   let raw;
   try { raw = typeof text === "string" ? JSON.parse(text) : clone(text); } catch { invalid("That file is not a saved game (it is not valid JSON)."); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid("That file is not a saved game.");
-  const s = [5, 6, SCHEMA_VERSION].includes(raw.schemaVersion) ? upgrade(raw) : migrateV4(raw);
+  const s = [5, 6, 7, SCHEMA_VERSION].includes(raw.schemaVersion) ? upgrade(raw) : migrateV4(raw);
   assertSafeData(s);
   validate(s);
   return s;

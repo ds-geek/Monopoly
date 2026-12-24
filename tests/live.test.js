@@ -162,3 +162,92 @@ test("narration reads new ledger entries, shortened for speech, and nothing acro
   assert.equal(spoken({ type: "turn", text: "Jo is up." }), "Jo is up.");
   assert.equal(spoken({ type: "rent", text: "Alex paid $4 rent on Baltic Avenue (base rent)." }), "Alex paid $4 rent on Baltic Avenue.");
 });
+
+test("sealed bids leave the host as 'someone bid', and the viewer's copy still validates", () => {
+  let s = E.createGame(["Sam", "Alex", "Priya"], { regulator: "off" });
+  s = E.recordAuction(s, "boardwalk", "P1", 400);
+  s = E.recordAuction(s, "baltic", "P2", 60);
+  s = E.openAuction(s, { sellerId: "P1", propertyId: "boardwalk", mode: "silent" });
+  s = E.openAuction(s, { sellerId: "P2", propertyId: "baltic", mode: "public" });
+  const silent = E.auctionFor(s, "boardwalk"), open = E.auctionFor(s, "baltic");
+  s = E.placeBid(s, silent.id, "P2", 333);
+  s = E.placeBid(s, open.id, "P3", 77);
+  const text = stateMessage(s, {});
+  assert.doesNotMatch(text, /333/, "no sealed amount on the wire");
+  const seen = E.importGame(JSON.stringify(JSON.parse(text).game));
+  assert.deepEqual(seen.auctions.find(a => a.id === silent.id).bids.map(b => [b.playerId, b.hidden]), [["P2", true]]);
+  assert.equal(seen.auctions.find(a => a.id === open.id).bids[0].amount, 77, "public bids are public");
+  // After the close the bids are read out, so the snapshot shows them.
+  s = E.closeAuction(s, silent.id);
+  assert.match(stateMessage(s, {}), /333/);
+  assert.equal(liveSnapshot(s).auctions.find(a => a.id === silent.id).status, "sold");
+});
+
+test("the decks leave the host face down, and sealed bidders are listed in seat order", () => {
+  let s = E.createGame(["Sam", "Alex", "Priya", "Jo"], { regulator: "off" });
+  s = E.rollDice(s, 3, 4); // Chance
+  s = E.drawCard(s);
+  const sent = JSON.parse(stateMessage(s, {})).game;
+  assert.notDeepEqual(s.decks.chance.order, sent.decks.chance.order, "the shuffle stays on the host");
+  assert.equal(sent.decks.chance.next, 1, "how many cards are left still shows");
+  assert.doesNotThrow(() => E.importGame(JSON.stringify(sent)));
+  // Priya outbids Alex in secret: the lists show seat order, never the ranking.
+  s = E.recordAuction(s, "boardwalk", "P1", 400);
+  s = E.openAuction(s, { sellerId: "P1", propertyId: "boardwalk", mode: "silent" });
+  const a = E.auctionFor(s, "boardwalk");
+  s = E.placeBid(s, a.id, "P4", 100);
+  s = E.placeBid(s, a.id, "P3", 300);
+  s = E.placeBid(s, a.id, "P2", 200);
+  assert.deepEqual(E.sealedBidders(s, E.auctionFor(s, "boardwalk")), ["P2", "P3", "P4"]);
+});
+
+test("a player's own moves have a rate limit of their own, so chat can't starve them", () => {
+  const { join, send } = room();
+  send(join(), hostHello);
+  const viewer = join();
+  send(viewer, viewerHello("Bo", "P1"));
+  const token = "d".repeat(32);
+  const act = (i, now) => msgs(send(viewer, { t: "act", id: `m${i}`, token, move: { type: "end_turn" } }, now))[0];
+  // Chat drains the chat bucket ...
+  for (let i = 0; i < R.LIMITS.viewerBurst; i += 1) assert.equal(msgs(send(viewer, { t: "say", text: "hi" }, 1000))[0].t, "say");
+  assert.equal(msgs(send(viewer, { t: "say", text: "hi" }, 1000))[0].code, "slow_down");
+  // ... but a run of moves still goes through, up to the move bucket.
+  for (let i = 0; i < R.LIMITS.moveBurst; i += 1) assert.equal(act(i, 1000).t, "act", `move ${i}`);
+  const refused = act(99, 1000);
+  assert.equal(refused.code, "slow_moves");
+  assert.match(refused.message, /moves/);
+  assert.equal(act(100, 1000 + R.LIMITS.moveRefillMs).t, "act", "the bucket refills");
+  assert.equal(act(101, 1000 + R.LIMITS.moveRefillMs).code, "slow_moves");
+  // Partial waits add up instead of being lost.
+  assert.equal(act(102, 1000 + R.LIMITS.moveRefillMs * 1.5).code, "slow_moves");
+  assert.equal(act(103, 1000 + R.LIMITS.moveRefillMs * 2).t, "act");
+});
+
+test("claims, joins, moves and voice samples go to the host only, checked for shape and size", () => {
+  const { join, send } = room();
+  const host = join();
+  send(host, hostHello);
+  const viewer = join();
+  send(viewer, viewerHello("Bo", null));
+  const token = "c".repeat(32);
+  let now = 0;
+  const one = (msg, step = R.LIMITS.viewerRefillMs) => msgs(send(viewer, msg, (now += step)))[0];
+  assert.deepEqual(one({ t: "claim", seat: "P2", token }), { to: "host", t: "claim", from: viewer.id, name: "Bo", seat: "P2", token });
+  assert.equal(one({ t: "claim", seat: "P2" }).token, null, "a first claim has no token");
+  assert.deepEqual(one({ t: "claim", seat: null, token }), { to: "host", t: "claim", from: viewer.id, name: "Bo", seat: null, token: null }, "seat null gives the seat back, and sends no token");
+  assert.equal(one({ t: "claim" }).code, "bad_seat");
+  assert.equal(one({ t: "claim", seat: "P99x" }).code, "bad_seat");
+  assert.equal(one({ t: "claim", seat: "P2", token: "not-a-token" }).code, "bad_token");
+  assert.deepEqual(one({ t: "join", name: "  Bo\u0000  " }), { to: "host", t: "join", from: viewer.id, name: "Bo", seat: null });
+  assert.equal(one({ t: "join", name: "   " }).code, "bad_name");
+  const move = { type: "buy_shares", company: "P1", amount: 100 };
+  assert.deepEqual(one({ t: "act", id: "m1", token, move }), { to: "host", t: "act", from: viewer.id, name: "Bo", seat: null, id: "m1", token, move });
+  assert.equal(one({ t: "act", id: "m2", move }).code, "bad_move", "a move needs the seat token");
+  assert.equal(one({ t: "act", id: "<b>", token, move }).code, "bad_move");
+  assert.equal(one({ t: "act", id: "m3", token, move: [move] }).code, "bad_move");
+  assert.equal(one({ t: "act", id: "m4", token, move: { type: "pay", memo: "x".repeat(3000) } }).code, "bad_move", "moves are small");
+  const wav = `UklGR${"A".repeat(1000)}`;
+  assert.equal(one({ t: "sample", token, wav }).wav, wav);
+  assert.equal(one({ t: "sample", token, wav: "<script>" }).code, "bad_sample");
+  assert.equal(one({ t: "sample", token, wav: `UklGR${"A".repeat(R.LIMITS.sampleChars)}` }).code, "bad_sample");
+});

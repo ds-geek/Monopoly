@@ -44,7 +44,7 @@ Locally: `BC_KEYSTORE=/path/boardroom.jks BC_KEYSTORE_PASSWORD=… BC_KEY_ALIAS=
 - **Microphone.** Android asks once, the first time someone taps the mic or switches on *Listen to the table*. The device engine uses the phone's speech service (the Google app on most phones); the cloud engine records in the app itself and sends short clips to OpenRouter.
 - **Speech.** Read-aloud answers and announcements use the phone's text-to-speech engine (Settings → Accessibility → Text-to-speech on most phones).
 - **Hosting a live table.** The app needs an HTTPS relay, because Android blocks unencrypted connections from the app. Deploy the Cloudflare Worker in [`../relay`](../relay) (see the main README) and enter its address in Settings → Live table → Server.
-- **Keep the host in front.** Android pauses a backgrounded app's network after a while, so viewers see *host offline* while the host phone is locked or in another app; the table reconnects by itself when the app comes back. Settings → *Keep the screen on during a game* (on by default) helps. Run the video call on another device, or in split screen.
+- **Keep the host in front.** Android pauses a backgrounded app's network after a while, so players see *host offline* while the host phone is locked or in another app; the table reconnects by itself when the app comes back. Settings → *Keep the screen on during a game* (on by default) helps. Run the video call on another device, or in split screen.
 
 ## Icons
 

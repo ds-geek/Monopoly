@@ -62,7 +62,7 @@ test("three doubles send the player to Jail; three failed jail rolls cost bail",
     s = E.rollDice(s, 1, 2);
   }
   assert.equal(E.getPlayer(s, "P1").inJail, false);
-  assert.equal(s.pot, 50); // bail goes to Free Parking
+  assert.equal(s.pot, 25, "half the $50 bail goes into Free Parking, half to the bank");
 });
 
 test("rent: colour set doubles, houses follow the deed, own share is excluded", () => {
@@ -345,12 +345,12 @@ test("a levy scales with the deal, is paid at settlement, and stalls the deal if
   const id = s.filings[0].id;
   s = E.setCondition(s, id, { text: "Pay up.", mechanic: "levy" });
   assert.equal(s.filings[0].regulator.condition.value, 45, "5% of $900 changing hands, each side");
-  assert.equal(E.conditionEffect(s, s.filings[0]), "Each side pays a $45 levy into the Free Parking pot when it settles.");
+  assert.equal(E.conditionEffect(s, s.filings[0]), "Each side pays a $45 levy to the bank and the Free Parking pot, half each, when it settles.");
   s = E.signFiling(E.signFiling(s, id, "P1"), id, "P2");
   const pot = s.pot, p1 = cash(s, "P1"), p2 = cash(s, "P2");
   s = endRound(endRound(s));
   assert.equal(s.filings[0].status, "settled");
-  assert.equal(s.pot - pot >= 90, true, "both levies went into the pot");
+  assert.equal(s.pot - pot, 44, "half of each $45 levy (rounded down) went into the pot");
   assert.equal(cash(s, "P1") <= p1 - 500 - 45 + 200 * 2, true);
   assert.ok(cash(s, "P2") >= p2 + 500 - 45 - 1, "the seller got the price, less its levy");
   // A side that can't pay stalls the deal instead of settling it for free.
@@ -428,18 +428,21 @@ test("buying shares at the market price: whole shares, the total rounded to the 
   s = JSON.parse(JSON.stringify(s));
   s.stocks.P2.price = 14.37;
   s = E.importGame(JSON.stringify(s));
-  assert.deepEqual(E.shareQuote(s, "P2", 150), { shares: 10, price: 14.37, cost: 144, available: 50 });
+  // Ten shares lift the price 5% as they fill: the order pays the average, $14.73, and $147.29 rounds to $147.
+  assert.deepEqual(E.shareQuote(s, "P2", 150), { shares: 10, price: 14.37, avg: 14.73, after: 15.09, cost: 147, available: 50, exchange: 0, issued: 10, toExchange: 0, toCompany: 147 });
   const sam = cash(s, "P1"), alex = cash(s, "P2");
   s = E.buyShares(s, "P1", "P2", 150);
   assert.equal(E.holding(s, "P2", "P1"), 10);
   assert.equal(s.stocks.P2.outstanding, 110);
-  assert.equal(cash(s, "P1"), sam - 144);
-  assert.equal(cash(s, "P2"), alex + 144);
-  assert.throws(() => E.buyShares(s, "P2", "P2", 100), /can't buy its own new shares/);
+  assert.equal(cash(s, "P1"), sam - 147);
+  assert.equal(cash(s, "P2"), alex + 147);
+  assert.equal(s.stocks.P2.price, 15.09, "buying lifts the price");
+  assert.equal(s.stocks.P2.change, 0.6, "measured from the last close, $15");
+  assert.throws(() => E.buyShares(s, "P2", "P2", 100), /can buy back only shares the exchange holds/);
   assert.throws(() => E.buyShares(s, "P1", "P2", 10), /doesn't buy one/);
   s = E.buyShares(s, "P3", "P2", 10000);
   assert.equal(s.stocks.P2.outstanding, 150, "only the authorized shares are for sale");
-  assert.throws(() => E.buyShares(s, "P4", "P2", 100), /no new shares left/);
+  assert.throws(() => E.buyShares(s, "P4", "P2", 100), /has no shares for sale/);
   assert.throws(() => E.buyShares(E.transfer(game(), "P1", "P3", 1450), "P1", "P2", 150), /cannot pay/);
 });
 

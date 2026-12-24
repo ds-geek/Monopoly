@@ -9,6 +9,7 @@
  */
 import { transcribeTable, aiReady } from "./ai.js";
 import { nativeSpeech, BrowserRecognition, downsample, encodeWav } from "./speech.js";
+import { languageId, recognizerLocale } from "./language.js";
 
 const AudioCtx = () => globalThis.AudioContext || globalThis.webkitAudioContext;
 const MIC = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
@@ -28,9 +29,11 @@ export function pickEngine(setting = "auto") {
   return e.cloud ? "cloud" : e.device ? "device" : null;
 }
 
-export function startListening({ engine, language = "en-US", onLine, onState = () => {}, players = () => [], samples = () => [], canSpend = () => true }) {
-  if (engine === "cloud") return cloudLoop({ language, onLine, onState, players, samples, canSpend });
-  if (engine === "device") return nativeSpeech() ? nativeLoop({ language, onLine, onState }) : browserLoop({ language, onLine, onState });
+/** language: the table's (en, mixed or hi); locale: the device recognizer's, which follows the language unless given. */
+export function startListening({ engine, language = "en", locale = "", onLine, onState = () => {}, players = () => [], samples = () => [], canSpend = () => true }) {
+  const lang = languageId(language), tag = locale || recognizerLocale(lang);
+  if (engine === "cloud") return cloudLoop({ language: lang, onLine, onState, players, samples, canSpend });
+  if (engine === "device") return nativeSpeech() ? nativeLoop({ language: tag, onLine, onState }) : browserLoop({ language: tag, onLine, onState });
   throw new Error("Listening is not available here. Add an OpenRouter key for cloud listening, or use Chrome.");
 }
 
@@ -122,7 +125,7 @@ function cloudLoop({ language, onLine, onState, players, samples, canSpend }) {
     queue = []; queuedSamples = 0;
     onState("transcribing");
     try {
-      const lines = await transcribeTable(encodeWav(downsample(clip, rate), 16000), { players: players(), samples: samples(), language: language.slice(0, 2) });
+      const lines = await transcribeTable(encodeWav(downsample(clip, rate), 16000), { players: players(), samples: samples(), language });
       failures = 0;
       for (const line of lines) onLine(line);
     } catch (error) {
