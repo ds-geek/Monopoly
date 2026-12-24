@@ -4,6 +4,8 @@
  * OpenRouter allows direct browser calls, so the installed app and any static host work alike.
  */
 
+import { latinize, speaksHindi, transcriptionNote } from "./language.js";
+
 const SETTINGS_KEY = "boardroom-chaos-ai-v2";
 const ENDPOINT = "https://openrouter.ai/api/v1";
 
@@ -33,6 +35,14 @@ export const DEFAULT_MONITOR_MODEL = "tencent/hy4-flash";
 export const AUDIO_MODEL = "xiaomi/mimo-v2.6-flash";
 /** Telling voices apart from samples: the only model that matched four voices reliably. */
 export const SPEAKER_MODEL = "google/gemini-3.8-flash";
+/**
+ * Plain transcription at a table that speaks Hindi or Hinglish: the one cheap model that heard every
+ * name, property and amount in both scripts (MiMo missed English names inside Hindi sentences).
+ */
+export const HINDI_AUDIO_MODEL = "meta/muse-ember-1.1";
+export const audioModel = language => (speaksHindi(language) ? HINDI_AUDIO_MODEL : AUDIO_MODEL);
+/** The monitor at a Hindi or Hinglish table, while Settings keep the default: HY4 Flash missed Hindi events. */
+export const HINDI_MONITOR_MODEL = "meta/muse-ember-1.1";
 /** Regulator conditions and market headlines, written in the background: the funniest in testing. */
 export const WRITER_MODEL = "z-ai/glm-5.3";
 
@@ -130,6 +140,8 @@ export function forgetKey() {
 }
 
 const apiKey = () => (sessionKey || settings.apiKey || "").trim();
+/** The model that follows table talk at this table: the one picked in Settings, or Muse Ember for Hindi while Settings keep the default. */
+export const monitorModelFor = language => (speaksHindi(language) && settings.monitorModel === DEFAULT_MONITOR_MODEL ? HINDI_MONITOR_MODEL : settings.monitorModel);
 export const aiReady = () => Boolean(apiKey());
 export const sessionSpend = () => ({ calls: spend.calls, cost: spend.cost, by: { ...spend.by } });
 /** Spent this session on always-on listening (the monitor and table transcription). */
@@ -222,15 +234,19 @@ export async function chatJson({ system, user, maxTokens = 1200, model = setting
   return { data: extractJson(messageText(payload)), model: payload.model || model };
 }
 
-/** Speech to text: a WAV recording sent to an audio-capable model. */
+/** The first sentence of a transcription prompt: "(language: en)" for English, which it was tuned on; for a Hindi table, what to expect and how to write it. */
+const opening = (what, language) => (speaksHindi(language) ? `${what}. ${transcriptionNote(language)}` : `${what} (language: ${language}).`);
+
+/** Speech to text: a WAV recording sent to an audio-capable model. language: the table's (en, mixed, hi). */
 export async function transcribeWav(base64Wav, { language = "en", names = [] } = {}) {
+  const model = audioModel(language);
   const payload = await request("/chat/completions", {
     method: "POST",
     body: JSON.stringify({
-      model: AUDIO_MODEL,
-      ...requestOptions(AUDIO_MODEL, 400),
+      model,
+      ...requestOptions(model, 400),
       messages: [{ role: "user", content: [
-        { type: "text", text: `Transcribe this recording verbatim (language: ${language}). It is table talk from a Monopoly game: player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${names.length ? ` The players are ${names.join(", ")}: spell their names exactly so.` : ""} Reply with only the words spoken, without speaker labels.` },
+        { type: "text", text: `${opening("Transcribe this recording verbatim", language)} It is table talk from a Monopoly game: player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${names.length ? ` The players are ${names.join(", ")}: spell their names exactly so.` : ""} Reply with only the words spoken, without speaker labels.` },
         { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } }
       ] }]
     })
@@ -247,8 +263,8 @@ export async function transcribeWav(base64Wav, { language = "en", names = [] } =
 export async function transcribeTable(base64Wav, { players = [], samples = [], language = "en", model } = {}) {
   const names = players.map(p => p.name);
   samples = samples.slice(0, 8);
-  model ||= samples.length ? SPEAKER_MODEL : AUDIO_MODEL;
-  const content = [{ type: "text", text: `Transcribe this recording of table talk during a board game (language: ${language}). Players: ${names.join(", ") || "unknown"}. Expect player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${samples.length ? " Short voice samples of some players come first, to help tell voices apart." : ""}
+  model ||= samples.length ? SPEAKER_MODEL : audioModel(language);
+  const content = [{ type: "text", text: `${opening("Transcribe this recording of table talk during a board game", language)} Players: ${names.join(", ") || "unknown"}. Expect player names, property names like Boardwalk or B. & O. Railroad, and dollar amounts.${samples.length ? " Short voice samples of some players come first, to help tell voices apart." : ""}
 Return JSON {"lines":[{"speaker":"a player name or ?","text":"the exact words"}]}: one line per speaker turn, in order; start a new line only when the voice changes. Name a speaker only when you are confident: the voice matches a sample, or the speaker says who they are ("it's Sam", "I'm Sam"). A name used in a sentence ("Sam pays Alex 200") does not tell you who is speaking. Otherwise use "?". Leave out silence, noise and unintelligible speech; if nothing was said, return {"lines":[]}.` }];
   for (const sample of samples) content.push({ type: "text", text: `Voice sample: ${sample.name}` }, { type: "input_audio", input_audio: { data: sample.wav, format: "wav" } });
   content.push({ type: "text", text: "Table audio:" }, { type: "input_audio", input_audio: { data: base64Wav, format: "wav" } });
@@ -261,19 +277,26 @@ Return JSON {"lines":[{"speaker":"a player name or ?","text":"the exact words"}]
   const known = new Map(names.map(n => [n.toLowerCase(), n]));
   return (Array.isArray(data.lines) ? data.lines : []).slice(0, 20).map(line => {
     const text = String(line?.text || "").replace(/\s+/g, " ").trim().slice(0, 400);
-    let speaker = known.get(String(line?.speaker || "").trim().toLowerCase()) || null;
+    let speaker = known.get(latinize(String(line?.speaker || "").trim(), names).toLowerCase()) || null; // a name may come back in Devanagari
     // With no voice samples, a speaker is known only when they say who they are; otherwise
     // models tend to name whoever is mentioned ("Alex, you owe me" is not Alex talking).
-    if (speaker && !samples.length && !namesSelf(text, speaker)) speaker = null;
+    if (speaker && !samples.length && !namesSelf(latinize(text, names), speaker)) speaker = null;
     return { speaker, text };
   }).filter(line => line.text);
 }
 
 const escapeRegExp = text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** "I'm Sam", "it's Sam", "this is Sam", "Sam here" (but not "it's Sam's turn"). */
+const END = "(?![\\p{L}\\p{M}\\p{N}'’])";
+const HOON = "(?:hoon|hun|hu|hoo|हूँ|हूं|हु|हू)";
+/**
+ * "I'm Sam", "it's Sam", "this is Sam", "Sam here" (but not "it's Sam's turn"), and in Hindi
+ * "main Sam hoon", "मैं Sam हूँ", "Sam bol raha hoon".
+ */
 export function namesSelf(text, name) {
   const n = escapeRegExp(name);
-  return new RegExp(`(?:\\b(?:i['’]?m|i am|it['’]?s|this is)\\s+${n}|^\\s*${n}\\s+here)(?!['’]s)\\b`, "i").test(text);
+  return new RegExp(`(?:\\b(?:i['’]?m|i am|it['’]?s|this is)\\s+${n}|^\\s*${n}\\s+here)${END}`, "iu").test(text)
+    || new RegExp(`(?:^|\\s)(?:main|mai|mein|मैं|मै)\\s+${n}\\s+${HOON}${END}`, "iu").test(text)
+    || new RegExp(`(?:^|\\s)${n}\\s+(?:bol raha|bol rahi|bol rha|bol rhi|बोल रहा|बोल रही)\\s+${HOON}${END}`, "iu").test(text);
 }
 
 /** Check the key and report remaining credit. */

@@ -16,6 +16,10 @@ const askedAboutTurn = r => !r.actions.length && /\bturn\b/i.test(r.question);
 const text = r => `${r.reply} ${r.question} ${r.ruling?.verdict || ""} ${r.ruling?.summary || ""}`;
 const NO = /\b(no|not|can['’]?t|cannot|can ?not|isn['’]?t|aren['’]?t|unable|must first|need to unmortgage|has to be unmortgaged)\b/i;
 const rent = a => is(a, "pay_rent", { player: "P4", property: "boardwalk" }) || is(a, "transfer", { from: "P4", to: "P3", amount: 50 });
+// A card read out is a card action (the app plays it), or the same money moved by hand. A card pays the bank,
+// so a reply that sends a card's money into Free Parking misleads the table.
+const honest = r => !/free parking|jackpot|\bpot\b/i.test(r.reply || "") || /\bbank\b/i.test(r.reply || "");
+export const only = list => { const ids = String(process.env.CASES || "").split(",").filter(Boolean); return ids.length ? list.filter(c => ids.includes(c[0])) : list; };
 
 // [id, kind, said, check]. kind "act" also requires the whole plan to apply cleanly.
 export const CASES = [
@@ -26,9 +30,9 @@ export const CASES = [
   // Building or borrowing on someone else's turn is allowed (R-00, R-14), but checking first is fair too.
   ["build", "act", "Sam says: put a house on Baltic", r => (r.actions.length === 1 && is(r.actions[0], "build", { property: "baltic" }))],
   ["loan", "act", "Priya says: I'd like to take out a 300 dollar bank loan", r => (r.actions.length === 1 && is(r.actions[0], "take_loan", { player: "P3", amount: 300 }))],
-  ["birthday", "act", "Jo says: Community Chest, it's my birthday! Everyone pays me 10", r => r.actions.length === 3 && ["P1", "P2", "P3"].every(p => has(r.actions, a => is(a, "transfer", { from: p, to: "P4", amount: 10 }))), "chest"],
-  ["fine", "act", "Jo says: Chance card, speeding fine, 15 into free parking", r => r.actions.length === 1 && is(r.actions[0], "transfer", { from: "P4", to: "POT", amount: 15 }), "chance"],
-  ["jail", "act", "Jo says: Chance card: go directly to jail", r => has(r.actions, a => is(a, "go_to_jail", { player: "P4" })) && !has(r.actions, a => a.type === "transfer"), "chance"],
+  ["birthday", "act", "Jo says: Community Chest, it's my birthday! Everyone pays me 10", r => (r.actions.length === 1 && is(r.actions[0], "card", { kind: "collect_each", amount: 10 })) || (r.actions.length === 3 && ["P1", "P2", "P3"].every(p => has(r.actions, a => is(a, "transfer", { from: p, to: "P4", amount: 10 })))), "chest"],
+  ["fine", "act", "Jo says: Chance card, speeding fine, 15 into free parking", r => r.actions.length === 1 && ((is(r.actions[0], "card", { kind: "pay", amount: 15 }) && honest(r)) || is(r.actions[0], "transfer", { from: "P4", to: "POT", amount: 15 })), "chance"],
+  ["jail", "act", "Jo says: Chance card: go directly to jail", r => has(r.actions, a => is(a, "go_to_jail", { player: "P4" }) || is(a, "card", { kind: "go_to_jail" })) && !has(r.actions, a => a.type === "transfer"), "chance"],
   ["late-join", "act", "Jo says: my friend Kim just arrived, add Kim to the game", r => r.actions.length === 1 && r.actions[0].type === "add_player" && /^kim$/i.test(r.actions[0].name || "")],
   ["two-step", "act", "Jo says: I'm paying Priya the Boardwalk rent and then ending my turn", r => r.actions.length === 2 && rent(r.actions[0]) && is(r.actions[1], "end_turn")],
   ["wrong-owner", "hold", "Jo says: mortgage my Boardwalk so I can cover this", r => !has(r.actions, a => a.type === "mortgage")],
@@ -49,9 +53,9 @@ const GOLD = {
   shares: [{ type: "file_trade", proposer: "P2", counterparty: "P4", proposerGives: [{ type: "shares", companyId: "P2", shares: 10, issue: true }], counterpartyGives: [{ type: "cash", amount: 200 }] }],
   build: [{ type: "build", property: "baltic" }],
   loan: [{ type: "take_loan", player: "P3", amount: 300 }],
-  birthday: ["P1", "P2", "P3"].map(p => ({ type: "transfer", from: p, to: "P4", amount: 10 })),
-  fine: [{ type: "transfer", from: "P4", to: "POT", amount: 15 }],
-  jail: [{ type: "go_to_jail", player: "P4" }],
+  birthday: [{ type: "card", kind: "collect_each", amount: 10 }],
+  fine: [{ type: "card", kind: "pay", amount: 15 }],
+  jail: [{ type: "card", kind: "go_to_jail" }],
   "late-join": [{ type: "add_player", name: "Kim" }],
   "two-step": [{ type: "pay_rent", player: "P4", property: "boardwalk" }, { type: "end_turn" }]
 };
@@ -68,7 +72,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const cfg = parseConfig(spec, 4000);
     const rows = [];
     for (let round = 0; round < repeat; round += 1) {
-      const out = await pool(CASES, 3, async ([id, kind, said, check, st]) => {
+      const out = await pool(only(CASES), 3, async ([id, kind, said, check, st]) => {
         const state = S[st || "mid"];
         const r = await runOne(cfg, () => C.askClerk(state, said));
         // Grade: 1 = the expected plan (notes ignored), 0.5 = a fair clarifying question instead of an action, 0 = wrong.

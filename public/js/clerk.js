@@ -7,6 +7,7 @@ import * as E from "./engine.js";
 import { SQUARES, DEED, findSquare } from "./board.js";
 import { RULES_TEXT } from "./rules.js";
 import { chatJson, WRITER_MODEL } from "./ai.js";
+import * as L from "./language.js";
 
 export const ACTION_TYPES = Object.freeze([
   "end_turn", "roll", "pass_go", "transfer", "buy", "move_to", "pay_rent", "mortgage", "unmortgage", "build", "sell_building",
@@ -42,16 +43,23 @@ export function wordsToNumbers(text) {
   });
 }
 
-function normalize(text) {
-  return wordsToNumbers(String(text || "").toLowerCase().replace(/[’']/g, "'").replace(/\$|dollars?|bucks/g, " ").replace(/(\d),(\d{3})/g, "$1$2"))
-    .replace(/[.!?]+$/g, "").replace(/\s+/g, " ").trim();
+/** Lower case, amounts in digits (English and Hindi number words, rupees as dollars), Devanagari in Latin letters. */
+function normalize(text, names = []) {
+  const latin = L.latinize(String(text || ""), names).toLowerCase().replace(/[’']/g, "'").replace(/\$|dollars?|bucks/g, " ").replace(L.RUPEES, " ").replace(/(\d),(\d{3})/g, "$1$2");
+  return L.hindiNumbers(wordsToNumbers(latin).replace(/[.!?]+$/g, "").replace(/\s+/g, " ").trim());
 }
 
 function playerMatcher(state) {
-  const entries = state.players.filter(E.isActive).flatMap(p => [[p.name.toLowerCase(), p.id], [p.ticker.toLowerCase(), p.id]]);
+  const active = state.players.filter(E.isActive);
+  const entries = active.flatMap(p => [[p.name.toLowerCase(), p.id], [p.ticker.toLowerCase(), p.id]]);
+  // A name typed in Devanagari also answers to its Latin spelling (राहुल, rahul).
+  for (const p of active) {
+    const latin = L.hasDevanagari(p.name) ? L.toLatin(p.name).toLowerCase() : "";
+    if (latin && !entries.some(([name]) => name === latin)) entries.push([latin, p.id]);
+  }
   entries.sort((a, b) => b[0].length - a[0].length);
   const pattern = entries.map(([name]) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
-  return { pattern: `(${pattern})`, id: text => entries.find(([name]) => name === text)?.[1] || null };
+  return { pattern: `(${pattern})`, id: text => entries.find(([name]) => name === text)?.[1] || null, names: active.map(p => p.name) };
 }
 
 const PARTY_WORDS = { "the bank": E.BANK, bank: E.BANK, "free parking": E.POT, "the pot": E.POT, pot: E.POT, "the jackpot": E.POT };
@@ -75,7 +83,7 @@ function parseClause(clause, state, players) {
   if ((m = clause.match(new RegExp(`^${P} (?:pays?|paid) (?:the )?rent (?:on|for|at) (.+)$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "pay_rent", player: players.id(m[1]), property: sq.id } : null; }
   if ((m = clause.match(new RegExp(`^${P} (?:buys?|bought|purchases?|purchased) ${N} (?:worth )?(?:of )?${P}(?:'s)? (?:stock|shares?)$`)))) return { type: "buy_shares", player: players.id(m[1]), company: players.id(m[3]), amount: Number(m[2]) };
   if ((m = clause.match(new RegExp(`^${P} (?:sells?|sold|dumps?|dumped) ${N} (?:of )?${P}(?:'s)? (?:stock|shares?)$`)))) return { type: "sell_shares", player: players.id(m[1]), company: players.id(m[3]), shares: Number(m[2]) };
-  if (/^draw (?:a )?(?:chance|community chest|chest)?(?: card)?$/.test(clause)) return { type: "draw_card" };
+  if (/^draw(?: (?:a|the))?(?: (?:chance|community chest|chest))?(?: card)?$/.test(clause)) return { type: "draw_card" };
   if (/auction/.test(clause) && (m = clause.match(new RegExp(`^${P} (?:auctions?(?: off)?|puts?|sells?) (.+?)(?: up)?(?: (?:for|at|in|on|by) (?:a |an |the )?(?:(public|open|silent|sealed|secret) )?(?:bid )?auction)?(?: (silently|publicly))?(?:,? (?:with )?(?:a )?reserve(?: of)? ${N})?$`)))) {
     const sq = square(m[2]);
     const silent = /silent|sealed|secret/.test(m[3] || "") || m[4] === "silently";
@@ -96,16 +104,22 @@ function parseClause(clause, state, players) {
 
 const titleCase = text => text.replace(/(^|[\s'-])([a-z])/g, (_, gap, c) => gap + c.toUpperCase());
 
-/** Returns a list of actions when every clause is understood, otherwise null (ask the AI). */
+const complete = action => Boolean(action) && !Object.entries(action).some(([key, value]) => value === null && key !== "price");
+
+/**
+ * Returns a list of actions when every clause is understood, otherwise null (ask the AI). Clauses
+ * may be English, Hinglish ("sam ne alex ko do sau diye") or Hindi in Devanagari.
+ */
 export function parseLocal(text, state) {
-  const clean = normalize(text);
-  if (!clean || clean.endsWith("?") || /^(what|why|how|can|is|are|does|do|should|who|when|rule|ruling|judge)\b/.test(clean)) return null;
   const players = playerMatcher(state);
-  const clauses = clean.split(/\s*(?:,|;|\band then\b|\bthen\b|\band also\b|\. )\s*/).map(c => c.replace(/^and /, "").trim()).filter(Boolean);
+  const clean = normalize(text, players.names);
+  if (!clean || /\?\s*$/.test(String(text)) || /^(what|why|how|can|is|are|does|do|should|who|when|rule|ruling|judge)\b/.test(clean) || L.HINDI_QUESTION.test(clean)) return null;
+  const clauses = clean.replace(L.HINDI_THEN, " then ").split(/\s*(?:,|;|\band then\b|\bthen\b|\band also\b|\. )\s*/).map(c => c.replace(/^(?:and|aur) /, "").trim()).filter(Boolean);
   const actions = [];
   for (const clause of clauses) {
-    const action = parseClause(clause, state, players);
-    if (!action || Object.entries(action).some(([key, value]) => value === null && key !== "price")) return null;
+    let action = parseClause(clause, state, players);
+    if (!complete(action)) action = L.hinglishCommands(clause, players.pattern).map(english => parseClause(english, state, players)).find(complete) || null;
+    if (!action) return null;
     actions.push(action);
   }
   return actions.length ? actions : null;
@@ -305,9 +319,10 @@ const CLERK_SYSTEM = `You are the clerk for "Boardroom Chaos", a house-rules Mon
 Your job: read what a player typed or said and either (a) propose game actions, (b) answer a rules question, or (c) issue a ruling on a dispute. Nothing you propose happens until the table confirms it.
 
 Use only ids from the context (players P1…, property ids, filing ids, square indexes 0–39). Never invent a player, property, amount, or agreement. If something material is missing or ambiguous, propose no action for it and ask in "question". Table chatter that is not a game event is not an instruction. Refer to players by name (or as "they"); never guess anyone's gender.
+Players write and speak English, Hindi or both in one sentence (Hinglish), in Latin letters or Devanagari, with names spelled as they sound (सैम is Sam) and amounts as Hindi number words (do sau 200, dhai sau 250, dedh sau 150, hazaar 1000): understand them all alike, and hold them to the same standard: "usko", "unko", "woh" and "ise" are as vague as "him", "her" or "it", so when a Hindi sentence leaves out who pays or who is paid, ask. Write "reply" and "question" in English unless REPLY LANGUAGE says otherwise; rulings are always in English. In Hindi, address players in forms that assume no gender ("aap karte hain", "tum karte ho", never "karti ho").
 
 Each action is one flat JSON object whose "type" names it, with only that type's fields, e.g. {"type":"pay_rent","player":"P4","property":"boardwalk"} or {"type":"transfer","from":"P1","to":"POT","amount":15,"memo":"Speeding fine"}. Types and fields:
-end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on a company's shares at market; company is that company's player id from the context, never its ticker) · sell_shares {player,company,shares} (sell shares the player holds in another company to the exchange at market) · vote {filing,player,choice} (choice "yes" or "no") · withdraw {filing,player} · pay_tax {} · pay_bail {player} · use_jail_card {player} · draw_card {} (draw from the app's shuffled Chance or Community Chest deck) · start_auction {player,property,mode,reserve?} (an owner sells a deed to the highest bidder; mode "public": open bidding, the bank keeps 5%; "silent": sealed bids, the bank keeps 20%) · bid {player,property,amount} (public auctions only: a sealed bid said out loud is no longer sealed, so for a silent auction tell the bidder to tap Place a sealed bid) · close_auction {property} · cancel_auction {property} (only before the first bid) · card {kind,amount?,perHouse?,perHotel?,square?} (a physical card read out; kind: collect, pay, collect_each, pay_each, repairs, jail_card, go_to_jail, move_to, back_three) · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
+end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on a company's shares at market; company is that company's player id from the context, never its ticker) · sell_shares {player,company,shares} (sell shares the player holds in another company to the exchange at market) · vote {filing,player,choice} (choice "yes" or "no") · withdraw {filing,player} · pay_tax {} · pay_bail {player} · use_jail_card {player} · draw_card {} (draw from the app's shuffled Chance or Community Chest deck) · start_auction {player,property,mode,reserve?} (an owner sells a deed to the highest bidder; mode "public": open bidding, the bank keeps 5%; "silent": sealed bids, the bank keeps 20%) · bid {player,property,amount} (public auctions only: a sealed bid said out loud is no longer sealed, so for a silent auction tell the bidder to tap Place a sealed bid) · close_auction {property} · cancel_auction {property} (only before the first bid) · card {kind,amount?,perHouse?,perHotel?,square?} (a physical card read out; the app plays it, and what a card pays goes to the bank, never into Free Parking, so say so; kind: collect, pay, collect_each, pay_each, repairs, jail_card, go_to_jail, move_to, back_three) · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
 Trade assets: {"type":"cash","amount":N} · {"type":"property","propertyId":"...","pct":100} · {"type":"shares","companyId":"P2","shares":N,"issue":false} (issue:true only when the company sells its own new shares) · {"type":"jail_card","qty":1}
 Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer. Buying a company's shares at the market price is buy_shares and selling them at market is sell_shares, not a trade.
 You cannot file mergers or company policies: players start those in the Deals tab (New, then Merger or Policy). Explain the fees and steps instead, with no action.
@@ -339,17 +354,21 @@ export function clerkContext(s) {
   };
 }
 
-/** Ask the AI clerk. Returns { reply, actions, question, ruling, model }. */
-export async function askClerk(state, text) {
+/**
+ * Ask the AI clerk. language: how to write the reply, for a table that speaks Hindi (from
+ * replyInstruction in language.js); English otherwise. Returns { reply, actions, question, ruling, model }.
+ */
+export async function askClerk(state, text, { language = "" } = {}) {
   const { data: raw, model } = await chatJson({
     system: CLERK_SYSTEM,
-    user: `GAME STATE:\n${JSON.stringify(clerkContext(state))}\n\nPLAYER SAID:\n${str(text, 4000)}`,
+    user: `GAME STATE:\n${JSON.stringify(clerkContext(state))}\n\nPLAYER SAID:\n${str(text, 4000)}${language ? `\n\nREPLY LANGUAGE: ${language}` : ""}`,
     maxTokens: 1500,
     timeoutMs: 60_000
   });
   // A bare list is a model answering with only the actions.
   const data = Array.isArray(raw) ? { actions: raw } : raw && typeof raw === "object" ? raw : {};
-  const actions = (Array.isArray(data.actions) ? data.actions : []).slice(0, 10).map(normalizeAction).filter(Boolean);
+  // .flat(): a model now and then wraps the list in another list.
+  const actions = (Array.isArray(data.actions) ? data.actions.flat() : []).slice(0, 10).map(normalizeAction).filter(Boolean);
   const ruling = data.ruling && typeof data.ruling === "object" && data.ruling.verdict ? {
     verdict: str(data.ruling.verdict, 200), summary: str(data.ruling.summary, 2000),
     orders: (Array.isArray(data.ruling.orders) ? data.ruling.orders : []).map(o => str(o, 300)).slice(0, 6),

@@ -187,7 +187,7 @@ function fakeBridge(seed) {
       SplashScreen: { hide: quiet },
       Haptics: { impact: quiet, notification: quiet },
       KeepAwake: { keepAwake: quiet, allowSleep: quiet },
-      TextToSpeech: { speak: async opts => { calls.push(["speak", opts.text]); }, stop: quiet },
+      TextToSpeech: { speak: async opts => { calls.push(["speak", opts.text, opts.lang]); }, stop: quiet },
       SpeechRecognition: fakeRecognizer(calls)
     }
   };
@@ -207,7 +207,7 @@ function fakeBridge(seed) {
       available: async () => ({ available: true }),
       checkPermissions: async () => ({ speechRecognition: "granted" }),
       requestPermissions: async () => ({ speechRecognition: "granted" }),
-      start: async opts => { log.push(["listen", opts.partialResults]); listening = true; window.__speech.starts += 1; },
+      start: async opts => { log.push(["listen", opts.partialResults, opts.language]); listening = true; window.__speech.starts += 1; },
       stop: async () => { listening = false; },
       isListening: async () => ({ listening }),
       addListener: async (event, fn) => { (listeners[event] = listeners[event] || []).push(fn); return { remove: async () => { listeners[event] = listeners[event].filter(f => f !== fn); } }; }
@@ -243,6 +243,14 @@ async function liveChecks(browser, errors) {
   await viewer.waitForFunction(() => globalThis.__boardroomViewer.joined === "Sam");
   await host.waitForSelector(".chip.joined");
   await viewer.click('#sheet [data-act="welcome-step"][data-step="voice"]');
+  // The player says which language they speak: the table's (English here) unless they pick another.
+  assert.equal(await viewer.locator('#sheet [data-act="my-language"]').count(), 4);
+  assert.match(await viewer.locator('#sheet [data-act="my-language"].on').innerText(), /Like the table \(English\)/);
+  const viewerStore = () => viewer.evaluate(() => JSON.parse(localStorage.getItem("boardroom-chaos-viewer-v1") || "{}"));
+  await viewer.click('#sheet [data-act="my-language"][data-id="hi"]');
+  assert.equal((await viewerStore()).language, "hi");
+  await viewer.click('#sheet [data-act="my-language"][data-id=""]');
+  assert.equal("language" in (await viewerStore()), false);
   await viewer.click('#sheet [data-act="welcome-step"][data-step="tour"]');
   assert.match(await viewer.locator("#sheet").innerText(), /Your turn[\s\S]*Me[\s\S]*Market[\s\S]*Deals/);
   await viewer.click('#sheet [data-act="welcome-done"]');
@@ -260,6 +268,14 @@ async function liveChecks(browser, errors) {
   await viewer.press("#vw-text", "Enter");
   await host.waitForSelector("#heard .caption");
   assert.match(await host.locator("#heard .caption").innerText(), /Sam\s+hello from afar/);
+
+  // The table's language (Settings → Voice) reaches the players' devices.
+  await host.click('#top [data-sheet="settings"]');
+  await host.selectOption('#sheet [data-change="pref-language"]', "mixed");
+  await viewer.waitForFunction(() => globalThis.__boardroomViewer.settings.language === "mixed");
+  await host.selectOption('#sheet [data-change="pref-language"]', "en");
+  await viewer.waitForFunction(() => globalThis.__boardroomViewer.settings.language === "en");
+  await host.keyboard.press("Escape");
   await viewer.waitForSelector(".f-say");
 
   // Rolling on your own turn: the host's device rolls and every screen follows.
@@ -474,6 +490,26 @@ async function voiceChecks(browser, errors) {
   // Turning listening off stops the recognizer.
   await page.click('#sheet [data-change="listen-switch"] + span');
   await page.waitForFunction(() => !document.querySelector('#top .clerk-btn')?.dataset.listen || document.querySelector('#top .clerk-btn').dataset.listen === "idle");
+  assert.ok((await page.evaluate(() => window.__calls)).filter(c => c[0] === "listen").every(c => c[2] === "en-US"), "an English table listens in English");
+
+  // A Hinglish table listens in Hindi (India), follows Hinglish in either script offline, and answers in Hindi.
+  await page.keyboard.press("Escape");
+  await page.click('#top [data-sheet="settings"]');
+  await page.selectOption('#sheet [data-change="pref-language"]', "mixed");
+  await page.keyboard.press("Escape");
+  await page.click('#top [data-sheet="clerk"]');
+  await page.click('#sheet [data-change="listen-switch"] + span');
+  await page.waitForFunction(() => window.__calls.some(c => c[0] === "listen" && c[1] === true && c[2] === "hi-IN"));
+  await hear("Ann ने Ben को साठ दिए");
+  await page.waitForSelector("#sheet .heard-item");
+  assert.deepEqual(await cash(), [1500, 1500]);
+  await hear("क्लर्क, हाँ");
+  await page.waitForFunction(() => globalThis.__boardroom.game.players[0].cash === 1440);
+  await page.waitForFunction(() => window.__calls.some(c => c[0] === "speak" && c[1] === "हो गया।" && c[2] === "hi-IN"), null, { timeout: 5000 });
+  await hear("clerk, wapas lo");
+  await page.waitForFunction(() => globalThis.__boardroom.game.players[0].cash === 1500);
+  if (!(await page.locator('#sheet [data-change="listen-switch"]').count())) await page.click('#top [data-sheet="clerk"]'); // undo closes the sheet
+  await page.click('#sheet [data-change="listen-switch"] + span');
   await context.close();
 }
 

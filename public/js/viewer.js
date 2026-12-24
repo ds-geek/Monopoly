@@ -20,6 +20,7 @@ import { rentTable, sheetFrame, sharePreview, sellPreview, whyPrice } from "./sh
 import { breakingView, diceBlock, landingCard, drawnCard, auctionCard } from "./views.js";
 import { isNative } from "./native.js";
 import { loadPrefs } from "./store.js";
+import * as L from "./language.js";
 import { esc, usd, usd2, icon, btn, field, safeColor, groupColor, changeChip, sparkline, statusChip, plural, ownersLine, buildingsBadge, assetText, die, sel, chk, pct } from "./ui.js";
 
 const STORE_KEY = "boardroom-chaos-viewer-v1";
@@ -59,7 +60,7 @@ const store = () => {
 
 const v = {
   status: "connecting", error: "", hostOnline: null, me: null, peers: [], opened: 0,
-  game: null, view: null, settings: { roll: true, talk: true, devices: false, seats: "ask", moves: "apply" },
+  game: null, view: null, settings: { roll: true, talk: true, devices: false, seats: "ask", moves: "apply", language: "en" },
   feed: [], pending: [],
   name: cleanLine(stored.name, 24), seat: null, chose: false,
   // The seat the host let this device into ({ seat, token, game }), a seat asked for, the name added to the setup.
@@ -218,8 +219,25 @@ function cleanView(view) {
 function cleanSettings(raw) {
   return {
     roll: raw?.roll !== false, talk: raw?.talk !== false, devices: raw?.devices === true,
-    seats: raw?.seats === "open" ? "open" : "ask", moves: raw?.moves === "ask" ? "ask" : "apply"
+    seats: raw?.seats === "open" ? "open" : "ask", moves: raw?.moves === "ask" ? "ask" : "apply",
+    language: L.languageId(raw?.language)
   };
+}
+
+/** The language this player speaks: their own pick on this device, or the table's (the host's Settings → Voice). */
+const myLanguage = () => (L.LANGUAGES.some(l => l.id === stored.language) ? stored.language : v.settings.language);
+const languageLabel = id => L.LANGUAGES.find(l => l.id === id)?.label || "English";
+/** Pick a language for this device ("" follows the table); the live mic starts again in it. */
+function setMyLanguage(id) {
+  if (L.LANGUAGES.some(l => l.id === id)) stored.language = id; else delete stored.language;
+  store();
+  if (v.liveMic) { stopLiveMic(); toggleLiveMic(); }
+}
+function languagePicker() {
+  const mine = L.LANGUAGES.some(l => l.id === stored.language) ? stored.language : "";
+  return `<select name="my-language" class="lang" aria-label="The language you speak" title="The language you speak">
+    <option value=""${sel("", mine)}>Like the table: ${esc(languageLabel(v.settings.language))}</option>
+    ${L.LANGUAGES.map(l => `<option value="${l.id}"${sel(l.id, mine)}>${esc(l.label)}</option>`).join("")}</select>`;
 }
 
 function cleanEvent(e) {
@@ -254,7 +272,10 @@ function receiveState(msg) {
   v.view = cleanView(msg.view);
   // Follow the host's screen: when they switch to the market or the deals, so does this panel (never away from Me).
   if (hostTab && hostTab !== v.view.tab && v.panel !== "me") v.panel = { market: "market", deals: "deals" }[v.view.tab] || "feed";
+  const spoke = myLanguage();
   v.settings = cleanSettings(msg.settings);
+  // The host changed the table's language: a live mic that follows it starts again in the new one.
+  if (v.liveMic && myLanguage() !== spoke) { stopLiveMic(); toggleLiveMic(); }
   v.hostOnline = true;
   // A different game (or the host back in setup): seats are chosen afresh.
   if (!game || (before && before.id !== game.id)) { v.grant = null; v.claim = null; v.seat = null; v.chose = false; v.moves = []; }
@@ -365,12 +386,13 @@ function sendSay(raw, { live = false } = {}) {
   return true;
 }
 
-function say(text) { if (text && canSpeak()) speak(text, { lang: navigator.language || "en-US", interrupt: true }); }
+/** Read aloud in a Hindi voice when the text is in Devanagari, otherwise in English. */
+function say(text) { if (text && canSpeak()) speak(text, { lang: L.voiceLocale(text, myLanguage()), interrupt: true }); }
 
 async function pushToTalk() {
   if (v.micSession) { v.micSession.stop(); return; }
   try {
-    v.micSession = listen({ mode: "device", language: navigator.language || "en-US", onState: state => { v.mic = state; renderComposer(); } });
+    v.micSession = listen({ mode: "device", language: myLanguage(), onState: state => { v.mic = state; renderComposer(); } });
     const text = await v.micSession.result;
     if (text) { if (sendSay(text)) render(); } else showToast("I didn't catch that.");
   } catch (error) {
@@ -386,7 +408,7 @@ function toggleLiveMic() {
   try {
     v.liveMic = startListening({
       engine: "device",
-      language: navigator.language || "en-US",
+      language: myLanguage(),
       onLine: line => { if (sendSay(line.text, { live: true })) { v.lastLine = line.text; renderComposer(); } },
       onState: (state, detail) => {
         if (state === "error") showToast(detail || "The microphone stopped.");
@@ -410,7 +432,7 @@ async function micTest() {
   v.micTest = { state: "listening", text: "" };
   render();
   try {
-    v.micSession = listen({ mode: "device", language: navigator.language || "en-US", onState: () => {} });
+    v.micSession = listen({ mode: "device", language: myLanguage(), onState: () => {} });
     const text = await v.micSession.result;
     v.micTest = text ? { state: "done", text } : { state: "error", text: "Nothing came through. Check that the browser lets this page use the microphone." };
   } catch (error) {
@@ -483,6 +505,7 @@ const actions = {
   "welcome-step": d => { if (v.sheet?.type === "welcome") { keepName(document.querySelector('[name="viewer-name"]')?.value); v.sheet.step = d.step; render(); } },
   "welcome-done": () => finishWelcome(),
   "mic-test": () => micTest(),
+  "my-language": d => { setMyLanguage(d.id); v.micTest = null; render(); },
   "voice-sample": () => recordSample(),
   panel: d => { v.panel = d.id; render(); },
   "to-clerk": d => { v.toClerk = d.on === "1"; stored.toClerk = v.toClerk; store(); renderComposer(); $("vw-text")?.focus(); },
@@ -913,8 +936,9 @@ function renderComposer() {
   const mic = v.mic;
   $("vw-mic").innerHTML = canHear() ? `<button type="button" class="btn icon mic ${esc(mic)}" data-act="mic" aria-label="Speak"${connected ? "" : " disabled"}>${icon("mic")}${mic === "listening" ? "<small>Stop</small>" : ""}</button>` : "";
   const listening = v.view?.listening;
-  $("vw-live").innerHTML = canHear() ? `<button type="button" class="chip-btn live-mic${v.liveMic ? " on" : ""}" data-act="live-mic" data-listen="${v.liveMic ? esc(v.liveMicState) : "idle"}"${connected || v.liveMic ? "" : " disabled"}>${icon("wave", "xs")} ${v.liveMic ? "Live mic on" : "Live mic"}</button>
-    <span class="muted small">${v.liveMic ? (listening ? "The clerk hears you like everyone at the table. Say “clerk, …” to ask." : "The table isn't listening right now.") : listening ? "Turn on to join the table talk the clerk follows." : ""}</span>` : "";
+  // Painted only when it changes, so an open language menu is not closed by the next update.
+  paint("vw-live", canHear() ? `<button type="button" class="chip-btn live-mic${v.liveMic ? " on" : ""}" data-act="live-mic" data-listen="${v.liveMic ? esc(v.liveMicState) : "idle"}"${connected || v.liveMic ? "" : " disabled"}>${icon("wave", "xs")} ${v.liveMic ? "Live mic on" : "Live mic"}</button>
+    <span class="muted small">${v.liveMic ? (listening ? "The clerk hears you like everyone at the table. Say “clerk, …” to ask." : "The table isn't listening right now.") : listening ? "Turn on to join the table talk the clerk follows." : ""}</span>${languagePicker()}` : "");
 }
 
 /* ------------------------------------------------------------------ sheets ------------------------------------------------------------------ */
@@ -1079,7 +1103,12 @@ function welcomeSheet(g) {
         ${btn(`Next ${icon("arrow")}`, "welcome-step", { step: "voice" }, "primary wide")}`;
   } else if (step === "voice") {
     const test = v.micTest;
+    const mine = L.LANGUAGES.some(l => l.id === stored.language) ? stored.language : "";
+    const choices = [["", `Like the table (${languageLabel(v.settings.language)})`], ...L.LANGUAGES.map(l => [l.id, l.label])];
     body = `<p>Talk to the table from here: chat, ask the clerk, or turn on the live mic so the host's clerk follows what you say.</p>
+      <p class="muted small">You speak:</p>
+      <div class="chips">${choices.map(([id, label]) => `<button type="button" class="chip-btn${id === mine ? " on" : ""}" data-act="my-language" data-id="${id}">${esc(label)}</button>`).join("")}</div>
+      <p class="muted small">Hindi and Hinglish listen in Hindi (India), which also catches the English in a sentence. The clerk understands all three.</p>
       ${canHear() ? `${btn(test?.state === "listening" ? '<span class="spinner"></span> Listening: say something…' : `${icon("mic")} Test my microphone`, "mic-test", {}, "wide")}
         ${test?.state === "done" ? `<p class="note good">${icon("check", "xs")} Heard: “${esc(test.text)}”</p>` : test?.state === "error" ? `<p class="note warn">${esc(test.text)}</p>` : ""}`
         : '<p class="note warn">This browser can\'t turn speech into text. Chrome, Edge and Safari can; you can still type everything.</p>'}
@@ -1187,6 +1216,7 @@ if (!isRoomCode(code)) {
   document.addEventListener("change", event => {
     const el = event.target;
     if (el.name === "card-square") { v.local.cardSquare = Number(el.value); return; }
+    if (el.name === "my-language") { setMyLanguage(el.value); renderComposer(); return; }
     if (el.name === "auction-mode" && v.sheet) { v.sheet.draft.mode = el.value; render(); return; }
     if (el.name === "pay-to" && v.sheet) v.sheet.draft["pay-to"] = el.value;
   });

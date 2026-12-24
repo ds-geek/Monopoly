@@ -9,6 +9,7 @@
  * Continuous listening for the table monitor lives in listener.js.
  */
 import { transcribeWav, aiReady } from "./ai.js";
+import { languageId, recognizerLocale } from "./language.js";
 
 export const nativeSpeech = () => globalThis.Capacitor?.Plugins?.SpeechRecognition;
 export const BrowserRecognition = () => globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition;
@@ -73,11 +74,16 @@ export function canListen(mode = "auto") {
   return mode === "device" ? e.device : mode === "cloud" ? e.cloud : e.device || e.cloud;
 }
 
-export function listen({ mode = "auto", language = "en-US", names = [], onState = () => {} } = {}) {
+/**
+ * language: the table's (en, mixed or hi), for the cloud transcriber; locale: the device recognizer's,
+ * which follows the language unless given (Hindi, India for a Hinglish table: see language.js).
+ */
+export function listen({ mode = "auto", language = "en", locale = "", names = [], onState = () => {} } = {}) {
   const e = voiceEngines();
-  if ((mode === "device" || mode === "auto") && nativeSpeech()) return nativeListen(language, onState);
-  if ((mode === "device" || mode === "auto") && BrowserRecognition()) return browserListen(language, onState);
-  if (mode !== "device" && e.cloud) return recordAndTranscribe(language, onState, names);
+  const lang = languageId(language), tag = locale || recognizerLocale(lang);
+  if ((mode === "device" || mode === "auto") && nativeSpeech()) return nativeListen(tag, onState);
+  if ((mode === "device" || mode === "auto") && BrowserRecognition()) return browserListen(tag, onState);
+  if (mode !== "device" && e.cloud) return recordAndTranscribe(lang, onState, names);
   throw new Error(mode === "cloud" ? "Cloud voice needs an OpenRouter key and microphone access." : "Voice input is not available here. Add an OpenRouter key in Settings to use cloud voice.");
 }
 
@@ -133,7 +139,7 @@ function recordAndTranscribe(language, onState, names = []) {
     const blob = new Blob(chunks, { type: recorder.mimeType || "audio/webm" });
     if (blob.size < 1200) throw new Error("The recording was too short.");
     const wav = await toWav16k(blob);
-    return (await transcribeWav(wav, { language: language.slice(0, 2), names })).trim();
+    return (await transcribeWav(wav, { language, names })).trim();
   })();
   return {
     engine: "cloud",

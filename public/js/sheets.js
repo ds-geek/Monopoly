@@ -2,6 +2,7 @@
 import * as E from "./engine.js";
 import { SQUARES, DEEDS } from "./board.js";
 import { CLERK_MODELS, MONITOR_MODELS, aiSettings, aiReady, sessionSpend, listeningSpend } from "./ai.js";
+import { LANGUAGES } from "./language.js";
 import { describeAction } from "./clerk.js";
 import { heardCards, auctionCard } from "./views.js";
 import {
@@ -511,12 +512,13 @@ function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
       ${aiReady() ? `<div class="row">${btn("Test key", "ai-test", {}, "sm")}${btn("Forget key", "ai-forget", {}, "sm ghost danger")}</div>` : ""}
       ${status ? `<p class="note ${status.ok ? "good" : "warn"}">${esc(status.text)}</p>` : ""}
       ${field("Clerk model", modelSelect("ai-model", CLERK_MODELS, ai.model), "Answers when you ask: a tap, the mic, or “clerk, …”. Muse Ember was as accurate as Sonnet in our tests, about 1/100¢ a request; Sonnet costs about ¾¢.")}
-      ${field("Table monitor model", modelSelect("ai-monitor-model", MONITOR_MODELS, ai.monitorModel), "Follows table talk while listening, so it runs often. HY4 Flash caught every event in our tests, in about half a second.")}
+      ${field("Table monitor model", modelSelect("ai-monitor-model", MONITOR_MODELS, ai.monitorModel), "Follows table talk while listening, so it runs often. HY4 Flash caught every English event in our tests, in about half a second. At a Hindi or Hinglish table Muse Ember listens instead while this is on HY4 Flash: it understood Hindi better.")}
       <label class="switch"><input type="checkbox" data-change="ai-headlines"${chk(ai.headlines)}><span></span>AI market desk: each round's headlines, and an analysts' read that can move a price up to 5%</label>
       ${spend.calls ? `<p class="muted small">This session: ${plural(spend.calls, "AI call")}, about $${spend.cost.toFixed(4)}${listeningSpend() ? ` (listening $${listeningSpend().toFixed(4)})` : ""}.</p>` : ""}
     </section>
     <section class="card flat">
       <h3>${icon("mic")} Voice</h3>
+      ${field("Table language", `<select data-change="pref-language">${LANGUAGES.map(l => `<option value="${l.id}"${sel(l.id, prefs.language || "en")}>${esc(l.label)}</option>`).join("")}</select>`, "What the table speaks. A Hinglish or Hindi table listens in Hindi (India), which also catches the English in a sentence; the clerk understands all three and answers in the language it was asked in. Players' devices follow this.")}
       ${field("Push to talk", `<select data-change="ai-voice">${[["auto", "Automatic"], ["device", "Device only"], ["cloud", "Cloud (OpenRouter)"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.voice)}>${l}</option>`).join("")}</select>`, "Automatic uses this device's recognizer and falls back to the cloud.")}
       ${field("Listening to the table", `<select data-change="ai-listen-engine">${[["auto", "Automatic"], ["cloud", "Cloud: tells voices apart"], ["device", "Device: free"]].map(([v, l]) => `<option value="${v}"${sel(v, ai.listenEngine)}>${l}</option>`).join("")}</select>`, "The cloud is more accurate: about 3¢ an hour of nonstop talk, 30–45¢ once it has learned your voices. The device recognizer is free. Automatic uses the cloud when a key is set.")}
       ${field("Listening budget per session", `<select data-change="ai-listen-budget">${[0.25, 0.5, 1, 2, 5].map(v => `<option value="${v}"${sel(v, ai.listenBudget)}>$${v.toFixed(2)}</option>`).join("")}</select>`, "Listening stops by itself once the monitor and transcription have spent this much.")}

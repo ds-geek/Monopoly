@@ -7,6 +7,7 @@ import * as E from "./engine.js";
 import * as C from "./clerk.js";
 import * as AI from "./ai.js";
 import * as R from "./remote.js";
+import * as L from "./language.js";
 import { loadGame, loadNativeBackup, loadUndo, saveGame, loadPrefs, savePrefs, UNDO_LIMIT } from "./store.js";
 import { haptic, sound, keepAwake, initNative, isNative, shareFile, shareLink, copyText, configureFeedback } from "./native.js";
 import { listen, canListen, speak, canSpeak, stopSpeaking, onSpeaking } from "./speech.js";
@@ -23,6 +24,8 @@ export const VERSION = "2.4.0";
 let game = loadGame();
 let undo = game ? loadUndo() : [];
 let prefs = loadPrefs();
+// What the table speaks (Settings → Voice): a device set to Hindi starts on Hinglish.
+if (!L.LANGUAGES.some(l => l.id === prefs.language)) prefs.language = L.defaultLanguage();
 configureFeedback(prefs);
 
 const freshSetup = () => {
@@ -177,7 +180,8 @@ async function clerkSend(raw, { by = null, voice = false, remote = false, typed 
   clerkSay({ role: "user", text, by });
   const local = C.parseLocal(text, game);
   if (local) {
-    clerkReplied({ role: "clerk", text: local.length > 1 ? "Here's the plan:" : "Got it:", actions: local, selected: local.map(() => true), source: "understood offline" }, how);
+    const hindi = L.speaksHindi(prefs.language) && (L.hasDevanagari(text) || L.looksHindi(text) || prefs.language === "hi");
+    clerkReplied({ role: "clerk", text: L.phrase(hindi ? "hi" : "en", local.length > 1 ? "plan" : "gotIt"), actions: local, selected: local.map(() => true), source: "understood offline" }, how);
     return;
   }
   if (!AI.aiReady()) {
@@ -187,8 +191,11 @@ async function clerkSend(raw, { by = null, voice = false, remote = false, typed 
   ui.clerk.thinking = true;
   render(); scrollChat();
   try {
-    // "I", "me" and "my" mean the speaker, so the clerk is told who is talking.
-    const r = await C.askClerk(game, by ? `${by} says: ${text}` : text);
+    // "I", "me" and "my" mean the speaker, so the clerk is told who is talking. At a Hindi table it
+    // answers in the language it was asked in (Devanagari when the answer will be read aloud).
+    const spoken = voice || prefs.speakClerk === "always";
+    const language = L.speaksHindi(prefs.language) ? L.replyInstruction(prefs.language, text, { spoken }) : "";
+    const r = await C.askClerk(game, by ? `${by} says: ${text}` : text, { language });
     const nothing = !r.reply && !r.question && !r.actions.length && !r.ruling;
     clerkReplied(nothing
       ? { role: "clerk", text: "I couldn't turn that into anything. Try rephrasing.", error: true }
@@ -223,8 +230,10 @@ function clerkReplied(message, { ask, by, voice, remote }) {
 function spokenReply(m) {
   const parts = [m.text, m.question, m.ruling && `Ruling: ${m.ruling.verdict}.`];
   if (m.actions?.length) {
+    // Asked in the language the answer came in.
+    const hindi = L.speaksHindi(prefs.language) && (prefs.language === "hi" || L.hasDevanagari(`${m.text || ""} ${m.question || ""}`));
     parts.push(`${m.actions.slice(0, 3).map(a => C.describeAction(game, a)).join(". ")}.`);
-    parts.push(table.listener ? "Shall I apply it?" : "Tap Apply to confirm.");
+    parts.push(L.phrase(hindi ? "hi" : "en", table.listener ? "applyAsk" : "tapApply"));
   }
   return parts.filter(Boolean).join(" ");
 }
@@ -270,7 +279,7 @@ async function toggleVoice() {
   }
   if (voiceSession) { voiceSession.stop(); return; }
   try {
-    voiceSession = listen({ mode: AI.aiSettings().voice, language: speechLanguage(), names: (game?.players || []).filter(p => !p.out).map(p => p.name), onState: state => { ui.clerk.voice = state; render(); } });
+    voiceSession = listen({ mode: AI.aiSettings().voice, language: prefs.language, names: (game?.players || []).filter(p => !p.out).map(p => p.name), onState: state => { ui.clerk.voice = state; render(); } });
     haptic("medium");
     const text = await voiceSession.result;
     if (text) await clerkSend(text, { voice: true }); else toast("I didn't catch that.");
@@ -285,10 +294,10 @@ async function toggleVoice() {
 
 /* ------------------------------------------------------------------ voice: speaking and listening to the table ------------------------------------------------------------------ */
 
-const speechLanguage = () => globalThis.navigator?.language || "en-US";
-
-/** Say something aloud, cutting off whatever was being said. */
-function say(text) { if (text && canSpeak()) speak(text, { lang: speechLanguage(), interrupt: true }); }
+/** Say something aloud, cutting off whatever was being said: in a Hindi voice when it is written in Devanagari. */
+function say(text) { if (text && canSpeak()) speak(text, { lang: L.voiceLocale(text, prefs.language), interrupt: true }); }
+/** One of the app's own short replies, in the table's language. */
+const sayPhrase = key => say(L.phrase(prefs.language, key));
 
 /** Read out what just happened (Settings → Announce table events). */
 function announce(before, after) {
@@ -306,7 +315,7 @@ const monitor = createMonitor({
   getState: () => game,
   chatJson: AI.chatJson,
   aiReady: AI.aiReady,
-  model: () => AI.aiSettings().monitorModel,
+  model: () => AI.monitorModelFor(prefs.language),
   canSpend: listenBudgetLeft,
   onProposal: addHeard,
   onClerk: (text, line) => clerkSend(text, { by: line?.speaker || null, voice: true, remote: line?.source === "remote" }),
@@ -333,7 +342,7 @@ function startTableListening() {
   Object.assign(table, { token, engine, state: "starting" });
   table.listener = startListening({
     engine,
-    language: speechLanguage(),
+    language: prefs.language,
     onLine: line => { if (table.token === token) heardLine({ ...line, source: "table" }); },
     onState: (state, detail) => { if (table.token === token) listenerState(state, detail); },
     players: () => (game ? E.activePlayers(game) : []),
@@ -411,11 +420,11 @@ function applyHeard(id, { spoken = false } = {}) {
     commit(next, `heard: ${C.describeAction(game, item.actions[0])}${item.actions.length > 1 ? ` (+${item.actions.length - 1} more)` : ""}`);
     ui.heard = ui.heard.filter(h => h !== item);
     sound("cash"); haptic("success");
-    if (spoken && !prefs.announce) say("Done.");
+    if (spoken && !prefs.announce) sayPhrase("done");
     render();
   } catch (error) {
     failed(error);
-    if (spoken) say("That didn't work.");
+    if (spoken) sayPhrase("failed");
   }
 }
 
@@ -425,21 +434,21 @@ function voiceCommand(kind, line) {
   // Changing the ledger by voice is for the table itself; remote players tap or ask the clerk.
   if (line?.source === "remote" && kind !== "armed") return;
   if (kind === "armed") {
-    if (line?.source !== "remote") say("Yes?");
+    if (line?.source !== "remote") sayPhrase("yes");
     paintListenState();
     setTimeout(paintListenState, 8100);
   } else if (kind === "apply") {
     if (ui.heard.length) { applyHeard(ui.heard[0].id, { spoken: true }); return; }
     const k = pendingClerkMessage();
-    if (k < 0) { say("There's nothing to apply."); return; }
+    if (k < 0) { sayPhrase("nothingToApply"); return; }
     const ok = applyClerk(k);
-    if (!ok) say("That didn't work."); else if (!prefs.announce) say("Done.");
+    if (!ok) sayPhrase("failed"); else if (!prefs.announce) sayPhrase("done");
   } else if (kind === "dismiss") {
     if (ui.heard.length) { ui.heard.shift(); refreshHeard(); }
     else { const k = pendingClerkMessage(); if (k >= 0) actions["clerk-dismiss"]({ msg: k }); }
-    say("Okay.");
+    sayPhrase("okay");
   } else if (kind === "undo") {
-    if (undo.length) { doUndo(); say("Undone."); } else say("There's nothing to undo.");
+    if (undo.length) { doUndo(); sayPhrase("undone"); } else sayPhrase("nothingToUndo");
   }
 }
 
@@ -755,7 +764,8 @@ function liveView() {
 /** What players' devices may do at this table. devices: this host lets them join, take seats and make moves (R-30). */
 const liveSettings = () => ({
   roll: prefs.liveRoll !== false, talk: prefs.liveTalk !== false,
-  devices: true, seats: prefs.liveSeats === "open" ? "open" : "ask", moves: prefs.liveMoves === "ask" ? "ask" : "apply"
+  devices: true, seats: prefs.liveSeats === "open" ? "open" : "ask", moves: prefs.liveMoves === "ask" ? "ask" : "apply",
+  language: prefs.language
 });
 
 /** Send the game to the room when it (or what the host is looking at) changed: at most four times a second. */
@@ -1157,6 +1167,11 @@ const changes = {
   "game-rule": el => { run(`${E.GAME_RULES[el.dataset.rule] || "rule"} ${el.checked ? "on" : "off"}`, g => E.setGameRule(g, el.dataset.rule, el.checked), { close: false }); },
   "pot-share": el => { run("Free Parking share", g => E.setPotShare(g, Number(el.value)), { close: false }); },
   "pref-speakClerk": el => { prefs.speakClerk = ["voice", "always", "off"].includes(el.value) ? el.value : "voice"; },
+  // Listening starts again in the new language; players' devices follow with the next sync.
+  "pref-language": el => {
+    prefs.language = L.languageId(el.value);
+    if (table.token) { stopTableListening(); startTableListening(); }
+  },
   "pref-announce": el => { prefs.announce = el.checked; if (el.checked) say("I'll announce rolls, purchases and rent."); },
   "pref-liveRoll": el => { prefs.liveRoll = el.checked; },
   "pref-liveSeats": el => { prefs.liveSeats = el.value === "open" ? "open" : "ask"; },

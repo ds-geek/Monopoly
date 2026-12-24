@@ -67,6 +67,16 @@ Open the clerk and switch on **Listen to the table**. The app follows the conver
 - **Bounded.** A per-session listening budget (Settings → Voice, $2 by default) switches listening off when it is used up; Settings shows the spend by purpose. Nothing heard changes the game until someone confirms it. Audio is never stored, and voice samples stay in memory for the session.
 - **Out loud.** *Announce* reads rolls, purchases and rent aloud; the clerk's spoken answers can be on always, only when asked by voice, or never.
 
+### Hindi, English and Hinglish
+Pick the table's language in Settings → Voice → **Table language**: *English*, *Hindi + English (Hinglish)* or *Hindi*. A device set to Hindi starts on Hinglish. Players' devices follow the table, and each player can pick their own language in the welcome or next to *Live mic*.
+
+- **Hearing it.** At a Hinglish or Hindi table the device recognizer listens in Hindi (India), which also writes the English words in a sentence. Cloud listening switches to **Muse Ember 1.1**, the one inexpensive model that heard every name, property and amount in mixed speech (MiMo missed English words inside Hindi sentences). A Hinglish table is transcribed in Latin letters, the way people type Hindi in chats; a Hindi table in Devanagari, with English words in English letters.
+- **Understanding it offline.** The offline parser reads Hinglish and Devanagari as it reads English: *“Sam ne Alex ko do sau diye”*, *“सैम ने एलेक्स को दो सौ दिए”*, *“Priya ne Boardwalk chaar sau mein khareeda”*, *“Baltic pe ghar banao”*, *“meri baari khatam”*. Hindi amounts are counted (*do sau* 200, *dhai sau* 250, *dedh sau* 150, *saade teen sau* 350, *ek hazaar do sau pachaas* 1250, rupees as dollars), and names said the Hindi way (सैम) find the player (Sam). Questions, refusals and maybes (*“kya…”*, *“nahi diye”*, *“agar…”*) go to the AI instead.
+- **Hands-free in Hindi.** *“Clerk”*, *“clerk ji”*, *“arre clerk”* or *“क्लर्क”* wakes the clerk; *“haan”*, *“theek hai”* or *“kar do”* applies, *“nahi”* or *“rehne do”* dismisses, *“wapas lo”* undoes. Only a short answer counts: *“haan toh, Boardwalk ka rent kitna hai”* is a question for the clerk, and a player called Han, Mat or Ji keeps their name.
+- **The AI.** The table monitor and the clerk understand all three languages in either script. At a Hindi table the monitor runs on Muse Ember while Settings keep the default monitor, since HY4 Flash missed Hindi events in testing. The clerk answers in the language it was asked in: English for English, Hinglish for Hinglish, and Hindi in Devanagari when the answer is read aloud, in a Hindi voice. Rulings stay in English.
+- **What it costs.** Listening to Hindi costs about two to three times as much as English: roughly 25–50¢ for three hours of nonstop talk, against 10–20¢.
+- **Limits.** Property names written in Devanagari (बोर्डवॉक) are not matched offline and go to the AI. The models were tested with synthetic voices in a quiet room.
+
 ### Live table: everyone plays from their own device
 The host's device (the Android app, or a browser on a laptop) keeps the game and runs the AI. Tap the live button in the top bar (or Settings → Live table) and **Go live**. You get a six-character table code and a link, `…/?join=CODE`, to send through the share sheet or paste into the call's chat.
 
@@ -91,9 +101,9 @@ Settings → paste an OpenRouter key (`sk-or-…`, from [openrouter.ai/keys](htt
 - The key lives only on the device (uncheck *Remember* to keep it for the session only). It is sent only to `openrouter.ai`, never written into exported games, never sent to live-table viewers, and excluded from Android backups.
 - Each job has its own model, picked by running the app's own requests through about 40 models from American, Chinese and European labs, open-weight and closed, each at its best reasoning setting, and weighing accuracy against speed and price ([scripts and results](tools/bench/README.md)):
   - **Clerk: Muse Ember 1.1** (Meta). It got every ruling, trade and rules question in testing right, in about a second, for about $0.0001 a request. The list also offers **DeepSeek V4.1 Flash** and **Kimi K3.1 Pro** (both nearly as accurate) and **Claude Sonnet 5.5**, the most careful and personable at about ¾¢ a request.
-  - **Table monitor: HY4 Flash** (Tencent). It caught every event in casual talk without false alarms, in about half a second, for about $0.00001 a check. **Qwen3.8 Flash** was as accurate at ten times the price; **Gemma 4 26B** is the fastest.
+  - **Table monitor: HY4 Flash** (Tencent). It caught every event in casual talk without false alarms, in about half a second, for about $0.00001 a check. **Qwen3.8 Flash** was as accurate at ten times the price; **Gemma 4 26B** is the fastest. At a Hindi or Hinglish table the monitor uses **Muse Ember**, which got 99 of 105 Hindi and Hinglish snippets right to HY4 Flash's 91.
   - **Regulator conditions and market headlines: GLM 5.3** (Z.ai), the funniest and most on-theme writer in testing, about $0.0002 a call. (Muse Ember sometimes filed a headline under the wrong company.)
-  - **Audio: MiMo V2.6 Flash** (Xiaomi) transcribes; **Gemini 3.8 Flash** recognizes voices, the only model that reliably told four voices apart.
+  - **Audio: MiMo V2.6 Flash** (Xiaomi) transcribes English, and **Muse Ember** Hindi and Hinglish; **Gemini 3.8 Flash** recognizes voices, the only model that reliably told four voices apart.
   - Each model is sent with the reasoning setting it was tested with, and only to OpenRouter providers that honour JSON mode.
 - What it costs: a three-hour game with nonstop talk costs about 10–20¢ with cloud listening, or about $1 once the app knows your voices ($1.40 with eight players). Device listening brings it to a few cents. The listening budget (Settings → Voice, $2 by default) caps it.
 - One key powers the clerk, the table monitor, regulator conditions, market headlines and cloud transcription.
@@ -123,10 +133,11 @@ public/            the whole app (served as-is; also the Capacitor web dir)
   js/store.js      persistence (+ native Preferences mirror), undo history
   js/native.js     haptics, synthesized sounds, wake lock, back button, sharing, clipboard
   js/speech.js     push-to-talk recognition and text-to-speech (native or browser)
+  js/language.js   Hindi, English and Hinglish: transliteration, Hindi amounts, Hinglish commands, locales
 relay/             live-table relay: room logic shared with server.js, Cloudflare Worker + Durable Object
 tools/bench/       model benchmark: the app's own AI requests against any OpenRouter model
 mobile/            Capacitor 9 shell; android/ is generated, not committed
-tests/             node:test suites (engine, market, cards and auctions, remote moves, random games, clerk, AI, live, monitor, voice) and a Playwright browser test
+tests/             node:test suites (engine, market, cards and auctions, remote moves, random games, clerk, AI, live, monitor, voice, language) and a Playwright browser test
 server.js          zero-dependency static server with the live-table relay built in
 ```
 
@@ -134,7 +145,7 @@ server.js          zero-dependency static server with the live-table relay built
 
 ```bash
 npm run check        # syntax-check every module
-npm test             # unit tests: engine, market, cards and auctions, remote moves, random games, clerk, AI settings, live protocol, monitor, voice (tests/fixtures holds a real v1.5 save)
+npm test             # unit tests: engine, market, cards and auctions, remote moves, random games, clerk, AI settings, live protocol, monitor, voice, Hindi and Hinglish (tests/fixtures holds a real v1.5 save)
 npm run test:e2e     # plays games in headless Chromium: a simulated Android bridge, a host with players on their own devices, and voice commands (needs: npm i --no-save playwright && npx playwright install chromium)
 ```
 

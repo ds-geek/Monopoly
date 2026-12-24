@@ -648,6 +648,7 @@ body.viewer { padding: 0; min-height: 100dvh; }
 .vw-input textarea { flex: 1; min-height: 44px; max-height: 120px; resize: none; }
 .vw-live { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .vw-live:empty { display: none; }
+.vw-live select.lang { width: auto; min-height: 30px; margin-left: auto; padding: 2px 10px; border-radius: 15px; font-size: .8rem; }
 .live-mic.on { border-color: var(--danger); background: rgba(244, 63, 94, .14); color: #fecdd3; }
 .live-mic[data-listen="hearing"] { box-shadow: 0 0 0 3px rgba(244, 63, 94, .35); }
 .vw-seats { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; margin: 10px 0; }

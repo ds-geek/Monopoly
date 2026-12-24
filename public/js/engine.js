@@ -6,6 +6,7 @@
 import { SQUARES, DEEDS, GROUP_SIZES, BOARD_SIZE, JAIL_INDEX, OWNABLE_KINDS, deed } from "./board.js";
 import { RULEBOOK_VERSION } from "./rules.js";
 import { CARD_DECKS, CARD_BY_ID, DECK_NAMES, shuffleDeck } from "./cards.js";
+import { toLatin } from "./language.js";
 
 export const BANK = "BANK";
 export const POT = "POT";
@@ -258,7 +259,8 @@ export function allocate(total, weights) {
 
 /** Three characters from the name, keeping its number: "Player 3" lists as PL3, never as another seat's number. */
 function makeTicker(name, index, taken) {
-  const upper = String(name || "").toUpperCase();
+  // A name in Devanagari (राहुल) or with accents (José) is spelled in plain capitals first: RAH, JOS.
+  const upper = toLatin(String(name || "")).normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toUpperCase();
   const letters = upper.replace(/[^A-Z]/g, "");
   const digits = (upper.match(/\d+/g) || []).join("").slice(-2);
   const base = (digits ? letters.slice(0, 3 - digits.length) + digits : letters.slice(0, 3)).padEnd(3, "X");
