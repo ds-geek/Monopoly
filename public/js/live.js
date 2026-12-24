@@ -4,6 +4,7 @@
  * seat claims and roll requests back. Everything that arrives is untrusted and is validated or
  * escaped before use.
  */
+import { CARD_DECKS } from "./cards.js";
 export const PROTOCOL = 1;
 /** The hosted relay this build points at by default (empty: set one in Settings → Live table). */
 export const DEFAULT_LIVE_SERVER = "";
@@ -147,8 +148,17 @@ export function liveSnapshot(game, level = 0) {
   let closed = keep.closed;
   // Filings and rulings are stored newest first, the ledger oldest first.
   const filings = game.filings.filter(f => !CLOSED.has(f.status) || closed-- > 0);
-  return { ...game, ledger: game.ledger.slice(-keep.ledger), filings, rulings: game.rulings.slice(0, keep.rulings) };
+  return { ...game, ledger: game.ledger.slice(-keep.ledger), filings, rulings: game.rulings.slice(0, keep.rulings), auctions: sealed(game.auctions), decks: faceDown(game.decks) };
 }
+
+/**
+ * The decks leave the host face down: how many cards are left and who holds a Jail card, but not the
+ * shuffled order, which would show everyone the next card. The order sent is the printed one.
+ */
+export const faceDown = decks => (decks ? Object.fromEntries(Object.entries(decks).map(([name, d]) => [name, { ...d, order: CARD_DECKS[name] ? CARD_DECKS[name].map(c => c.id) : d.order }])) : decks);
+
+/** Sealed bids leave the host only as "someone bid": the amounts stay on the host until the close. */
+export const sealed = auctions => (auctions || []).map(a => (a.status === "open" && a.mode === "silent" ? { ...a, bids: a.bids.map(b => ({ ...b, amount: 1, hidden: true })) } : a));
 
 /** The state message for a game, as JSON, trimmed until it fits comfortably under the relay's limit. */
 export function stateMessage(game, extra, maxChars = 400_000) {

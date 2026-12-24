@@ -6,6 +6,7 @@
 import * as E from "./engine.js";
 import * as C from "./clerk.js";
 import * as AI from "./ai.js";
+import * as R from "./remote.js";
 import { loadGame, loadNativeBackup, loadUndo, saveGame, loadPrefs, savePrefs, UNDO_LIMIT } from "./store.js";
 import { haptic, sound, keepAwake, initNative, isNative, shareFile, shareLink, copyText, configureFeedback } from "./native.js";
 import { listen, canListen, speak, canSpeak, stopSpeaking, onSpeaking } from "./speech.js";
@@ -13,11 +14,11 @@ import { startListening, pickEngine, listenEngines, recordClip } from "./listene
 import { createMonitor } from "./monitor.js";
 import { narration } from "./narrate.js";
 import { LiveLink, PROTOCOL as LIVE_PROTOCOL, DEFAULT_LIVE_SERVER, isRoomCode, newRoomCode, newHostKey, normalizeServer, liveUrls, stateMessage } from "./live.js";
-import { setupView, playView, dealsView, marketView, boardView, logView, endView, heardTray } from "./views.js";
-import { renderSheet, loanPreview, sharePreview } from "./sheets.js";
+import { setupView, playView, dealsView, marketView, boardView, logView, endView, heardTray, remoteCards } from "./views.js";
+import { renderSheet, loanPreview, sharePreview, sellPreview } from "./sheets.js";
 import { icon, esc } from "./ui.js";
 
-export const VERSION = "2.3.0";
+export const VERSION = "2.4.0";
 
 let game = loadGame();
 let undo = game ? loadUndo() : [];
@@ -27,11 +28,12 @@ configureFeedback(prefs);
 const freshSetup = () => {
   const last = Array.isArray(prefs.lastNames) ? prefs.lastNames.map(x => String(x ?? "").slice(0, 20)) : [];
   const names = last.length >= E.MIN_PLAYERS && last.length <= E.MAX_PLAYERS ? last : ["", "", "", ""];
-  return { names, startingCash: 1500, regulator: "classic", freeParking: true, jackpotTax: true, breakingNews: true };
+  return { names, startingCash: 1500, regulator: "classic", freeParking: true, potShare: 0.5, jackpotTax: true, breakingNews: true, joined: [] };
 };
 
 const ui = {
-  tab: "play", sheet: null, setup: freshSetup(), realDice: null, rollFx: false, cardAmount: "", cardSquare: 0,
+  tab: "play", sheet: null, setup: freshSetup(), realDice: null, rollFx: false, cardAmount: "", cardSquare: 0, cardMode: "app", bids: {},
+  remote: { claims: [], asks: [] },
   clerk: { messages: [], draft: "", thinking: false, voice: "idle" }, toast: null, focus: null,
   boardFilter: "all", boardMode: "board", logTab: "ledger", logQuery: "", keyStatus: null, reviewEnded: false, dealsHistory: false, pendingImport: null,
   heard: [], voicesOpen: false
@@ -51,6 +53,7 @@ function resetTable() {
   ui.clerk.messages = []; ui.realDice = null; ui.cardAmount = ""; ui.focus = null; ui.reviewEnded = false; ui.dealsHistory = false;
   ui.toast = null; clearTimeout(toastTimer);
   ui.heard = []; table.samples = []; table.lines = []; table.caption = null;
+  ui.remote = { claims: [], asks: [] }; live.grants.clear();
 }
 
 /** Keep a new game state as one undo step. Starting a round also writes its (local) headlines. */
@@ -143,10 +146,15 @@ function upgradeHeadlines(round) {
   setTimeout(() => {
     const moves = game?.lastMoves?.round === round ? game.lastMoves.moves : null;
     if (!moves) return;
-    C.writeHeadlines(game, moves).then(items => {
-      const fixed = items.map(item => ({ ...item, companyId: game.stocks[item.companyId] ? item.companyId : Object.keys(game.stocks).find(id => game.stocks[id].ticker === item.companyId) || item.companyId }));
-      quietly(g => (g.news.some(n => n.round === round) ? E.addNews(g, round, fixed) : g));
-    }).catch(error => console.warn("Headlines", error.message));
+    // One call: the analysts' read nudges each close (at most 5%) and the headlines replace the house ones.
+    C.readMarket(game, moves).then(({ headlines, readings }) => {
+      quietly(g => {
+        let next = g;
+        if (readings.length && next.lastMoves?.round === round && !next.lastMoves.reacted) next = E.marketReaction(next, round, readings);
+        if (headlines.length && next.news.some(n => n.round === round)) next = E.addNews(next, round, headlines);
+        return next;
+      });
+    }).catch(error => console.warn("Market desk", error.message));
   }, 0);
 }
 
@@ -459,7 +467,7 @@ async function recordVoiceSample(playerId) {
 
 /* ------------------------------------------------------------------ live table: this device hosts ------------------------------------------------------------------ */
 
-const live = { conn: null, status: "off", error: "", room: null, link: "", peers: [], sent: null, timer: null, lastSent: 0 };
+const live = { conn: null, status: "off", error: "", room: null, link: "", peers: [], sent: null, timer: null, lastSent: 0, grants: new Map(), joins: new Map() };
 const cleanLine = (value, max) => String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
 
 /** The relay this device uses: Settings, else the build's default, else (on the web) the server this page came from. */
@@ -520,10 +528,14 @@ function liveStatus(status, info = {}) {
 
 function liveMessage(msg) {
   switch (msg.t) {
-    case "welcome": live.peers = cleanPeers(msg.peers); break;
-    case "peers": live.peers = cleanPeers(msg.list); break;
+    case "welcome": live.peers = cleanPeers(msg.peers); forgetGone(); break;
+    case "peers": live.peers = cleanPeers(msg.list); forgetGone(); break;
     case "say": remoteSay(msg); return;
     case "roll": remoteRoll(msg); return;
+    case "claim": remoteClaim(msg); return;
+    case "join": remoteJoin(msg); return;
+    case "act": remoteAct(msg); return;
+    case "sample": remoteSample(msg); return;
     case "error": console.warn("Live table:", cleanLine(msg.message, 200)); return;
     default: return;
   }
@@ -535,9 +547,9 @@ function cleanPeers(list) {
     .map(p => ({ id: p.id.slice(0, 64), name: cleanLine(p.name, 24) || "Guest", seat: typeof p.seat === "string" && /^P\d{1,2}$/.test(p.seat) ? p.seat : null }));
 }
 
-/** Who a remote message is from: the seat's player when they claimed one, else their display name. */
+/** Who a remote message is from: the seat the host let that device into, else its display name. */
 function remoteSpeaker(msg) {
-  const seat = typeof msg.seat === "string" && game?.players.some(p => p.id === msg.seat) ? msg.seat : null;
+  const seat = seatOf(msg.from);
   return { seat, name: seat ? E.nameOf(game, seat) : cleanLine(msg.name, 24) || "Guest" };
 }
 
@@ -573,12 +585,157 @@ function remoteRoll(msg) {
   if (!game || game.ended) { notify(msg.from, "No game is running."); return; }
   if (prefs.liveRoll === false) { notify(msg.from, "At this table the host rolls the dice."); return; }
   const p = E.currentPlayer(game), t = game.turn;
+  if (!seat) { notify(msg.from, "Pick your seat first: the host lets each device into its seat once."); return; }
   if (seat !== p.id) { notify(msg.from, `It's ${p.name}'s turn.`); return; }
   if (!t.canRoll || (t.landing && !t.landing.done)) { notify(msg.from, "Settle the current square first."); return; }
   const [a, b] = E.rollTwoDice();
   ui.rollFx = true; ui.realDice = null;
   run(`roll (${name}, remote)`, g => E.rollDice(g, a, b), { fx: "dice", close: false });
   ui.rollFx = false;
+}
+
+/* ---- players' own devices (R-30): seats, moves, voice samples ---- */
+
+/** Seat tokens for this game: the host gives one to each device it lets into a seat, and keeps them across reconnects. */
+function seatTokens() {
+  if (!game) return {};
+  if (prefs.seatTokens?.game !== game.id || typeof prefs.seatTokens.tokens !== "object") { prefs.seatTokens = { game: game.id, tokens: {} }; savePrefs(prefs); }
+  return prefs.seatTokens.tokens;
+}
+/** The seat a connected device may play: let in by the host, its token still valid, the player still in. */
+function seatOf(peerId) {
+  const seat = live.grants.get(peerId);
+  return seat && game && seatTokens()[seat] && E.isActive(game.players.find(p => p.id === seat)) ? seat : null;
+}
+const direct = (peerId, body) => { if (typeof peerId === "string") live.conn?.send({ t: "direct", to: peerId, body }); };
+
+function forgetGone() {
+  const here = new Set(live.peers.map(p => p.id));
+  for (const id of live.grants.keys()) if (!here.has(id)) live.grants.delete(id);
+  for (const id of live.joins.keys()) if (!here.has(id)) live.joins.delete(id);
+  ui.setup.joined = [...live.joins.values()];
+  const claims = ui.remote.claims.filter(c => here.has(c.id)), asks = ui.remote.asks.filter(a => here.has(a.peer));
+  if (claims.length !== ui.remote.claims.length || asks.length !== ui.remote.asks.length) { ui.remote.claims = claims; ui.remote.asks = asks; renderHeard(); }
+}
+
+function grantSeat(peerId, seat) {
+  const tokens = seatTokens();
+  if (!tokens[seat]) { tokens[seat] = newHostKey(); savePrefs(prefs); }
+  live.grants.set(peerId, seat);
+  ui.remote.claims = ui.remote.claims.filter(c => c.id !== peerId);
+  direct(peerId, { t: "granted", seat, token: tokens[seat], game: game.id });
+}
+
+/** A device asks to play a seat. Its token from an earlier visit lets it straight back in. */
+function remoteClaim(msg) {
+  if (msg.seat === null) {
+    // The device gave its seat back.
+    live.grants.delete(msg.from);
+    ui.remote.claims = ui.remote.claims.filter(c => c.id !== msg.from);
+    renderHeard();
+    if (ui.sheet?.type === "live") render();
+    return;
+  }
+  if (!game || game.ended) { direct(msg.from, { t: "denied", seat: msg.seat, text: game ? "The game is over." : "The game hasn't started: join the setup instead." }); return; }
+  const p = game.players.find(x => x.id === msg.seat);
+  if (!p || !E.isActive(p)) { direct(msg.from, { t: "denied", seat: msg.seat, text: "That seat isn't in the game." }); return; }
+  // A device asking for a seat gives up the one it had until the host lets it into the new one.
+  live.grants.delete(msg.from);
+  const tokens = seatTokens();
+  if (msg.token && tokens[p.id] === msg.token) { grantSeat(msg.from, p.id); render(); return; }
+  const name = cleanLine(msg.name, 24) || "Someone";
+  const playing = [...live.grants].some(([peer, seat]) => seat === p.id && peer !== msg.from);
+  if (prefs.liveSeats === "open" && !playing) { grantSeat(msg.from, p.id); toast(`${name} plays ${p.name} from their own device.`); render(); return; }
+  ui.remote.claims = [...ui.remote.claims.filter(c => c.id !== msg.from), { id: msg.from, name, seat: p.id }].slice(-10);
+  direct(msg.from, { t: "pending", seat: p.id });
+  sound("tap"); haptic("light");
+  if (ui.sheet) toast(`${name} asks to play ${p.name} from their device.`, { action: { label: "Review", act: "close-sheet" } });
+  renderHeard();
+}
+
+/** Before the game starts, a player adds their own name to the setup. */
+function remoteJoin(msg) {
+  const name = cleanLine(msg.name, 20);
+  if (!name) return;
+  if (game && !game.ended) { notify(msg.from, "The game has started: pick your seat instead."); return; }
+  const key = x => String(x || "").trim().toLowerCase();
+  for (const [peer, other] of live.joins) if (peer !== msg.from && key(other) === key(name)) { direct(msg.from, { t: "joined", ok: false, text: `Someone already joined as ${name}.` }); return; }
+  const names = ui.setup.names;
+  // A device that joined under another name moves its own row rather than leaving the old name behind.
+  const prev = live.joins.get(msg.from);
+  const prevRow = prev && key(prev) !== key(name) ? names.findIndex(x => key(x) === key(prev)) : -1;
+  let i = names.findIndex(x => key(x) === key(name));
+  if (i < 0 && prevRow >= 0) i = prevRow;
+  else if (prevRow >= 0) names[prevRow] = "";
+  if (i < 0) i = names.findIndex(x => !x.trim());
+  if (i < 0 && names.length < E.MAX_PLAYERS) { names.push(""); i = names.length - 1; }
+  if (i < 0) { direct(msg.from, { t: "joined", ok: false, text: `The table is full: ${E.MAX_PLAYERS} players.` }); return; }
+  names[i] = name;
+  live.joins.set(msg.from, name);
+  ui.setup.joined = [...live.joins.values()];
+  direct(msg.from, { t: "joined", ok: true, name });
+  toast(`${name} joined from their device.`);
+  if (!game) render();
+}
+
+/** The game starts: everyone who joined the setup from a device is let into the seat with their name. */
+function seatJoiners() {
+  for (const [peer, name] of live.joins) {
+    const p = game.players.find(x => x.name.toLowerCase() === name.toLowerCase());
+    if (p) grantSeat(peer, p.id);
+  }
+  live.joins.clear();
+}
+
+/** A move from a player's own device: checked here, then applied (or held for the host when it asks first). */
+function remoteAct(msg) {
+  const id = String(msg.id || "").slice(0, 24);
+  const reply = (ok, text) => direct(msg.from, { t: "done", id, ok, text });
+  if (!game) { reply(false, "No game is running."); return; }
+  const seat = seatOf(msg.from);
+  if (!seat || seatTokens()[seat] !== msg.token) { reply(false, "This device isn't in a seat: pick yours again and the host will let you in."); return; }
+  const move = R.normalizeMove(msg.move);
+  try { R.authorize(game, seat, move, { roll: prefs.liveRoll !== false }); }
+  catch (error) { reply(false, error.message); return; }
+  const why = R.needsHost(game, seat, move);
+  if ((prefs.liveMoves === "ask" && move.type !== "roll") || why) {
+    const key = `ask${(askSeq += 1)}`;
+    ui.remote.asks = [...ui.remote.asks, { key, peer: msg.from, id, seat, move, text: `${R.describeMove(game, seat, move)}${why ? ` (${why})` : ""}` }].slice(-12);
+    reply(null, why ? `Sent to the host to approve: ${why}.` : "Sent to the host to approve.");
+    sound("tap"); haptic("light");
+    renderHeard();
+    return;
+  }
+  applyRemote(msg.from, id, seat, move);
+}
+let askSeq = 0;
+
+function applyRemote(peer, id, seat, move) {
+  const label = `${R.describeMove(game, seat, move)} (own device)`;
+  try {
+    const before = game;
+    commit(R.playMove(game, seat, move, { roll: prefs.liveRoll !== false }), label);
+    const fx = { roll: "dice", end_turn: "turn", collect_pot: "jackpot", start_auction: "stamp", close_auction: "stamp" }[move.type] || (["buy_landing", "pay_rent", "pay_tax", "buy_shares", "sell_shares", "pay"].includes(move.type) ? "cash" : "tap");
+    const [snd, hap] = FX[fx];
+    sound(snd); haptic(hap);
+    if (move.type === "roll") { ui.rollFx = true; render(); ui.rollFx = false; } else render();
+    const fresh = game.ledger.filter(e => e.seq > before.ledgerSeq).map(e => e.text).slice(-2).join(" ");
+    direct(peer, { t: "done", id, ok: true, text: fresh || "Done." });
+  } catch (error) {
+    if (!(error instanceof E.GameError)) console.error(error);
+    direct(peer, { t: "done", id, ok: false, text: error instanceof E.GameError ? error.message : "That didn't work on the host's device." });
+  }
+}
+
+/** A remote player's voice sample, for telling voices apart: kept like the host's own samples, this session only. */
+function remoteSample(msg) {
+  const seat = seatOf(msg.from);
+  if (!seat || seatTokens()[seat] !== msg.token) { notify(msg.from, "Pick your seat first, then record your voice."); return; }
+  const name = E.nameOf(game, seat);
+  table.samples = [...table.samples.filter(x => x.name !== name), { name, wav: msg.wav }].slice(-8);
+  notify(msg.from, "The host's clerk has your voice sample.");
+  toast(`Got ${name}'s voice sample from their device.`);
+  if (ui.sheet?.type === "settings") render();
 }
 
 function liveEvent(kind, data) {
@@ -595,19 +752,26 @@ function liveView() {
   };
 }
 
+/** What players' devices may do at this table. devices: this host lets them join, take seats and make moves (R-30). */
+const liveSettings = () => ({
+  roll: prefs.liveRoll !== false, talk: prefs.liveTalk !== false,
+  devices: true, seats: prefs.liveSeats === "open" ? "open" : "ask", moves: prefs.liveMoves === "ask" ? "ask" : "apply"
+});
+
 /** Send the game to the room when it (or what the host is looking at) changed: at most four times a second. */
 function liveSync(force = false) {
   if (live.status !== "live" || !live.conn?.connected) return;
-  const key = JSON.stringify([liveView(), prefs.liveRoll !== false, prefs.liveTalk !== false]);
+  const key = JSON.stringify([liveView(), liveSettings()]);
   if (!force && live.sent?.game === game && live.sent.key === key) return;
   if (live.timer) return; // a send is already scheduled and will read the latest state
   live.timer = setTimeout(() => {
     live.timer = null;
     if (live.status !== "live" || !live.conn?.connected) return;
     const view = liveView();
-    live.sent = { game, key: JSON.stringify([view, prefs.liveRoll !== false, prefs.liveTalk !== false]) };
+    const settings = liveSettings();
+    live.sent = { game, key: JSON.stringify([view, settings]) };
     live.lastSent = Date.now();
-    const text = stateMessage(game, { v: VERSION, at: live.lastSent, view, settings: { roll: prefs.liveRoll !== false, talk: prefs.liveTalk !== false } });
+    const text = stateMessage(game, { v: VERSION, at: live.lastSent, view, settings });
     if (text) live.conn.send(text); else console.warn("Live table: the game is too large to share.");
   }, force ? 0 : Math.max(0, 250 - (Date.now() - live.lastSent)));
 }
@@ -624,7 +788,8 @@ function endLive() {
 }
 
 function liveInfo() {
-  return { status: live.status, error: live.error, code: live.room?.code || "", link: live.link, peers: live.peers, server: liveServer(), native: isNative(), hasDefault: Boolean(DEFAULT_LIVE_SERVER) };
+  return { status: live.status, error: live.error, code: live.room?.code || "", link: live.link, peers: live.peers, server: liveServer(), native: isNative(), hasDefault: Boolean(DEFAULT_LIVE_SERVER),
+    grants: Object.fromEntries([...live.grants.keys()].map(peer => [peer, seatOf(peer)]).filter(([, seat]) => seat)) };
 }
 
 function tableInfo() {
@@ -722,7 +887,7 @@ function endTurnNow() {
 
 const actions = {
   tab: d => { ui.tab = d.id; ui.sheet = null; window.scrollTo(0, 0); render(); },
-  goto: d => { ui.tab = d.tab; ui.focus = d.focus || null; ui.sheet = null; render(); if (d.focus) requestAnimationFrame(() => $(`filing-${d.focus}`)?.scrollIntoView({ behavior: "smooth", block: "center" })); },
+  goto: d => { ui.tab = d.tab; ui.focus = d.focus || null; ui.sheet = null; render(); if (d.focus) requestAnimationFrame(() => ($(`filing-${d.focus}`) || $(`auction-${d.focus}`))?.scrollIntoView({ behavior: "smooth", block: "center" })); },
   "open-sheet": d => { const { sheet, ...rest } = d; openSheet(sheet, rest); },
   "close-sheet": () => { ui.sheet = null; if (voiceSession) voiceSession.stop(); render(); },
   "set-draft": d => { ui.sheet.draft[d.name] = d.value; render(); },
@@ -741,11 +906,12 @@ const actions = {
     try {
       // A blank row plays under its placeholder name, so the count on screen is the count in the game.
       const names = ui.setup.names.map((x, i) => x.trim() || `Player ${i + 1}`);
-      const next = E.createGame(names, { startingCash: ui.setup.startingCash, regulator: ui.setup.regulator, freeParking: ui.setup.freeParking, jackpotTax: ui.setup.jackpotTax, breakingNews: ui.setup.breakingNews });
+      const next = E.createGame(names, { startingCash: ui.setup.startingCash, regulator: ui.setup.regulator, freeParking: ui.setup.freeParking, potShare: ui.setup.potShare ?? 0.5, jackpotTax: ui.setup.jackpotTax, breakingNews: ui.setup.breakingNews });
       prefs.lastNames = ui.setup.names.map(x => x.trim()); savePrefs(prefs);
       undo = []; game = null;
       resetTable();
       commit(next, "start", { undoable: false });
+      seatJoiners();
       ui.tab = "play";
       sound("turn"); haptic("success");
       render();
@@ -787,11 +953,13 @@ const actions = {
   "pay-tax": () => run("tax", g => E.payLandingTax(g), { fx: "cash" }),
   "collect-pot": d => run("jackpot", g => E.collectPot(g, d.id || g.turn.playerId), { fx: "jackpot" }),
   "card-amount": d => { ui.cardAmount = d.n; render(); },
+  "card-mode": () => { ui.cardMode = ui.cardMode === "physical" ? "app" : "physical"; },
+  "draw-card": () => run("card", g => E.drawCard(g, Math.random), { fx: "stamp" }),
   card: d => {
     const amount = n(val("card-amount") ?? ui.cardAmount);
     if (["collect", "pay", "collect_each", "pay_each"].includes(d.type) && !(amount > 0)) { toast("Enter the amount on the card first.", { kind: "warn" }); document.querySelector('[name="card-amount"]')?.focus(); return; }
     const card = { type: d.type, amount, perHouse: n(d.house), perHotel: n(d.hotel), square: n(val("card-square")) };
-    if (run("card", g => E.applyCard(g, card), { fx: ["collect", "collect_each"].includes(d.type) ? "cash" : "tap" })) ui.cardAmount = "";
+    if (run("card", g => E.applyCard(g, card), { fx: ["collect", "collect_each"].includes(d.type) ? "cash" : "tap" })) { ui.cardAmount = ""; ui.cardMode = "physical"; }
   },
   "end-turn": () => {
     const t = game.turn, p = E.currentPlayer(game);
@@ -807,6 +975,31 @@ const actions = {
   move: () => run("move", g => E.moveTo(g, val("player"), n(val("square")), { collectGo: val("collectGo") !== false })),
   buy: d => run("buy", g => E.buyProperty(g, val("buyer"), d.id, n(val("price"))), { fx: "cash" }),
   auction: d => run("auction", g => E.recordAuction(g, d.id, val("winner"), n(val("price"))), { fx: "cash" }),
+  "open-auction": d => run("auction", g => E.openAuction(g, { sellerId: val("seller") || ui.sheet.draft.seller, propertyId: d.id, mode: ui.sheet.draft.mode || "public", reserve: n(val("reserve")) || 0 }), { fx: "stamp" }),
+  "bid-step": d => { ui.bids[d.id] = { ...ui.bids[d.id], amount: d.amount }; render(); },
+  bid: d => {
+    const a = game.auctions.find(x => x.id === d.id);
+    const draft = ui.bids[d.id] || {};
+    const bidder = val(`bidder-${d.id}`) || draft.bidder;
+    const amount = n(val(`bid-amount-${d.id}`) ?? draft.amount);
+    if (!(amount > 0)) { toast("Enter a bid first.", { kind: "warn" }); return; }
+    if (run("bid", g => E.placeBid(g, d.id, bidder, amount), { fx: "tap", close: false })) { ui.bids[d.id] = { bidder }; if (a) render(); }
+  },
+  "sealed-bid": d => {
+    const bidder = ui.sheet.bidder || val("bidder") || ui.sheet.draft.bidder;
+    if (run("sealed bid", g => E.placeBid(g, d.id, bidder, n(val("sealed"))), { fx: "stamp" })) toast(`${E.nameOf(game, bidder)}'s sealed bid is in.`);
+  },
+  "close-auction": d => {
+    const a = game.auctions.find(x => x.id === d.id);
+    if (!a) return;
+    const name = E.prop(game, a.propertyId).name, top = E.highBid(a);
+    const text = !a.bids.length ? `Nobody has bid on ${esc(name)}: it stays with ${esc(E.nameOf(game, a.sellerId))}.`
+      : a.mode === "public" ? `Sell ${esc(name)} to ${esc(E.nameOf(game, top.playerId))} for ${E.money(top.amount)}? The bank keeps ${E.money(Math.round(top.amount * E.AUCTION_FEES.public))}.`
+        : `Open the ${E.rankedBids(a).length} sealed bids and sell ${esc(name)} to the best one its bidder can pay? The bank keeps 20%.`;
+    confirmSheet("Close the auction?", text, "close-auction-force", { confirm: a.bids.length ? "Sold!" : "Close", data: { id: a.id } });
+  },
+  "close-auction-force": d => run("auction", g => E.closeAuction(g, d.id), { fx: "stamp" }),
+  "cancel-auction": d => run("call off auction", g => E.cancelAuction(g, d.id)),
   divest: d => run("forced sale", g => E.completeDivestiture(g, d.id, val("property"), val("winner"), n(val("price"))), { fx: "cash" }),
   mortgage: d => run(d.on ? "mortgage" : "unmortgage", g => E.setMortgage(g, d.id, Boolean(d.on)), { fx: "cash", close: false }),
   build: d => run(Number(d.delta) > 0 ? "build" : "sell building", g => E.changeBuildings(g, d.id, Number(d.delta)), { close: false }),
@@ -820,8 +1013,13 @@ const actions = {
   },
   "take-loan": () => run("loan", g => E.takeLoan(g, val("borrower"), n(val("amount"))), { fx: "cash" }),
   "share-budget": d => { ui.sheet.draft.budget = d.amount; render(); },
+  "sell-step": d => { ui.sheet.draft["sell-qty"] = d.amount; render(); },
+  "sell-shares": d => {
+    const q = E.sellQuote(game, d.id, n(val("sell-qty")));
+    if (run("sell shares", g => E.sellShares(g, val("seller"), d.id, n(val("sell-qty"))), { fx: "cash", close: false })) { ui.sheet.draft["sell-qty"] = ""; toast(`Sold ${q.shares} ${game.stocks[d.id].ticker} share${q.shares === 1 ? "" : "s"} for ${E.money(q.proceeds)}.`); }
+  },
   "buy-shares": d => {
-    const q = E.shareQuote(game, d.id, n(val("budget")));
+    const q = E.shareQuote(game, d.id, n(val("budget")), val("buyer"));
     if (run("buy shares", g => E.buyShares(g, val("buyer"), d.id, n(val("budget"))), { fx: "cash", close: false })) toast(`Bought ${q.shares} ${game.stocks[d.id].ticker} share${q.shares === 1 ? "" : "s"} for ${E.money(q.cost)}.`);
   },
   "repay-loan": d => run("repay loan", g => E.repayLoan(g, d.id), { fx: "cash", close: false }),
@@ -895,7 +1093,27 @@ const actions = {
     const how = await shareLink("Join our Boardroom Chaos table", `Watch the game live (code ${live.room?.code || ""}):`, live.link);
     if (how === "copied") toast("Link copied."); else if (how === "failed") toast("Could not share: select the link and copy it.", { kind: "warn" });
   },
-  "live-kick": d => { live.conn?.send({ t: "kick", id: d.id }); toast("Removed from the live table."); },
+  "live-kick": d => {
+    const seat = live.grants.get(d.id);
+    // The device's seat token stops working too, so it can't come back into the seat without the host.
+    if (seat && game) { delete seatTokens()[seat]; savePrefs(prefs); for (const [peer, s] of live.grants) if (s === seat) live.grants.delete(peer); }
+    // Whatever it asked for goes with it.
+    ui.remote.claims = ui.remote.claims.filter(c => c.id !== d.id);
+    ui.remote.asks = ui.remote.asks.filter(a => a.peer !== d.id && a.seat !== seat);
+    live.conn?.send({ t: "kick", id: d.id });
+    renderHeard();
+    toast("Removed from the live table.");
+  },
+  "remote-allow": d => { const c = ui.remote.claims.find(x => x.id === d.id); if (c && game) { grantSeat(c.id, c.seat); toast(`${E.nameOf(game, c.seat)} plays from their own device now.`); render(); } },
+  "remote-deny": d => { const c = ui.remote.claims.find(x => x.id === d.id); ui.remote.claims = ui.remote.claims.filter(x => x.id !== d.id); if (c) direct(c.id, { t: "denied", seat: c.seat, text: "The host didn't let this device into that seat." }); renderHeard(); },
+  "remote-apply": d => {
+    const a = ui.remote.asks.find(x => x.key === d.key);
+    ui.remote.asks = ui.remote.asks.filter(x => x.key !== d.key);
+    // The move is checked again against the game as it is now, from a device still in that seat.
+    if (a && game && seatOf(a.peer) === a.seat) applyRemote(a.peer, a.id, a.seat, a.move);
+    else { if (a) toast("That device isn't in the seat any more."); renderHeard(); }
+  },
+  "remote-refuse": d => { const a = ui.remote.asks.find(x => x.key === d.key); ui.remote.asks = ui.remote.asks.filter(x => x.key !== d.key); if (a) direct(a.peer, { t: "done", id: a.id, ok: false, text: "The host said no to that move." }); renderHeard(); },
   "live-server-save": () => {
     const text = String(val("live-server") || "").trim();
     try {
@@ -937,9 +1155,12 @@ const changes = {
   "ai-listen-budget": el => AI.saveAiSettings({ listenBudget: Number(el.value) }),
   "ai-headlines": el => AI.saveAiSettings({ headlines: el.checked }),
   "game-rule": el => { run(`${E.GAME_RULES[el.dataset.rule] || "rule"} ${el.checked ? "on" : "off"}`, g => E.setGameRule(g, el.dataset.rule, el.checked), { close: false }); },
+  "pot-share": el => { run("Free Parking share", g => E.setPotShare(g, Number(el.value)), { close: false }); },
   "pref-speakClerk": el => { prefs.speakClerk = ["voice", "always", "off"].includes(el.value) ? el.value : "voice"; },
   "pref-announce": el => { prefs.announce = el.checked; if (el.checked) say("I'll announce rolls, purchases and rent."); },
   "pref-liveRoll": el => { prefs.liveRoll = el.checked; },
+  "pref-liveSeats": el => { prefs.liveSeats = el.value === "open" ? "open" : "ask"; },
+  "pref-liveMoves": el => { prefs.liveMoves = el.value === "ask" ? "ask" : "apply"; },
   "pref-liveTalk": el => { prefs.liveTalk = el.checked; },
   "listen-switch": el => (el.checked ? startTableListening() : stopTableListening()),
   "pref-sound": el => { prefs.sound = el.checked; },
@@ -962,19 +1183,21 @@ document.addEventListener("click", event => {
 });
 
 // Typing updates drafts without re-rendering; choosing (select, checkbox) re-renders dependent controls.
-const REFILTER = new Set(["a", "b", "acquirer", "target", "add-company", "from", "to", "player", "buyer", "kind"]);
+const REFILTER = new Set(["a", "b", "acquirer", "target", "add-company", "from", "to", "player", "buyer", "seller", "bidder", "kind"]);
 document.addEventListener("input", event => {
   const el = event.target;
   const name = el.name;
   if (!name) return;
   if (name === "clerk-text") { ui.clerk.draft = el.value; autosize(el); return; }
   if (name === "card-amount") { ui.cardAmount = el.value; return; }
+  if (name.startsWith("bid-amount-")) { const id = name.slice(11); ui.bids[id] = { ...ui.bids[id], amount: el.value }; return; }
   if (name === "log-query") { ui.logQuery = el.value; render(); return; }
   if (name.startsWith("setup-name-")) { ui.setup.names[Number(name.slice(11))] = el.value; return; }
   if (ui.sheet && el.closest("#sheet")) {
     ui.sheet.draft[name] = el.type === "checkbox" ? el.checked : el.value;
     if (ui.sheet.type === "loan" && name === "amount") { const preview = $("loan-preview"); if (preview) preview.innerHTML = loanPreview(game, el.value); }
-    if (ui.sheet.type === "stock" && name === "budget") { const preview = $("share-preview"); if (preview) preview.innerHTML = sharePreview(game, ui.sheet.id, el.value); }
+    if (ui.sheet.type === "stock" && name === "budget") { const preview = $("share-preview"); if (preview) preview.innerHTML = sharePreview(game, ui.sheet.id, el.value, ui.sheet.draft.buyer); }
+    if (ui.sheet.type === "stock" && name === "sell-qty") { const preview = $("sell-preview"); if (preview) preview.innerHTML = sellPreview(game, ui.sheet.id, ui.sheet.draft.seller, el.value); }
   }
 });
 
@@ -985,13 +1208,17 @@ document.addEventListener("change", event => {
   if (!name) return;
   if (name === "setup-cash") { ui.setup.startingCash = Number(el.value); return; }
   if (name === "setup-regulator") { ui.setup.regulator = el.value; render(); return; }
-  if (name === "setup-parking") { ui.setup.freeParking = el.checked; return; }
+  if (name === "setup-parking") { ui.setup.freeParking = el.checked; render(); return; }
+  if (name === "setup-pot-share") { ui.setup.potShare = Number(el.value); return; }
   if (name === "setup-jackpot-tax") { ui.setup.jackpotTax = el.checked; return; }
   if (name === "setup-breaking-news") { ui.setup.breakingNews = el.checked; return; }
   if (name === "card-square") { ui.cardSquare = Number(el.value); return; }
+  if (name.startsWith("bidder-") && !el.closest("#sheet")) { const id = name.slice(7); ui.bids[id] = { ...ui.bids[id], bidder: el.value }; render(); return; }
   if (!ui.sheet || !el.closest("#sheet")) return;
   const d = ui.sheet.draft;
   d[name] = el.type === "checkbox" ? el.checked : el.value;
+  if (name === "auction-mode") { d.mode = el.value; render(); return; }
+  if (name.startsWith("bidder-")) { const id = name.slice(7); ui.bids[id] = { ...ui.bids[id], bidder: el.value }; }
   if (name === "a") { d.givesA = []; if (d.b === d.a) { d.b = otherThan(d.a); d.givesB = []; } d.adding = null; }
   if (name === "b") { d.givesB = []; d.adding = null; }
   if (name === "acquirer" && d.target === d.acquirer) d.target = otherThan(d.acquirer);
@@ -1056,7 +1283,7 @@ function tabBar() {
 }
 
 function mainView() {
-  if (!game) return setupView(ui, { hasKey: AI.aiReady() });
+  if (!game) return setupView(ui, { hasKey: AI.aiReady(), live: live.status === "live" });
   if (game.ended && !ui.reviewEnded) return endView(game);
   switch (ui.tab) {
     case "deals": return dealsView(game, ui);
@@ -1069,7 +1296,7 @@ function mainView() {
 
 function renderHeard() {
   const box = $("heard");
-  if (box) box.innerHTML = heardTray(game, ui.heard, table.caption);
+  if (box) box.innerHTML = remoteCards(game, ui.remote) + heardTray(game, ui.heard, table.caption);
 }
 /** Heard proposals changed: the clerk shows them while it is open, the floating tray otherwise. */
 function refreshHeard() { if (ui.sheet?.type === "clerk") render(); else renderHeard(); }
@@ -1111,6 +1338,8 @@ function render() {
   paintListenState();
   liveSync();
 
+  // The same sheet drawn again (an update arrived) stays put: no slide-up, same scroll.
+  if (sheetKey && sheetKey === lastSheetKey) for (const el of document.querySelectorAll("#sheet .sheet, #sheet .backdrop")) el.classList.add("still");
   const body = document.querySelector("#sheet .sheet-body");
   if (body && sheetScroll) body.scrollTop = sheetScroll;
   keepStripInView(stripScroll);

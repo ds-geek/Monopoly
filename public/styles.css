@@ -337,6 +337,7 @@ blockquote { margin: 8px 0; padding: 8px 12px; border-left: 3px solid var(--line
 }
 .sheet.tall { height: 88dvh; }
 @keyframes rise { from { transform: translateY(40%); opacity: .4; } }
+.sheet.still, .backdrop.still { animation: none; }
 .grip { width: 40px; height: 5px; margin: 8px auto 0; border-radius: 3px; background: var(--line2); }
 .sheet > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px 6px 18px; }
 .sheet > header h2 { display: flex; align-items: center; gap: 8px; font-size: 1.15rem; }
@@ -361,6 +362,27 @@ blockquote { margin: 8px 0; padding: 8px 12px; border-left: 3px solid var(--line
 .stock-hero { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .stock-hero b { font-size: 2rem; }
 .bigspark .spark { height: 70px; }
+.kv b.up { color: var(--accent); } .kv b.down { color: var(--danger); }
+.kv.total { border-bottom: 0; font-weight: 700; }
+.why-chip { align-self: flex-start; max-width: 100%; overflow: hidden; padding: 2px 8px; border-radius: 8px; font-size: .72rem; white-space: nowrap; text-overflow: ellipsis; }
+.why-chip.up { background: rgba(52, 211, 153, .12); color: var(--accent); } .why-chip.down { background: rgba(244, 63, 94, .12); color: var(--danger); }
+
+/* ---------- cards and auctions ---------- */
+.card-draw { margin: 4px 0 8px; }
+.physical summary { padding: 8px 2px; color: var(--muted); cursor: pointer; font-size: .88rem; }
+.drawn-card { margin: 0 0 12px; padding: 14px 16px; border-radius: var(--radius); background: linear-gradient(160deg, #fde68a, #fbbf24); color: #1f1300; animation: drop .35s ease-out; }
+.drawn-card.chest { background: linear-gradient(160deg, #bae6fd, #60a5fa); color: #031428; }
+.drawn-card small { display: block; font-size: .7rem; font-weight: 800; text-transform: uppercase; letter-spacing: .12em; opacity: .75; }
+.drawn-card p { margin: 4px 0 0; font-size: 1.05rem; font-weight: 600; }
+.auction { position: relative; }
+.auction.focus { animation: glow 1.6s ease-out; }
+.auction-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.auction-head .band { align-self: stretch; width: 5px; border-radius: 3px; background: var(--g); flex: none; }
+.auction-head > div { flex: 1; min-width: 0; }
+.auction-head small { display: block; color: var(--muted); font-size: .75rem; }
+.auction-head b { font-size: 1.05rem; }
+.auction.closed { display: flex; gap: 10px; align-items: stretch; margin: 0 0 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 12px; font-size: .88rem; }
+.auction.closed .band { width: 5px; border-radius: 3px; background: var(--g); flex: none; }
 
 /* clerk */
 .clerk-sheet .sheet-body { display: flex; flex-direction: column; padding-bottom: 0; overflow: hidden; }
@@ -633,6 +655,25 @@ body.viewer { padding: 0; min-height: 100dvh; }
 .vw-seat small { display: block; font-weight: 500; }
 .vw-seat.on { border-color: var(--c); box-shadow: 0 0 0 1px var(--c); }
 .vw-seat > .tok { width: 26px; height: 26px; font-size: 12px; animation: none; flex: none; }
+/* Players' own devices: the seat, the onboarding steps, their own turn and account. */
+.vw-stock { width: 100%; font: inherit; color: var(--text); text-align: left; cursor: pointer; }
+.vw-stock .tick { flex: none; }
+small.you { display: inline; padding: 0 6px; border-radius: 8px; background: var(--accent); color: #04231a; font-weight: 800; font-size: .68rem; vertical-align: 1px; }
+.vw-me.in { border-color: color-mix(in srgb, var(--accent) 60%, var(--line2)); color: var(--accent); }
+.vw-turn.mine { box-shadow: 0 0 0 2px var(--c); }
+#vw-turn { scroll-margin-top: 72px; }
+.vw-sending { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; color: var(--muted); font-size: .85rem; }
+.vw-empty { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 24px 12px; text-align: center; color: var(--muted); }
+.vw-empty > .ico { width: 30px; height: 30px; color: var(--gold); }
+.vw-join { display: grid; gap: 8px; width: min(100%, 380px); margin-top: 6px; }
+.steps { display: flex; gap: 6px; margin: 0 0 14px; padding: 0; list-style: none; }
+.steps li { flex: 1; display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 10px; background: var(--card2); color: var(--muted); font-size: .82rem; font-weight: 700; }
+.steps li b { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--line2); color: var(--text); font-size: .72rem; flex: none; }
+.steps li.on { color: var(--text); background: color-mix(in srgb, var(--gold) 18%, var(--card2)); }
+.steps li.on b { background: var(--gold); color: #1a1300; }
+.tour { display: grid; gap: 12px; margin: 0 0 14px; padding: 0; list-style: none; }
+.tour li { display: flex; gap: 10px; align-items: flex-start; }
+.tour li > .ico { flex: none; width: 22px; height: 22px; margin-top: 1px; color: var(--gold); }
 @media (min-width: 980px) {
   .vw-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 400px); align-items: start; max-width: 1480px; gap: 18px; padding: 16px 20px; }
   .vw-stage { position: sticky; top: 72px; display: flex; justify-content: center; }

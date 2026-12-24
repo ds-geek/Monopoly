@@ -1,6 +1,6 @@
 /**
  * Live-table rooms. One host (the device running the game) streams snapshots to a room; anyone
- * with the room code watches, and can send table talk, a seat claim or a roll request back.
+ * with the room code watches, and can send table talk, a seat claim, a voice sample or a move back.
  *
  * Pure logic shared by the Node server (server.js) and the Cloudflare Durable Object
  * (relay/worker.mjs). Each call takes the room, the connected peers and the sender, mutates
@@ -16,15 +16,36 @@ export const LIMITS = Object.freeze({
   sayChars: 400,
   nameChars: 24,
   viewerBurst: 8,
-  viewerRefillMs: 1200
+  viewerRefillMs: 1200,
+  // A player's own moves come in quick runs (roll, buy, end the turn), so they have a bucket of their own.
+  moveBurst: 12,
+  moveRefillMs: 400,
+  moveBytes: 2048, // one move from a player's device: a small JSON object
+  sampleChars: 200_000 // a 3.5 s voice sample, 16 kHz mono WAV in base64, is ~150 000 characters
 });
 export const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 export const isRoomCode = code => typeof code === "string" && /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/.test(code);
 const isHostKey = key => typeof key === "string" && /^[a-f0-9]{32,64}$/.test(key);
 const isSeat = seat => seat === null || (typeof seat === "string" && /^P\d{1,2}$/.test(seat));
+/** The host hands a device a seat token once it lets it into a seat; the relay only checks its shape. */
+const isSeatToken = token => typeof token === "string" && /^[a-f0-9]{32}$/.test(token);
 
 export const emptyRoom = () => ({ hostKey: null, state: null, events: [] });
-export const newPeer = id => ({ id, role: null, name: "", seat: null, tokens: LIMITS.viewerBurst, refilled: 0 });
+export const newPeer = id => ({ id, role: null, name: "", seat: null, tokens: LIMITS.viewerBurst, refilled: 0, moves: LIMITS.moveBurst, movesRefilled: 0 });
+
+/** Take one token from a peer's bucket, refilling it for the time that passed; false when it is empty. */
+function take(peer, key, at, burst, every, now) {
+  const have = Number.isFinite(peer[key]) ? peer[key] : burst;
+  const refills = Math.floor((now - (peer[at] || 0)) / every);
+  let tokens = have;
+  if (refills > 0) {
+    tokens = Math.min(burst, have + refills);
+    peer[at] = tokens >= burst ? now : (peer[at] || 0) + refills * every;
+  }
+  if (tokens < 1) { peer[key] = tokens; return false; }
+  peer[key] = tokens - 1;
+  return true;
+}
 
 /** Plain single-line text: no control characters, collapsed spaces, bounded length. */
 export function cleanText(value, max) {
@@ -118,11 +139,11 @@ export function handle(room, peers, sender, text, now = Date.now()) {
     }
   }
 
-  // Viewers: a small token bucket keeps one noisy tab from flooding the host.
-  const refills = Math.floor((now - (sender.refilled || 0)) / LIMITS.viewerRefillMs);
-  if (refills > 0) { sender.tokens = Math.min(LIMITS.viewerBurst, sender.tokens + refills); sender.refilled = now; }
-  if (sender.tokens < 1) return error("slow_down", "Too many messages: wait a moment.");
-  sender.tokens -= 1;
+  // Viewers: small token buckets keep one noisy tab from flooding the host.
+  const allowed = msg.t === "act"
+    ? take(sender, "moves", "movesRefilled", LIMITS.moveBurst, LIMITS.moveRefillMs, now)
+    : take(sender, "tokens", "refilled", LIMITS.viewerBurst, LIMITS.viewerRefillMs, now);
+  if (!allowed) return msg.t === "act" ? error("slow_moves", "That's a lot of moves at once: wait a moment, then try again.") : error("slow_down", "Too many messages: wait a moment.");
   const from = { from: sender.id, name: sender.name, seat: sender.seat };
   switch (msg.t) {
     case "say": {
@@ -136,6 +157,37 @@ export function handle(room, peers, sender, text, now = Date.now()) {
       if (!hostOnline(peers, sender)) return error("host_offline", "The host is offline right now.");
       result.out.push({ to: "host", text: json({ t: "roll", ...from }) });
       return result;
+    // Asking to play a seat (with the token from an earlier visit, if any), joining the host's setup
+    // by name, a move, or a voice sample: all go to the host, which decides.
+    case "claim": {
+      // seat null gives the seat back: the device goes on watching.
+      if (msg.seat !== null && (!isSeat(msg.seat ?? null) || !msg.seat)) return error("bad_seat", "Unknown seat.");
+      if (msg.token != null && !isSeatToken(msg.token)) return error("bad_token", "Pick your seat again.");
+      if (!hostOnline(peers, sender)) return error("host_offline", "The host is offline right now.");
+      result.out.push({ to: "host", text: json({ t: "claim", ...from, seat: msg.seat, token: msg.seat === null ? null : msg.token ?? null }) });
+      return result;
+    }
+    case "join": {
+      const name = cleanText(msg.name, LIMITS.nameChars);
+      if (!name) return error("bad_name", "Enter your name.");
+      if (!hostOnline(peers, sender)) return error("host_offline", "The host is offline right now.");
+      result.out.push({ to: "host", text: json({ t: "join", ...from, name }) });
+      return result;
+    }
+    case "act": {
+      const id = typeof msg.id === "string" && /^[A-Za-z0-9_-]{1,24}$/.test(msg.id) ? msg.id : null;
+      const move = msg.move && typeof msg.move === "object" && !Array.isArray(msg.move) ? msg.move : null;
+      if (!id || !move || !isSeatToken(msg.token) || json(move).length > LIMITS.moveBytes) return error("bad_move", "That move didn't make sense.");
+      if (!hostOnline(peers, sender)) return error("host_offline", "The host is offline right now.");
+      result.out.push({ to: "host", text: json({ t: "act", ...from, id, token: msg.token, move }) });
+      return result;
+    }
+    case "sample": {
+      if (!isSeatToken(msg.token) || typeof msg.wav !== "string" || msg.wav.length > LIMITS.sampleChars || !/^UklGR[A-Za-z0-9+/]+={0,2}$/.test(msg.wav)) return error("bad_sample", "That voice sample didn't come through.");
+      if (!hostOnline(peers, sender)) return error("host_offline", "The host is offline right now.");
+      result.out.push({ to: "host", text: json({ t: "sample", ...from, token: msg.token, wav: msg.wav }) });
+      return result;
+    }
     case "seat":
     case "name":
       if (msg.t === "seat") { if (!isSeat(msg.seat ?? null)) return error("bad_seat", "Unknown seat."); sender.seat = msg.seat ?? null; }

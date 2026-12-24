@@ -3,7 +3,7 @@ import * as E from "./engine.js";
 import { SQUARES, DEEDS } from "./board.js";
 import { CLERK_MODELS, MONITOR_MODELS, aiSettings, aiReady, sessionSpend, listeningSpend } from "./ai.js";
 import { describeAction } from "./clerk.js";
-import { heardCards } from "./views.js";
+import { heardCards, auctionCard } from "./views.js";
 import {
   esc, usd, usd2, sel, chk, plural, pct, icon, btn, dot, who, groupColor, ownersLine, buildingsBadge, sparkline, changeChip,
   assetText, field, partyOptions, empty, safeColor
@@ -13,7 +13,7 @@ const num = v => (v === "" || v === undefined || v === null ? "" : v);
 
 export function sheetFrame(title, body, { tall = false, cls = "" } = {}) {
   return `<div class="backdrop" data-act="close-sheet"></div>
-  <div class="sheet ${tall ? "tall" : ""} ${cls}" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+  <div class="sheet ${tall ? "tall" : ""} ${cls}" role="dialog" aria-modal="true" aria-label="${String(title).replace(/<[^>]*>/g, "").replace(/"/g, "&quot;").replace(/\s+/g, " ").trim()}">
     <div class="grip"></div>
     <header><h2>${title}</h2>${btn(icon("close"), "close-sheet", {}, "icon ghost", ' aria-label="Close"')}</header>
     <div class="sheet-body">${body}</div>
@@ -82,6 +82,8 @@ export function rentTable(d) {
   return `<table class="rents"><tr><td>One utility</td><td>4 × dice</td></tr><tr><td>Both utilities</td><td>10 × dice</td></tr><tr class="muted"><td>Mortgage</td><td>${usd(d.mortgage)}</td></tr></table>`;
 }
 
+let ctxUi = {}; // the app's ui, for the auction card's drafts
+
 function propertySheet(s, sh) {
   const d = E.prop(s, sh.id), dr = sh.draft;
   const owned = d.owners.length > 0;
@@ -95,7 +97,9 @@ function propertySheet(s, sh) {
         ${btn(`${icon("swap")} Offer a trade`, "trade-for", { id: d.id })}
         ${d.kind === "street" ? btn(`${icon("plus")} Build (${usd(d.buildCost)})`, "build", { id: d.id, delta: 1 }) : ""}
         ${d.kind === "street" && d.buildings ? btn(`${icon("minus")} Sell building`, "build", { id: d.id, delta: -1 }) : ""}
+        ${E.auctionFor(s, d.id) ? "" : btn(`${icon("gavel")} Sell at auction`, "open-sheet", { sheet: "sell", id: d.id })}
       </div>
+      ${E.auctionFor(s, d.id) ? auctionCard(s, E.auctionFor(s, d.id), ctxUi) : ""}
       <h3 class="sec">Charge rent</h3>
       <div class="row"><select name="visitor" class="grow">${partyOptions(s, dr.visitor || current.id, { bank: false })}</select>${d.kind === "utility" ? `<input name="dice" inputmode="numeric" class="w4" placeholder="dice" value="${esc(num(dr.dice ?? (s.turn.dice ? s.turn.dice[0] + s.turn.dice[1] : "")))}">` : ""}${btn("Pay rent", "charge-rent", { id: d.id })}</div>`;
   const body = `
@@ -146,6 +150,47 @@ function auctionSheet(s, sh) {
     ${field("Winning bid", `<input name="price" inputmode="numeric" value="${esc(num(dr.price))}" placeholder="0">`)}
     ${btn("Record auction", "auction", { id: d.id }, "primary xl wide")}`;
   return sheetFrame("Auction", body);
+}
+
+/** An owner puts a deed up for auction (R-29): public (5% to the bank) or silent (20%), with a reserve. */
+function sellSheet(s, sh) {
+  const d = E.prop(s, sh.id), dr = sh.draft;
+  const owners = d.owners.filter(o => E.isActive(E.getPlayer(s, o.id)));
+  if (!owners.length) return sheetFrame("Sell at auction", empty(`${esc(d.name)} has no owner to sell it. The bank auctions unowned deeds when someone lands on them.`));
+  const seller = owners.some(o => o.id === dr.seller) ? dr.seller : (owners.find(o => o.id === s.turn.playerId) || owners[0]).id;
+  dr.seller = seller;
+  const mode = dr.mode === "silent" ? "silent" : "public";
+  const stake = owners.find(o => o.id === seller).pct;
+  const card = (id, title, text) => `<label class="radio-card${mode === id ? " on" : ""}"><input type="radio" name="auction-mode" value="${id}"${chk(mode === id)}><b>${title}</b><span>${text}</span></label>`;
+  const body = `
+    <p>Everyone else may bid on ${stake < 100 ? `${esc(who(s, seller))}'s ${pct(stake)} of ` : ""}<b>${esc(d.name)}</b>. The winner pays the seller, and the bank keeps its fee from the price.</p>
+    ${owners.length > 1 ? field("Seller", `<select name="seller">${owners.map(o => `<option value="${o.id}"${sel(o.id, seller)}>${esc(who(s, o.id))} (${pct(o.pct)})</option>`).join("")}</select>`) : ""}
+    <div class="radio-cards">
+      ${card("public", "Public auction", "Open bidding: each bid must beat the last. The bank keeps 5%.")}
+      ${card("silent", "Silent auction", "One sealed bid each, which a bidder may change until the close. Bids are read out at the end. The bank keeps 20%.")}
+    </div>
+    ${field("Reserve", `<input name="reserve" inputmode="numeric" placeholder="$0" value="${esc(num(dr.reserve))}">`, `The lowest price ${esc(who(s, seller))} will accept. List price ${usd(d.price)}${d.mortgaged ? "; it sells still mortgaged" : ""}.`)}
+    ${btn(`${icon("gavel")} Open the ${mode} auction`, "open-auction", { id: d.id }, "primary xl wide")}
+    <p class="muted small">While the auction runs, ${esc(d.name)} can't be traded, mortgaged or built on. The seller can call it off until the first bid.</p>`;
+  return sheetFrame("Sell at auction", body);
+}
+
+/** A sealed bid, entered in private: the amount is never shown again until the close. */
+function bidSheet(s, sh) {
+  const a = (s.auctions || []).find(x => x.id === sh.id);
+  if (!a || a.status !== "open") return sheetFrame("Sealed bid", empty("That auction has closed."));
+  const d = E.prop(s, a.propertyId), dr = sh.draft;
+  const bidders = E.activePlayers(s).filter(p => p.id !== a.sellerId && (!sh.bidder || p.id === sh.bidder));
+  if (!bidders.length) return sheetFrame("Sealed bid", empty("Nobody can bid on this one."));
+  const bidder = bidders.some(p => p.id === dr.bidder) ? dr.bidder : (bidders.find(p => p.id === s.turn.playerId) || bidders[0]).id;
+  dr.bidder = bidder;
+  const had = a.bids.some(b => b.playerId === bidder);
+  const body = `
+    <p class="note">${icon("lock", "xs")} ${sh.bidder ? "Only you see this." : `Hand the phone to <b>${esc(who(s, bidder))}</b>.`} Nobody sees the amount until ${esc(who(s, a.sellerId))} closes the auction.</p>
+    ${sh.bidder ? "" : field("Bidder", `<select name="bidder">${bidders.map(p => `<option value="${p.id}"${sel(p.id, bidder)}>${esc(p.name)}${a.bids.some(b => b.playerId === p.id) ? " (has bid)" : ""}</option>`).join("")}</select>`)}
+    ${field(`${had ? "New sealed bid" : "Sealed bid"} for ${esc(d.name)}`, `<input name="sealed" type="password" inputmode="numeric" autocomplete="off" placeholder="$" value="${esc(num(dr.sealed))}">`, `${a.reserve ? `Reserve ${usd(a.reserve)}. ` : ""}At most ${esc(who(s, bidder))}'s cash, ${usd(E.getPlayer(s, bidder).cash)}.${had ? " This replaces the earlier bid." : ""}`)}
+    ${btn(`${icon("lock")} Seal the bid`, "sealed-bid", { id: a.id }, "primary xl wide")}`;
+  return sheetFrame("Sealed bid", body);
 }
 
 function divestSheet(s, sh) {
@@ -211,14 +256,51 @@ function confirmSheet(s, sh) {
 
 const budgetOf = value => Math.round(Number(String(value ?? "").replace(/[^0-9.]/g, "")) || 0);
 
-/** What a budget buys of a company's new shares, for the stock sheet's live preview. */
-export function sharePreview(s, companyId, value) {
+/** What a budget buys at market, for the stock sheet's live preview. */
+export function sharePreview(s, companyId, value, buyerId = null) {
   const st = s.stocks[companyId];
-  const budget = budgetOf(value), q = E.shareQuote(s, companyId, budget);
-  if (!q.available) return `All ${st.authorized} authorized ${esc(st.ticker)} shares are out: buy from a holder with a deal instead.`;
-  if (!budget) return `Enter what to spend: whole shares at the market price, ${usd2(q.price)} each, with the total rounded to the dollar. The money goes to ${esc(who(s, companyId))}. ${q.available} new shares left.`;
+  const budget = budgetOf(value), q = E.shareQuote(s, companyId, budget, buyerId);
+  const company = esc(who(s, companyId));
+  if (!q.available) return buyerId === companyId ? `The exchange holds no ${esc(st.ticker)} shares for ${company} to buy back.` : `No ${esc(st.ticker)} shares for sale: all ${st.authorized} authorized shares are out and the exchange holds none. Buy from a holder with a deal instead.`;
+  const sources = [q.exchange && `${q.exchange} from the exchange, paid to the bank`, q.issued && `${q.issued} new, paid to ${company}`].filter(Boolean).join(", and ");
+  if (!budget) {
+    const waiting = E.exchangeShares(st);
+    return `Enter what to spend. Each share bought lifts the price 0.5%, so the order pays the average; the total is rounded to the dollar. ${waiting ? `${waiting} shares wait on the exchange (paid to the bank)${buyerId === companyId ? "" : ", then new ones (paid to " + company + ")"}.` : `New shares are paid to ${company}; ${q.available} left.`}`;
+  }
   if (!q.shares) return `${usd(budget)} doesn't buy one share at ${usd2(q.price)}.`;
-  return `<b>${plural(q.shares, "share")}</b> at ${usd2(q.price)} = <b>${usd(q.cost)}</b>, paid to ${esc(who(s, companyId))}${q.cost < budget ? `; the other ${usd(budget - q.cost)} stays with the buyer` : ""}.`;
+  return `<b>${plural(q.shares, "share")}</b> at ${usd2(q.avg)} average = <b>${usd(q.cost)}</b> (${sources}). ${esc(st.ticker)} moves ${usd2(q.price)} → ${usd2(q.after)}.${q.cost < budget ? ` The other ${usd(budget - q.cost)} stays with the buyer.` : ""}`;
+}
+
+/** What selling at market pays, for the stock sheet's live preview. */
+export function sellPreview(s, companyId, sellerId, value) {
+  const st = s.stocks[companyId];
+  if (!sellerId) return `Nobody but ${esc(who(s, companyId))} holds ${esc(st.ticker)} yet.`;
+  const held = E.holding(s, companyId, sellerId), promised = E.promisedShares(s, sellerId, companyId), room = E.exchangeRoom(st);
+  const free = Math.max(0, held - promised);
+  const qty = budgetOf(value), name = esc(who(s, sellerId));
+  if (!qty) return `${name} holds ${plural(held, "share")}${promised ? `, ${promised} of them promised in an open deal` : ""}. The exchange pays the average price as the order presses it down (0.5% a share), keeps a 1% fee, and takes ${room} more ${esc(st.ticker)} at most right now.`;
+  if (qty > free) return `${name} can sell ${plural(free, "share")} now${promised ? ` (${promised} are promised in an open deal)` : ""}.`;
+  if (qty > room) return room ? `The exchange will take only ${room} more ${esc(st.ticker)} shares (it holds at most 30% of a company). Sell the rest to a player in a deal.` : `The exchange holds all the ${esc(st.ticker)} it will take. Sell to a player in a deal, or wait for buyers.`;
+  const q = E.sellQuote(s, companyId, qty);
+  const paid = q.fee ? `${usd(q.gross)}, less the ${usd(q.fee)} fee: <b>${usd(q.proceeds)}</b>` : `<b>${usd(q.proceeds)}</b>`;
+  return `<b>${plural(qty, "share")}</b> at ${usd2(q.avg)} average = ${paid} to ${name}. ${esc(st.ticker)} moves ${usd2(q.price)} → ${usd2(q.after)}.`;
+}
+
+const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+const signed = effect => `${effect >= 0 ? "+" : "−"}${Math.abs(Math.round(effect * 100))}%`;
+
+/** Why a stock trades where it does: book value, the multiple's reasons, the last close and the analysts. */
+export function whyPrice(s, companyId) {
+  const v = E.marketView(s, companyId);
+  if (!v) return "";
+  const move = s.lastMoves?.moves?.find(m => m.companyId === companyId);
+  return `
+    <h3 class="sec">Why this price</h3>
+    <div class="kv"><span>Book value</span><b>${usd2(v.book)}/sh</b></div>
+    ${v.drivers.map(d => `<div class="kv"><span>${esc(capital(d.label))}</span><b class="${d.effect >= 0 ? "up" : "down"}">${signed(d.effect)}</b></div>`).join("") || '<p class="muted small">Nothing unusual: fair value is book value.</p>'}
+    <div class="kv total"><span>Fair value now</span><b>${usd2(v.fair)}</b></div>
+    ${move ? `<p class="small">Last close (round ${s.lastMoves.round}): ${usd2(move.from)} → <b>${usd2(move.to)}</b> ${changeChip(move.change)}${move.analyst ? ` · analysts ${move.analyst > 0 ? "+" : ""}${move.analyst}%${move.reason ? `: ${esc(move.reason)}` : ""}` : ""}</p>` : ""}
+    <p class="muted small">Book value is the company's net worth (cash, deeds, shares in others, less debts) per share. At each round's close the price moves 35% of the way to fair value, keeps a little of its last move, and gets some noise; the AI analysts can add up to 5% either way. Every trade moves it in between (R-27).</p>`;
 }
 
 function stockSheet(s, sh) {
@@ -227,26 +309,43 @@ function stockSheet(s, sh) {
   if (st.status !== "listed") return sheetFrame(esc(st.ticker), `<p>${esc(st.ticker)} is delisted.</p>`);
   const holders = Object.entries(st.holdings).sort((a, b) => b[1] - a[1]);
   const dr = sh.draft;
-  const buyers = E.activePlayers(s).filter(p => p.id !== sh.id);
-  const buyer = buyers.some(p => p.id === dr.buyer) ? dr.buyer : (buyers.find(p => p.id === s.turn.playerId) || buyers[0])?.id;
+  const exchange = E.exchangeShares(st);
+  const buyers = E.activePlayers(s).filter(p => p.id !== sh.id || exchange > 0);
+  const buyer = buyers.some(p => p.id === dr.buyer) ? dr.buyer : (buyers.find(p => p.id === s.turn.playerId && p.id !== sh.id) || buyers.find(p => p.id !== sh.id) || buyers[0])?.id;
   dr.buyer = buyer;
-  const canBuy = Boolean(buyer) && st.outstanding < st.authorized && !s.ended;
-  const market = `
-    <h3 class="sec">Buy new shares at the market price</h3>
+  const canBuy = Boolean(buyer) && (exchange > 0 || (buyer !== sh.id && st.outstanding < st.authorized)) && !s.ended;
+  const sellers = E.activePlayers(s).filter(p => p.id !== sh.id && (st.holdings[p.id] || 0) > 0);
+  const seller = sellers.some(p => p.id === dr.seller) ? dr.seller : (sellers.find(p => p.id === s.turn.playerId) || sellers[0])?.id;
+  dr.seller = seller;
+  const held = seller ? E.holding(s, sh.id, seller) : 0;
+  const share = n => pct(Math.round(n / st.outstanding * 1000) / 10);
+  const buy = `
+    <h3 class="sec">Buy at market</h3>
     <div class="grid2">
-      ${field("Buyer", `<select name="buyer">${partyOptions(s, buyer, { bank: false, exclude: [sh.id] })}</select>`)}
+      ${field("Buyer", `<select name="buyer">${buyers.map(p => `<option value="${p.id}"${sel(p.id, buyer)}>${esc(p.name)}${p.id === sh.id ? " (buy back)" : ""}</option>`).join("")}</select>`)}
       ${field("Spend up to", `<input name="budget" inputmode="numeric" value="${esc(num(dr.budget))}" placeholder="$150">`)}
     </div>
     <div class="chips">${[50, 100, 150, 250, 500].map(v => `<button type="button" class="chip-btn${budgetOf(dr.budget) === v ? " on" : ""}" data-act="share-budget" data-amount="${v}">${usd(v)}</button>`).join("")}</div>
-    <p class="muted" id="share-preview">${sharePreview(s, sh.id, dr.budget)}</p>
-    ${btn("Buy at market price", "buy-shares", { id: sh.id }, "primary wide", canBuy ? "" : " disabled")}`;
+    <p class="muted" id="share-preview">${sharePreview(s, sh.id, dr.budget, buyer)}</p>
+    ${btn("Buy at market", "buy-shares", { id: sh.id }, "primary wide", canBuy ? "" : " disabled")}`;
+  const sell = sellers.length ? `
+    <h3 class="sec">Sell at market</h3>
+    <div class="grid2">
+      ${field("Seller", `<select name="seller">${sellers.map(p => `<option value="${p.id}"${sel(p.id, seller)}>${esc(p.name)} (${st.holdings[p.id]})</option>`).join("")}</select>`)}
+      ${field("Shares", `<input name="sell-qty" inputmode="numeric" value="${esc(num(dr["sell-qty"]))}" placeholder="${held}">`)}
+    </div>
+    <div class="chips">${[...new Set([held, Math.ceil(held / 2), 10, 5].filter(v => v > 0 && v <= held))].map(v => `<button type="button" class="chip-btn${budgetOf(dr["sell-qty"]) === v ? " on" : ""}" data-act="sell-step" data-amount="${v}">${v === held ? `All ${v}` : v}</button>`).join("")}</div>
+    <p class="muted" id="sell-preview">${sellPreview(s, sh.id, seller, dr["sell-qty"])}</p>
+    ${btn("Sell to the exchange", "sell-shares", { id: sh.id }, "wide", s.ended ? " disabled" : "")}` : `<h3 class="sec">Sell at market</h3><p class="muted small">Only ${esc(owner.name)} holds ${esc(st.ticker)} so far. A company can't sell its own shares on the exchange: it raises money by letting buyers take new shares, or by paying with new shares in a deal.</p>`;
   const body = `
-    <div class="stock-hero" style="--c:${safeColor(owner.color)}"><b>${usd2(st.price)}</b>${changeChip(st.change)}<span class="muted">book ${usd2(E.bookValue(s, sh.id))}/sh</span></div>
+    <div class="stock-hero" style="--c:${safeColor(owner.color)}"><b>${usd2(st.price)}</b>${changeChip(st.change)}<span class="muted">fair ${usd2(E.marketView(s, sh.id).fair)} · book ${usd2(E.bookValue(s, sh.id))}/sh</span></div>
     <div class="bigspark">${sparkline(st.history, { w: 320, h: 70 })}</div>
-    <p class="muted small">${st.outstanding} of ${st.authorized} authorized shares outstanding. Prices move each round toward book value, with noise and the occasional shock. Rent revenue pays a ${Math.round(s.settings.dividendRate * 100)}% dividend to shareholders.</p>
-    <h3 class="sec">Shareholders</h3>
-    ${holders.map(([id, n]) => `<div class="kv"><span>${dot(s, id)}${esc(who(s, id))}</span><span class="muted">${n} sh · ${pct(Math.round(n / st.outstanding * 1000) / 10)}</span><b>${usd(n * st.price)}</b></div>`).join("")}
-    ${market}
+    ${whyPrice(s, sh.id)}
+    <h3 class="sec">Who owns ${esc(st.ticker)}</h3>
+    ${holders.map(([id, n]) => `<div class="kv"><span>${id === E.BANK ? `${icon("bank", "xs")} The exchange <small class="muted">for sale</small>` : `${dot(s, id)}${esc(who(s, id))}${id === sh.id ? ' <small class="muted">own shares</small>' : ""}`}</span><span class="muted">${n} sh · ${share(n)}</span><b>${usd(n * st.price)}</b></div>`).join("")}
+    <p class="muted small">Ownership is a share count: shares held ÷ the ${st.outstanding} outstanding (${st.authorized} authorized). A price move never changes it; new shares dilute every holder; shares on the exchange don't vote. Rent pays a ${Math.round(s.settings.dividendRate * 100)}% dividend by shares held.</p>
+    ${buy}
+    ${sell}
     <h3 class="sec">Deals</h3>
     <div class="grid2">
       ${btn("Buy from a holder", "open-sheet", { sheet: "filing", kind: "trade", b: sh.id, bShares: sh.id })}
@@ -406,14 +505,14 @@ function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
   const body = `
     <section class="card flat">
       <h3>${icon("spark")} AI clerk · OpenRouter</h3>
-      <p class="muted small">One OpenRouter key powers the clerk, the table monitor, regulator conditions, market headlines and cloud voice. The key stays on this device and is sent only to openrouter.ai. Get one at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">openrouter.ai/keys</a>.</p>
+      <p class="muted small">One OpenRouter key powers the clerk, the table monitor, regulator conditions, the market desk and cloud voice. The key stays on this device and is sent only to openrouter.ai. Get one at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">openrouter.ai/keys</a>.</p>
       <div class="row"><input name="ai-key" type="password" autocomplete="off" spellcheck="false" placeholder="${ai.apiKey ? `sk-or-…${esc(ai.apiKey.slice(-4))} saved` : "sk-or-v1-…"}" value="${esc(dr["ai-key"] || "")}" class="grow">${btn("Save", "ai-save-key", {}, "primary")}</div>
       <label class="switch"><input type="checkbox" data-change="ai-remember"${chk(ai.rememberKey)}><span></span>Remember the key on this device</label>
       ${aiReady() ? `<div class="row">${btn("Test key", "ai-test", {}, "sm")}${btn("Forget key", "ai-forget", {}, "sm ghost danger")}</div>` : ""}
       ${status ? `<p class="note ${status.ok ? "good" : "warn"}">${esc(status.text)}</p>` : ""}
       ${field("Clerk model", modelSelect("ai-model", CLERK_MODELS, ai.model), "Answers when you ask: a tap, the mic, or “clerk, …”. Muse Ember was as accurate as Sonnet in our tests, about 1/100¢ a request; Sonnet costs about ¾¢.")}
       ${field("Table monitor model", modelSelect("ai-monitor-model", MONITOR_MODELS, ai.monitorModel), "Follows table talk while listening, so it runs often. HY4 Flash caught every event in our tests, in about half a second.")}
-      <label class="switch"><input type="checkbox" data-change="ai-headlines"${chk(ai.headlines)}><span></span>AI market headlines each round</label>
+      <label class="switch"><input type="checkbox" data-change="ai-headlines"${chk(ai.headlines)}><span></span>AI market desk: each round's headlines, and an analysts' read that can move a price up to 5%</label>
       ${spend.calls ? `<p class="muted small">This session: ${plural(spend.calls, "AI call")}, about $${spend.cost.toFixed(4)}${listeningSpend() ? ` (listening $${listeningSpend().toFixed(4)})` : ""}.</p>` : ""}
     </section>
     <section class="card flat">
@@ -441,6 +540,8 @@ function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
       <h3>${icon("spark")} Game rules</h3>
       <label class="switch"><input type="checkbox" data-change="game-rule" data-rule="jackpotTax"${chk(s.settings.jackpotTax)}${s.ended ? " disabled" : ""}><span></span>Jackpot tax on Free Parking</label>
       <p class="muted small">The pot is taxed in brackets from 10% to 110%, and the law is not consistent: a $500 jackpot nets less than a $400 one (R&#8209;19).</p>
+      ${s.settings.freeParking ? `${field("Free Parking gets", `<select data-change="pot-share"${s.ended ? " disabled" : ""}>${Object.entries(E.POT_SHARES).sort((a, b) => b[0] - a[0]).map(([v, label]) => `<option value="${v}"${sel(Number(v), s.settings.potShare)}>${label === "all" ? "All" : label === "half" ? "Half" : "A quarter"} of each tax, fine and fee</option>`).join("")}</select>`)}
+      <p class="muted small">The bank keeps the rest. Half keeps the jackpot from snowballing (R&#8209;15).</p>` : ""}
       <label class="switch"><input type="checkbox" data-change="game-rule" data-rule="breakingNews"${chk(s.settings.breakingNews)}${s.ended ? " disabled" : ""}><span></span>Breaking news</label>
       <p class="muted small">From round 2, a story can break at the start of any turn: tariffs, rent holidays, stimulus checks, audits (R&#8209;25).</p>
       ${s.settings.breakingNews && !s.ended ? btn("Run a story now", "run-news", {}, "sm") : ""}
@@ -469,7 +570,7 @@ function liveSheet(s, ui, { live, prefs }) {
   if (live.status === "off" || live.status === "failed") {
     const needsServer = live.native && !live.server;
     const body = `
-      <p>Share this table live. Anyone with the link sees the board, the dice, whose turn it is, the market and the deals as you play, in any browser. They can chat, ask the clerk, and roll for their own seat. Use it alongside a video or voice call.</p>
+      <p>Share this table live. Anyone with the link sees the board, the dice, whose turn it is, the market and the deals as you play, in any browser. Each player can join from their own phone or laptop: add their name before you start, take their seat, and make their own moves (roll, buy, pay, trade shares, bid) while this device keeps the books. Use it alongside a video or voice call.</p>
       ${live.error ? `<p class="note warn">${esc(live.error)}</p>` : ""}
       ${field("Live server", `<input name="live-server" inputmode="url" autocomplete="off" spellcheck="false" placeholder="${esc(live.server || "your-relay.workers.dev")}" value="${esc(dr["live-server"] ?? prefs.liveServer ?? "")}">`,
         needsServer ? "The app needs a relay: deploy the free Cloudflare Worker from the relay folder of the repository, then enter its address." : `Relay: ${esc(live.server)}. Leave empty to keep it.`)}
@@ -484,11 +585,17 @@ function liveSheet(s, ui, { live, prefs }) {
     <div class="row"><input readonly value="${esc(live.link)}" class="grow live-link" aria-label="Link for viewers">${btn(icon("copy"), "live-copy", {}, "icon", ' aria-label="Copy link"')}${btn(`${icon("share")} Share`, "live-share", {}, "primary")}</div>
     <p class="muted small">Send the link to remote players. No account or app needed: it opens in a browser and follows your screen.</p>
     <h3 class="sec">${icon("users")} Watching (${viewers.length})</h3>
-    ${viewers.length ? viewers.map(p => `<div class="kv"><span>${esc(p.name)}${seatName(p.seat) ? ` <span class="muted">· plays ${esc(seatName(p.seat))}</span>` : ' <span class="muted">· watching</span>'}</span>${btn("Remove", "live-kick", { id: p.id }, "sm ghost")}</div>`).join("") : '<p class="muted">Nobody yet.</p>'}
-    <h3 class="sec">Remote players</h3>
-    <label class="switch"><input type="checkbox" data-change="pref-liveRoll"${chk(prefs.liveRoll !== false)}><span></span>May roll the dice for their own turn</label>
+    ${viewers.length ? viewers.map(p => {
+      const seat = live.grants?.[p.id];
+      const state = seat ? ` <span class="chip st-settled">${icon("check", "xs")} plays ${esc(seatName(seat))}</span>` : seatName(p.seat) ? ` <span class="muted">· asks to play ${esc(seatName(p.seat))}</span>` : ' <span class="muted">· watching</span>';
+      return `<div class="kv"><span>${esc(p.name)}${state}</span>${btn("Remove", "live-kick", { id: p.id }, "sm ghost")}</div>`;
+    }).join("") : '<p class="muted">Nobody yet.</p>'}
+    <h3 class="sec">Players' own devices</h3>
+    ${field("A device asks to play a seat", `<select data-change="pref-liveSeats"><option value="ask"${sel(prefs.liveSeats !== "open", true)}>Ask me first</option><option value="open"${sel(prefs.liveSeats === "open", true)}>Let it into any free seat</option></select>`, "Players who added their name before the game started get their seat straight away. Removing a device takes its seat back.")}
+    ${field("Their moves", `<select data-change="pref-liveMoves"><option value="apply"${sel(prefs.liveMoves !== "ask", true)}>Apply at once (you can undo)</option><option value="ask"${sel(prefs.liveMoves === "ask", true)}>Ask me first</option></select>`, "Either way, this device checks every move: only on that player's own turn, and only with their own money, deeds and shares.")}
+    <label class="switch"><input type="checkbox" data-change="pref-liveRoll"${chk(prefs.liveRoll !== false)}><span></span>May roll the app's dice for their own turn</label>
     <label class="switch"><input type="checkbox" data-change="pref-liveTalk"${chk(prefs.liveTalk !== false)}><span></span>See captions of what the table says (while listening)</label>
-    <p class="muted small">Chat and clerk requests from remote players appear here; anything that changes the ledger still needs your Apply.</p>
+    <p class="muted small">Clerk requests from players' devices come to this device's clerk; anything it proposes still needs your Apply.</p>
     ${btn("End the live table", "live-end", {}, "ghost danger wide")}`;
   return sheetFrame(`${icon("live")} Live table`, body);
 }
@@ -497,6 +604,7 @@ function liveSheet(s, ui, { live, prefs }) {
 
 export function renderSheet(s, ui, ctx) {
   const sh = ui.sheet;
+  ctxUi = ui;
   if (!sh) return "";
   switch (sh.type) {
     case "settings": return settingsSheet(s, ui, ctx);
@@ -511,6 +619,8 @@ export function renderSheet(s, ui, ctx) {
     case "transfer": return transferSheet(s, sh);
     case "move": return moveSheet(s, sh);
     case "auction": return auctionSheet(s, sh);
+    case "sell": return sellSheet(s, sh);
+    case "bid": return bidSheet(s, sh);
     case "divest": return divestSheet(s, sh);
     case "join": return joinSheet(s, sh);
     case "loan": return loanSheet(s, sh);
