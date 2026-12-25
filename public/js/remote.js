@@ -2,7 +2,8 @@
  * Moves players make from their own devices: the live table's "act" messages. A move arrives as a small
  * JSON object from a device the host let into a seat; the host's device checks it here before applying
  * it: that the move is one a player may make, on their own turn when it is a turn move, and only with
- * their own money, deeds and shares. Everything else (bank auctions, edits, rulings) stays with the host.
+ * their own money, deeds and shares. Everything else (closing the bank's auctions, edits, rulings) stays with
+ * the host. The app's AI players (bot.js) play through these same moves, so a bot can do no more than a seat.
  *
  * Pure functions over the engine, so the rules are tested in Node.
  */
@@ -12,7 +13,7 @@ import { CARD_KINDS } from "./clerk.js";
 
 /** Each move a device may send, and whether it needs the sender's turn. */
 export const REMOTE_MOVES = Object.freeze({
-  roll: "turn", buy_landing: "turn", pass: "turn", pay_rent: "turn", pay_tax: "turn", collect_pot: "turn",
+  roll: "turn", buy_landing: "turn", pass: "turn", auction_landing: "turn", pay_rent: "turn", pay_tax: "turn", collect_pot: "turn",
   draw_card: "turn", card: "turn", card_read: "turn", pay_bail: "turn", use_jail_card: "turn", end_turn: "turn",
   buy_shares: "any", sell_shares: "any", take_loan: "any", repay_loan: "any", mortgage: "any", unmortgage: "any",
   build: "any", sell_building: "any", start_auction: "any", bid: "any", close_auction: "any", cancel_auction: "any",
@@ -85,7 +86,7 @@ export function authorize(s, seat, m, { roll = true } = {}) {
       if (!t.canRoll) no(t.rolled ? "You've rolled this turn: end the turn when you're done." : "You can't roll right now.");
       if (l && !l.done) no("Settle this square first, then roll.");
       return;
-    case "buy_landing": case "pass": square("buy"); return;
+    case "buy_landing": case "pass": case "auction_landing": square("buy"); return;
     case "pay_rent":
       square("rent");
       if (m.pass && !E.usablePasses(s, seat, l.propertyId).some(x => x.id === m.pass)) no("That rent-free pass doesn't cover this square.");
@@ -123,9 +124,12 @@ export function authorize(s, seat, m, { roll = true } = {}) {
       }
       return;
     case "bid": if (!m.amount) no("Enter a bid."); openAuction(s, m.auction); return;
-    case "close_auction": case "cancel_auction":
-      if (openAuction(s, m.auction).sellerId !== seat) no("Only the seller can do that.");
+    case "close_auction": case "cancel_auction": {
+      const seller = openAuction(s, m.auction).sellerId;
+      if (seller === E.BANK) no("The host closes the bank's auctions.");
+      if (seller !== seat) no("Only the seller can do that.");
       return;
+    }
     case "sign": case "withdraw": case "vote":
       if (!s.filings.some(f => f.id === m.filing)) no("That deal is gone.");
       return;
@@ -149,6 +153,7 @@ export function applyMove(s, seat, m, rng = Math.random) {
     case "roll": { const [a, b] = m.d1 ? [m.d1, m.d2] : E.rollTwoDice(rng); return E.rollDice(s, a, b); }
     case "buy_landing": return E.buyProperty(s, seat, s.turn.landing.propertyId);
     case "pass": return E.waiveLanding(s, "passed");
+    case "auction_landing": return E.openAuction(s, { sellerId: E.BANK, propertyId: s.turn.landing.propertyId, mode: "public" });
     case "pay_rent": return E.payLandingRent(s, { passId: m.pass || null });
     case "pay_tax": return E.payLandingTax(s);
     case "collect_pot": return E.collectPot(s, seat);
@@ -210,6 +215,7 @@ export function describeMove(s, seat, m) {
     case "roll": return m.d1 ? `${name} rolls ${m.d1} and ${m.d2}` : `${name} rolls the dice`;
     case "buy_landing": { const d = s.turn.landing?.propertyId; return `${name} buys ${deedName(d)} for ${E.money(DEED[d]?.price || 0)}`; }
     case "pass": return `${name} passes on ${deedName(s.turn.landing?.propertyId)}`;
+    case "auction_landing": return `${name} passes on ${deedName(s.turn.landing?.propertyId)} and the bank auctions it`;
     case "pay_rent": return `${name} pays the rent on ${deedName(s.turn.landing?.propertyId)}${m.pass ? " with a rent-free pass" : ""}`;
     case "pay_tax": return `${name} pays the tax`;
     case "collect_pot": return `${name} collects Free Parking`;

@@ -14,6 +14,14 @@ export const SCHEMA_VERSION = 8;
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 8;
 export const PLAYER_COLORS = Object.freeze(["#ef4444", "#3b82f6", "#22c55e", "#eab308", "#a855f7", "#f97316", "#06b6d4", "#f472b6"]);
+/** AI players (R-31): the app plays the seat, through the same moves a player's own device may make. */
+export const BOT_LEVELS = Object.freeze({
+  easy: Object.freeze({ label: "Easy", blurb: "buys what it likes, rarely builds, never deals" }),
+  normal: Object.freeze({ label: "Normal", blurb: "keeps a cash cushion, builds on its colour sets, deals for a missing deed" }),
+  hard: Object.freeze({ label: "Hard", blurb: "values every deed, builds fast, offers deals for sets" })
+});
+export const isBot = p => Boolean(p?.bot && Object.hasOwn(BOT_LEVELS, String(p.bot.level)));
+const botField = level => (level == null || level === "" || level === false ? null : Object.hasOwn(BOT_LEVELS, String(level)) ? { level: String(level) } : fail("Choose an AI level: easy, normal or hard."));
 export const REGULATOR_MODES = Object.freeze({
   classic: { label: "Classic", approve: 0.10, conditional: 0.40, odds: "10% approved · 40% conditional · 50% rejected" },
   relaxed: { label: "Relaxed", approve: 0.30, conditional: 0.50, odds: "30% approved · 50% conditional · 20% rejected" },
@@ -292,7 +300,9 @@ function listStock(ticker, companyId, price) {
 }
 
 export function createGame(names, options = {}) {
-  const clean = names.map(cleanName).filter(Boolean);
+  // options.bots lines up with names: an AI level for a seat the app plays, or nothing for a person.
+  const seats = names.map((name, i) => ({ name: cleanName(name), bot: botField(options.bots?.[i]) })).filter(x => x.name);
+  const clean = seats.map(x => x.name);
   if (clean.length < MIN_PLAYERS || clean.length > MAX_PLAYERS) fail(`Boardroom Chaos needs ${MIN_PLAYERS} to ${MAX_PLAYERS} players.`);
   if (new Set(clean.map(n => n.toLowerCase())).size !== clean.length) fail("Player names must be different.");
   const settings = { ...DEFAULT_SETTINGS };
@@ -304,6 +314,7 @@ export function createGame(names, options = {}) {
 
   const tickers = new Set();
   const players = clean.map((name, index) => makePlayer(`P${index + 1}`, name, PLAYER_COLORS[index], makeTicker(name, index, tickers), settings.startingCash));
+  players.forEach((p, i) => { if (seats[i].bot) p.bot = seats[i].bot; });
   const startPrice = listingPrice(settings.startingCash);
   const bankCash = Math.max(5000, BANK_RULES.totalCash - players.length * settings.startingCash);
   const s = {
@@ -338,15 +349,17 @@ export function createGame(names, options = {}) {
     ledger: []
   };
   s.bank.rateHistory.push(bankQuote(s).rate);
-  log(s, "game_created", `New game for ${clean.join(", ")}. Everyone starts with ${money(settings.startingCash)}; regulator: ${REGULATOR_MODES[settings.regulator].label}.`);
+  const bots = players.filter(isBot);
+  log(s, "game_created", `New game for ${clean.join(", ")}. Everyone starts with ${money(settings.startingCash)}; regulator: ${REGULATOR_MODES[settings.regulator].label}.${bots.length ? ` The app plays ${bots.map(p => p.name).join(" and ")}.` : ""}`);
   validate(s);
   return s;
 }
 
 /** A late arrival joins at the end of the turn order with starting cash from the bank and a fresh listing. */
-export function addPlayer(state, name) {
+export function addPlayer(state, name, { bot = null } = {}) {
   return act(state, s => {
     const clean = cleanName(name);
+    const ai = botField(bot);
     if (!clean) fail("Enter the new player's name.");
     if (s.players.length >= MAX_PLAYERS) fail(`A game has at most ${MAX_PLAYERS} seats, counting players who are out.`);
     if (s.players.some(p => p.name.toLowerCase() === clean.toLowerCase())) fail("Player names must be different.");
@@ -356,10 +369,24 @@ export function addPlayer(state, name) {
     const color = PLAYER_COLORS.find(c => !s.players.some(p => p.color === c)) || PLAYER_COLORS[s.players.length % PLAYER_COLORS.length];
     const ticker = makeTicker(clean, s.players.length, new Set(Object.values(s.stocks).map(st => st.ticker)));
     s.players.push(makePlayer(id, clean, color, ticker, 0));
+    if (ai) s.players.at(-1).bot = ai;
     pay(s, BANK, id, s.settings.startingCash);
     const price = listingPrice(s.settings.startingCash);
     s.stocks[id] = listStock(ticker, id, price);
-    log(s, "player_joined", `${clean} joined the game with ${money(s.settings.startingCash)} from the bank and lists ${ticker} at ${sharePrice(price)}.`, { playerId: id });
+    log(s, "player_joined", `${clean} joined the game${ai ? ` as an AI player (${BOT_LEVELS[ai.level].label.toLowerCase()})` : ""} with ${money(s.settings.startingCash)} from the bank and lists ${ticker} at ${sharePrice(price)}.`, { playerId: id, bot: ai?.level || null });
+  });
+}
+
+/** Hand a seat to the AI (a level) or give it back to a person (null): someone leaves the table, or comes back (R-31). */
+export function setBot(state, playerId, level) {
+  return act(state, s => {
+    const p = getPlayer(s, playerId);
+    if (!isActive(p)) fail(`${p.name} is out of the game.`);
+    const ai = botField(level);
+    if ((p.bot?.level || null) === (ai?.level || null)) return;
+    const was = isBot(p);
+    if (ai) p.bot = ai; else delete p.bot;
+    log(s, "bot", ai ? `${was ? `The AI now plays ${p.name} at ${BOT_LEVELS[ai.level].label.toLowerCase()}` : `The app's AI takes over ${p.name} (${BOT_LEVELS[ai.level].label.toLowerCase()})`}.` : `${p.name} is played by a person again.`, { playerId, level: ai?.level || null });
   });
 }
 
@@ -514,6 +541,7 @@ function buyFromBank(s, playerId, id, price) {
   const buyer = getPlayer(s, playerId);
   if (!isActive(buyer)) fail("Only an active company can buy property.");
   if (ownersOf(p).length) fail(`${p.name} is already owned.`);
+  if (auctionFor(s, p.id)) fail(`${p.name} is up for auction: the best bid buys it when the auction closes.`);
   const amount = whole(price ?? p.price);
   if (amount <= 0) fail("The price must be positive.");
   pay(s, playerId, BANK, amount);
@@ -539,8 +567,9 @@ export function recordAuction(state, id, winnerId, price) {
 
 /* ------------------------------------------------------------------ property auctions ------------------------------------------------------------------ */
 
-/** What the bank keeps from the seller when a property sells at auction (R-29). */
+/** What the bank keeps from the seller when a property sells at auction (R-29). The bank's own auctions pay no fee. */
 export const AUCTION_FEES = Object.freeze({ public: 0.05, silent: 0.2 });
+export const auctionFee = a => (a?.sellerId === BANK ? 0 : AUCTION_FEES[a?.mode] || 0);
 export const AUCTION_NAMES = Object.freeze({ public: "public auction", silent: "silent auction" });
 const AUCTION_STATUSES = new Set(["open", "sold", "unsold", "cancelled", "void"]);
 
@@ -579,6 +608,7 @@ function voidAuctions(s, test, note) {
  * bank keeps 20%. Every other active player may bid; the reserve is the lowest price the seller accepts.
  */
 export function openAuction(state, { sellerId, propertyId, mode = "public", reserve = 0 }) {
+  if (sellerId === BANK) return openBankAuction(state, { propertyId, mode, reserve });
   return act(state, s => {
     const seller = getPlayer(s, sellerId);
     if (!isActive(seller)) fail(`${seller.name} is not in the game.`);
@@ -601,6 +631,29 @@ export function openAuction(state, { sellerId, propertyId, mode = "public", rese
 }
 
 const others = (s, id) => activePlayers(s).filter(p => p.id !== id);
+
+/**
+ * The bank auctions a deed nobody owns (R-31): a player who lands on it passes, and everyone, the lander
+ * and the app's AI players included, may bid. The winner pays the bank; there is no fee. Opened from the
+ * landing, it settles the landing, and while it runs the deed can't be bought over the counter.
+ */
+function openBankAuction(state, { propertyId, mode = "public", reserve = 0 }) {
+  return act(state, s => {
+    if (!Object.hasOwn(AUCTION_FEES, String(mode))) fail("Choose a public or a silent auction.");
+    const p = prop(s, propertyId);
+    if (ownersOf(p).length) fail(`${p.name} is owned: only its owner can put it up for auction.`);
+    if (auctionFor(s, p.id)) fail(`${p.name} is already up for auction.`);
+    const floor = whole(reserve);
+    if (floor < 0 || floor > 100_000) fail("Enter a reserve of $0 or more.");
+    if (!activePlayers(s).length) fail("Nobody is left to bid.");
+    const auction = { id: nextId(s, "auc"), propertyId: p.id, sellerId: BANK, pct: 100, mode, reserve: floor, round: s.round, bids: [], seq: 0, status: "open" };
+    s.auctions = [auction, ...(s.auctions || []).filter(a => a.status === "open"), ...(s.auctions || []).filter(a => a.status !== "open").slice(0, 20)];
+    const landing = s.turn.landing;
+    const lander = landing?.kind === "buy" && !landing.done && landing.propertyId === p.id ? currentPlayer(s) : null;
+    if (lander) resolveLanding(s, "up for auction", ["buy"]);
+    log(s, "auction_open", `${lander ? `${lander.name} passed on ${p.name}: the bank` : "The bank"} puts it up for a ${AUCTION_NAMES[mode]} (list price ${money(p.price)}${floor ? `, reserve ${money(floor)}` : ""}). Everyone may bid${mode === "silent" ? " once, in secret" : ""}; the best bid buys it from the bank.`, { auctionId: auction.id, propertyId: p.id });
+  });
+}
 
 /** Bid at an open auction: at a public one, more than the current high bid; at a silent one, a sealed bid that replaces your last. */
 export function placeBid(state, auctionId, bidderId, amount) {
@@ -635,6 +688,7 @@ export function placeBid(state, auctionId, bidderId, amount) {
 export function closeAuction(state, auctionId) {
   return act(state, s => {
     const auction = findAuction(s, auctionId);
+    if (auction.sellerId === BANK) { closeBankAuction(s, auction); return; }
     const p = prop(s, auction.propertyId);
     const seller = getPlayer(s, auction.sellerId);
     const pct = Math.min(auction.pct, ownedPct(p, auction.sellerId));
@@ -675,6 +729,36 @@ export function closeAuction(state, auctionId) {
   });
 }
 
+/** Close a bank auction: the best bid that can still be paid buys the deed from the bank; unsold, it stays the bank's. */
+function closeBankAuction(s, auction) {
+  const p = prop(s, auction.propertyId);
+  auction.closedRound = s.round;
+  if (ownersOf(p).length) {
+    auction.status = "void"; auction.note = `${p.name} is no longer the bank's`;
+    log(s, "auction_closed", `The auction for ${p.name} is off: ${auction.note}.`, { auctionId: auction.id });
+    return;
+  }
+  const ranked = rankedBids(auction);
+  const passed = [];
+  const win = ranked.find(b => {
+    const bidder = s.players.find(x => x.id === b.playerId);
+    const ok = Boolean(bidder) && isActive(bidder) && bidder.cash >= b.amount;
+    if (!ok) passed.push(b);
+    return ok;
+  });
+  const sealed = auction.mode === "silent" && ranked.length ? ` Sealed bids: ${ranked.map(b => `${nameOf(s, b.playerId)} ${money(b.amount)}`).join(", ")}.` : "";
+  const passedText = passed.length ? ` ${passed.map(b => nameOf(s, b.playerId)).join(" and ")} couldn't pay and ${passed.length === 1 ? "was" : "were"} passed over.` : "";
+  if (!win) {
+    auction.status = "unsold";
+    log(s, "auction_closed", `${p.name} didn't sell (${ranked.length ? "no bid could be paid" : "no bids"}): it stays with the bank.${passedText}${sealed}`, { auctionId: auction.id });
+    return;
+  }
+  pay(s, win.playerId, BANK, win.amount);
+  setOwners(s, p.id, [{ id: win.playerId, pct: 100 }]);
+  Object.assign(auction, { status: "sold", winnerId: win.playerId, price: win.amount, fee: 0 });
+  log(s, "auction_closed", `${nameOf(s, win.playerId)} won ${p.name} for ${money(win.amount)} at the bank's ${AUCTION_NAMES[auction.mode]} (list price ${money(p.price)}).${passedText}${sealed}`, { auctionId: auction.id, winnerId: win.playerId, price: win.amount, fee: 0 });
+}
+
 /** The seller can call an auction off until the first bid; after that it runs to the close (the reserve protects them). */
 export function cancelAuction(state, auctionId, byId = null) {
   return act(state, s => {
@@ -683,7 +767,7 @@ export function cancelAuction(state, auctionId, byId = null) {
     // A seller can't fish for prices: once someone bids, the auction runs to its close (every bid met the reserve).
     if (auction.bids.length) fail(`Bids are in on ${deed(auction.propertyId).name}, so the auction can't be called off: close it and the best bid wins.`);
     auction.status = "cancelled"; auction.closedRound = s.round;
-    log(s, "auction_closed", `${nameOf(s, auction.sellerId)} called off the auction for ${deed(auction.propertyId).name}.`, { auctionId });
+    log(s, "auction_closed", `${auction.sellerId === BANK ? "The bank" : nameOf(s, auction.sellerId)} called off the auction for ${deed(auction.propertyId).name}.`, { auctionId });
   });
 }
 
@@ -762,7 +846,7 @@ function landOn(s, p, index) {
   if (square.kind === "gotojail") { sendToJail(s, p, "landed on Go to Jail"); return; }
   if (OWNABLE_KINDS.has(square.kind)) {
     const live = prop(s, square.id);
-    if (!ownersOf(live).length) Object.assign(landing, { kind: "buy", propertyId: square.id, done: false });
+    if (!ownersOf(live).length) Object.assign(landing, auctionFor(s, square.id) ? { kind: "auction", propertyId: square.id } : { kind: "buy", propertyId: square.id, done: false });
     else if (soleOwner(live, p.id)) Object.assign(landing, { kind: "own", propertyId: square.id });
     else if (live.mortgaged) Object.assign(landing, { kind: "mortgaged", propertyId: square.id });
     else Object.assign(landing, { kind: "rent", propertyId: square.id, done: false });
@@ -2428,6 +2512,7 @@ export function validate(s) {
     if (!int(p.position, 0, BOARD_SIZE - 1)) invalid(`Invalid position for ${p.name}.`);
     if (!OUT_STATES.has(p.out ?? null)) invalid(`Invalid status for ${p.name}.`);
     if (!Object.hasOwn(s.stocks, p.id)) invalid(`${p.name} has no stock listing.`);
+    if (p.bot != null && !(typeof p.bot === "object" && Object.keys(p.bot).length === 1 && isBot(p))) invalid(`Invalid AI setting for ${p.name}.`);
   }
   if (!int(s.pot, 0)) invalid("Invalid Free Parking pot.");
   if (!int(s.bank?.cash, 0) || !int(s.bank.emergency, 0)) invalid("Invalid bank balance.");
@@ -2462,7 +2547,7 @@ export function validate(s) {
   if (s.turn?.lastCard != null && !CARD_BY_ID[s.turn.lastCard.id]) invalid("Invalid card.");
   if (!Array.isArray(s.auctions) || s.auctions.length > 40) invalid("Invalid auctions.");
   for (const a of s.auctions) {
-    if (typeof a?.id !== "string" || !DEEDS.some(d => d.id === a.propertyId) || !ids.has(a.sellerId) || !Object.hasOwn(AUCTION_FEES, String(a.mode)) || !AUCTION_STATUSES.has(a.status)
+    if (typeof a?.id !== "string" || !DEEDS.some(d => d.id === a.propertyId) || !(ids.has(a.sellerId) || a.sellerId === BANK) || !Object.hasOwn(AUCTION_FEES, String(a.mode)) || !AUCTION_STATUSES.has(a.status)
       || !int(a.reserve, 0, 100_000) || !(a.pct > 0 && a.pct <= 100) || !int(a.seq, 0) || !Array.isArray(a.bids)
       || !a.bids.every(b => ids.has(b?.playerId) && b.playerId !== a.sellerId && int(b.amount, 1, 1_000_000) && int(b.seq, 1, a.seq))) invalid("Invalid auction.");
   }

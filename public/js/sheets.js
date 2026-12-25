@@ -5,6 +5,7 @@ import { CLERK_MODELS, MONITOR_MODELS, aiSettings, aiReady, sessionSpend, listen
 import { LANGUAGES } from "./language.js";
 import { describeAction } from "./clerk.js";
 import { heardCards, auctionCard } from "./views.js";
+import * as B from "./bot.js";
 import {
   esc, usd, usd2, sel, chk, plural, pct, icon, btn, dot, who, groupColor, ownersLine, buildingsBadge, sparkline, changeChip,
   assetText, field, partyOptions, empty, safeColor
@@ -22,6 +23,18 @@ export function sheetFrame(title, body, { tall = false, cls = "" } = {}) {
 }
 
 /* ------------------------------------------------------------------ player ------------------------------------------------------------------ */
+
+/** Who plays the seat: a person, or the app's AI at a level (R-31). */
+function seatControl(p) {
+  if (E.isBot(p)) {
+    return `<div class="todo bot-seat"><div>${icon("bot", "xs")} The app's AI plays ${esc(p.name)}
+        <select name="player-bot-level" aria-label="How the AI plays">${Object.entries(E.BOT_LEVELS).map(([id, l]) => `<option value="${id}"${sel(id, p.bot.level)}>${esc(l.label)}</option>`).join("")}</select>
+        <small class="muted">${esc(E.BOT_LEVELS[p.bot.level].blurb)}</small></div>
+      ${btn(`${icon("user", "xs")} Take over`, "bot-seat", { id: p.id, level: "" }, "sm")}</div>`;
+  }
+  return `<div class="todo"><div>${icon("user", "xs")} Played by a person<small class="muted">Leaving early, or short a player? The app's AI can play this seat from here.</small></div>
+    <div class="row">${Object.entries(E.BOT_LEVELS).map(([id, l]) => btn(`${id === "normal" ? `${icon("bot", "xs")} ` : ""}${esc(l.label)}`, "bot-seat", { id: p.id, level: id }, `sm${id === "normal" ? "" : " ghost"}`, ` title="Hand ${esc(p.name)} to the AI: ${esc(l.blurb)}"`)).join("")}</div></div>`;
+}
 
 function playerSheet(s, sh) {
   const p = E.getPlayer(s, sh.id);
@@ -45,6 +58,7 @@ function playerSheet(s, sh) {
       <div class="muted small">deeds ${usd(b.property)} · shares ${usd(b.stocks)}${b.debts ? ` · debts −${usd(b.debts)}` : ""} · on ${esc(SQUARES[p.position].name)}</div>
     </div>
     ${flags.length ? `<div class="chips">${flags.map(f => `<span class="chip">${f}</span>`).join("")}</div>` : ""}
+    ${p.out ? "" : seatControl(p)}
     ${dues.map(d => `<div class="todo warn"><div>Owes ${usd(d.amount)} · ${esc(d.label)}</div>${btn("Pay", "pay-due", { id: d.id }, "sm primary")}</div>`).join("")}
     ${loans.map(l => `<div class="todo${l.status === "delinquent" ? " warn" : ""}"><div>Bank loan ${usd(l.balance)} due round ${l.dueRound}</div>${btn("Repay", "repay-loan", { id: l.id }, "sm")}</div>`).join("")}
     ${p.out ? "" : `<div class="grid2">
@@ -67,7 +81,7 @@ function playerSheet(s, sh) {
     <h3 class="sec">Shares</h3>
     ${shares.length ? shares.map(({ id, st, n }) => `<div class="kv"><span>${dot(s, id)}${esc(st.ticker)} <span class="muted">${n} sh · ${pct(Math.round(n / st.outstanding * 1000) / 10)}</span></span><b>${usd(n * st.price)}</b></div>`).join("") : '<p class="muted">No shares.</p>'}
     ${p.out ? "" : `<div class="danger-zone">${btn("Declare bankruptcy…", "open-sheet", { sheet: "bankrupt", id: p.id }, "ghost danger wide")}</div>`}`;
-  return sheetFrame(`${dot(s, p.id, "lg")} ${esc(p.name)} <span class="muted">${esc(p.ticker)}</span>`, body, { tall: true });
+  return sheetFrame(`${dot(s, p.id, "lg")} ${E.isBot(p) ? `${icon("bot")} ` : ""}${esc(p.name)} <span class="muted">${esc(p.ticker)}</span>`, body, { tall: true });
 }
 
 /* ------------------------------------------------------------------ property ------------------------------------------------------------------ */
@@ -145,11 +159,23 @@ function moveSheet(s, sh) {
 
 function auctionSheet(s, sh) {
   const d = E.prop(s, sh.id), dr = sh.draft;
-  const body = `
-    <p>Everyone may bid on <b>${esc(d.name)}</b> (list price ${usd(d.price)}), starting at $1. Record the winner here.</p>
+  const open = E.auctionFor(s, d.id);
+  const bots = s.players.some(p => E.isActive(p) && E.isBot(p));
+  const inApp = open ? "" : `
+    <div class="card inset">
+      <b>${icon("gavel", "xs")} Run it in the app</b>
+      <p class="muted small">The bank auctions <b>${esc(d.name)}</b> (list price ${usd(d.price)}) on everyone's screen: each bid must beat the last, ${bots ? "the AI players bid too, " : ""}players bid from their own devices or here, and the best bid buys it from the bank when the auction closes. No fee.</p>
+      ${btn(`${icon("gavel")} Start the bank's auction`, "bank-auction", { id: d.id }, "primary wide")}
+    </div>`;
+  if (open) {
+    return sheetFrame("Auction", `<p>The bank's auction for <b>${esc(d.name)}</b> is open${open.bids.length ? `: the best bid so far is ${usd(Math.max(...open.bids.map(b => b.amount)))}` : ""}. Bid on its card${open.bids.length ? "; the best bid buys it when the auction closes." : ", or call it off to bid out loud and record the result here."}</p>
+      <div class="row">${btn("Go to the auction", "goto", { tab: "play", focus: open.id }, "primary grow")}${open.bids.length ? "" : btn("Call it off", "cancel-auction", { id: open.id }, "ghost")}</div>`);
+  }
+  const body = `${inApp}
+    <p>Or bid out loud at the table, starting at $1, and record the winner here.</p>
     ${field("Winner", `<select name="winner">${partyOptions(s, dr.winner || E.activePlayers(s)[0].id, { bank: false })}</select>`)}
     ${field("Winning bid", `<input name="price" inputmode="numeric" value="${esc(num(dr.price))}" placeholder="0">`)}
-    ${btn("Record auction", "auction", { id: d.id }, "primary xl wide")}`;
+    ${btn("Record auction", "auction", { id: d.id }, "xl wide")}`;
   return sheetFrame("Auction", body);
 }
 
@@ -232,11 +258,17 @@ function joinSheet(s, sh) {
   if (s.ended) return sheetFrame("Add a player", empty("The game is over."));
   if (seats <= 0) return sheetFrame("Add a player", empty(`The table is full: a game has at most ${E.MAX_PLAYERS} seats, counting players who are out.`));
   const last = E.activePlayers(s).at(-1);
+  const level = Object.hasOwn(E.BOT_LEVELS, String(dr["new-bot"])) ? dr["new-bot"] : "";
+  const choice = (id, title, text) => `<button type="button" class="radio-card${level === id ? " on" : ""}" data-act="set-draft" data-name="new-bot" data-value="${id}" aria-pressed="${level === id}"><b>${title}</b><span>${text}</span></button>`;
   const body = `
     <p>A late arrival joins at the end of the turn order${last ? `, after ${esc(last.name)}` : ""}. They start on GO with ${usd(s.settings.startingCash)} from the bank and list a company of their own.</p>
-    ${field("Name", `<input name="new-name" value="${esc(dr["new-name"] || "")}" placeholder="Player ${s.players.length + 1}" maxlength="20" autocomplete="off" enterkeyhint="done" autofocus>`)}
+    <div class="radio-cards">
+      ${choice("", `${icon("user", "xs")} A person`, "plays here or from their own device")}
+      ${Object.entries(E.BOT_LEVELS).map(([id, l]) => choice(id, `${icon("bot", "xs")} AI · ${esc(l.label)}`, esc(l.blurb))).join("")}
+    </div>
+    ${field("Name", `<input name="new-name" value="${esc(dr["new-name"] || "")}" placeholder="${esc(level ? B.botName(s.players.length, s.players.map(p => p.name)) : `Player ${s.players.length + 1}`)}" maxlength="20" autocomplete="off" enterkeyhint="done"${level ? "" : " autofocus"}>`)}
     <p class="muted small">${plural(seats, "seat")} left. Undo removes them again if it was a mistake.</p>
-    ${btn(`${icon("plus")} Add to the game`, "add-player", {}, "primary xl wide")}`;
+    ${btn(`${icon(level ? "bot" : "plus")} Add ${level ? "the AI player" : "to the game"}`, "add-player", {}, "primary xl wide")}`;
   return sheetFrame("Add a player", body);
 }
 
@@ -525,6 +557,12 @@ function settingsSheet(s, ui, { prefs, version, live, canSpeak }) {
       ${field("Read the clerk's answers aloud", `<select data-change="pref-speakClerk">${[["voice", "When asked by voice"], ["always", "Always"], ["off", "Never"]].map(([v, l]) => `<option value="${v}"${sel(v, prefs.speakClerk || "voice")}>${l}</option>`).join("")}</select>`)}
       <label class="switch"><input type="checkbox" data-change="pref-announce"${chk(prefs.announce)}${canSpeak ? "" : " disabled"}><span></span>Announce rolls, purchases and rent aloud</label>
       ${canSpeak ? "" : '<p class="muted small">This device has no text-to-speech voice.</p>'}
+    </section>
+    <section class="card flat">
+      <h3>${icon("bot")} AI players</h3>
+      <p class="muted small">Seats the app plays: pick them at setup, add one from the player strip, or hand a seat to the AI from its player card. They play on this device, by the same rules as everyone.</p>
+      ${field("Pace", `<select data-change="pref-botSpeed">${Object.entries(B.SPEEDS).map(([id, sp]) => `<option value="${id}"${sel(id, prefs.botSpeed || "normal")}>${esc(sp.label)}</option>`).join("")}</select>`, "How long the table gets to follow each AI move. Fast suits a table of AI players you are watching.")}
+      ${field("What they say", `<select data-change="pref-botTalk">${[["quips", "Short lines at big moments"], ["ai", "Fresh lines from the AI (uses the key)"], ["off", "Nothing"]].map(([v, l]) => `<option value="${v}"${sel(v, prefs.botTalk || "quips")}${v === "ai" && !aiReady() ? " disabled" : ""}>${l}</option>`).join("")}</select>`, "They speak in the table language, read aloud when announcing is on, and show on everyone's screen. Fresh lines use the cheap monitor model: a fraction of a cent a game.")}
     </section>
     <section class="card flat">
       <h3>${icon("live")} Live table</h3>

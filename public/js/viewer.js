@@ -245,7 +245,7 @@ function cleanEvent(e) {
   const at = Number.isFinite(Number(e.at)) ? Number(e.at) : Date.now();
   if (e.kind === "say") {
     const text = cleanLine(e.text, 400);
-    return text ? { kind: "say", at, name: cleanLine(e.name, 24) || "Someone", text, heard: Boolean(e.heard) } : null;
+    return text ? { kind: "say", at, name: cleanLine(e.name, 24) || "Someone", text, heard: Boolean(e.heard), bot: Boolean(e.bot) } : null;
   }
   if (e.kind === "clerk") {
     return {
@@ -534,6 +534,7 @@ const actions = {
   "pay-bail": () => sendMove({ type: "pay_bail" }),
   "use-jail-card": () => sendMove({ type: "use_jail_card" }),
   "buy-landing": () => sendMove({ type: "buy_landing" }),
+  "auction-landing": () => sendMove({ type: "auction_landing" }),
   waive: d => sendMove({ type: d.reason === "card read" ? "card_read" : "pass" }),
   "pay-rent": d => sendMove({ type: "pay_rent", ...(d.pass ? { pass: d.pass } : {}) }),
   "pay-tax": () => sendMove({ type: "pay_tax" }),
@@ -586,7 +587,9 @@ const actions = {
   },
   "bid-step": d => { v.local.bids[d.id] = { ...v.local.bids[d.id], amount: d.amount }; render(); },
   bid: d => {
-    const amount = num(document.querySelector(`[name="bid-amount-${CSS.escape(d.id)}"]`)?.value ?? v.local.bids[d.id]?.amount);
+    // The bank's auction shows in the turn panel and under Deals: the draft follows whichever box was typed in.
+    const typed = [...document.querySelectorAll(`[name="bid-amount-${CSS.escape(d.id)}"]`)].map(el => el.value).find(x => x);
+    const amount = num(v.local.bids[d.id]?.amount || typed);
     if (!amount) { showToast("Enter a bid first."); return; }
     if (sendMove({ type: "bid", auction: d.id, amount })) { v.local.bids[d.id] = {}; render(); }
   },
@@ -778,10 +781,11 @@ function renderTurn() {
   paint("vw-turn", `${g.ended ? "" : breakingView(g)}<div class="card vw-turn${playing ? " mine" : ""}" style="--c:${safeColor(p.color)}">
     <div class="vw-turn-head">
       ${g.ended ? icon("trophy") : `<i class="tok" style="--c:${safeColor(p.color)};--ink:${inkOn(p.color)}">${esc(labels[p.id])}</i>`}
-      <div class="grow"><b>${g.ended ? `${esc(E.nameOf(g, g.ended.winnerId))} wins` : mine ? "Your turn" : `${esc(p.name)}'s turn`}</b><small>Round ${g.round}</small></div>
+      <div class="grow"><b>${g.ended ? `${esc(E.nameOf(g, g.ended.winnerId))} wins` : mine ? "Your turn" : `${E.isBot(p) ? `${icon("bot", "xs")} ` : ""}${esc(p.name)}'s turn`}</b><small>Round ${g.round}${E.isBot(p) && !g.ended ? " · played by the app's AI" : ""}</small></div>
       ${t.dice && !playing ? `<div class="vw-dice">${die(t.dice[0], "sm")}${die(t.dice[1], "sm")}</div>` : ""}
     </div>
     ${body}
+    ${g.ended ? "" : E.openAuctions(g).filter(a => a.sellerId === E.BANK).map(a => auctionCard(g, a, v.local, v.grant?.seat ? { me: v.grant.seat } : { watch: true })).join("")}
     ${movesLine()}
     <div class="vw-chips">
       ${looking ? `<span class="chip">${icon("info", "xs")} Host is looking ${looking}</span>` : ""}
@@ -801,7 +805,7 @@ function renderPlayers() {
     const current = !g.ended && g.turn.playerId === p.id;
     return `<button type="button" class="vw-player${current ? " current" : ""}${p.out ? " out" : ""}" data-act="player" data-id="${esc(p.id)}" style="--c:${safeColor(p.color)}">
       <i class="tok" style="--c:${safeColor(p.color)};--ink:${inkOn(p.color)}">${esc(labels[p.id])}</i>
-      <span class="grow"><b>${esc(p.name)}${v.seat === p.id ? ' <small class="you">you</small>' : ""}${p.inJail ? ` ${icon("jail", "xs")}` : ""}</b><small>${p.out ? (p.out === "merged" ? "merged" : "bankrupt") : `${esc(SQUARES[p.position].name)}`}</small></span>
+      <span class="grow"><b>${E.isBot(p) ? `${icon("bot", "xs")} ` : ""}${esc(p.name)}${v.seat === p.id ? ' <small class="you">you</small>' : ""}${p.inJail ? ` ${icon("jail", "xs")}` : ""}</b><small>${p.out ? (p.out === "merged" ? "merged" : "bankrupt") : `${esc(SQUARES[p.position].name)}`}</small></span>
       <span class="vw-money"><b>${p.out ? "—" : usd(p.cash)}</b><small>worth ${usd(r.total)}</small></span>
     </button>`;
   }).join("")}</div>`);
@@ -816,7 +820,7 @@ function feedItems() {
 function feedItem(e) {
   switch (e.kind) {
     case "ledger": return `<li class="f-ledger t-${esc(e.type)}">${esc(e.text)}</li>`;
-    case "say": return `<li class="f-say">${e.heard ? icon("wave", "xs") : icon("live", "xs")}<b>${esc(e.name)}</b> ${esc(e.text)}</li>`;
+    case "say": return `<li class="f-say${e.bot ? " f-bot" : ""}">${e.bot ? icon("bot", "xs") : e.heard ? icon("wave", "xs") : icon("live", "xs")}<b>${esc(e.name)}</b> ${esc(e.bot ? `“${e.text}”` : e.text)}</li>`;
     case "heard": return `<li class="f-heard">${icon("wave", "xs")} <span>Heard: ${esc(e.text)}</span><small class="muted"> · waiting for the host</small></li>`;
     case "notice": return `<li class="f-notice">${icon("info", "xs")} ${esc(e.text)}</li>`;
     case "clerk": return `<li class="f-clerk">
@@ -1064,7 +1068,7 @@ function playerSheet(g, id) {
       <div class="muted small">deeds ${usd(b.property)} · shares ${usd(b.stocks)}${b.debts ? ` · debts −${usd(b.debts)}` : ""} · on ${esc(SQUARES[p.position].name)}${p.inJail ? " (in Jail)" : ""}</div></div>
     <h3 class="sec">Deeds (${deeds.length})</h3>
     ${deeds.map(d => `<button type="button" class="deed-row" data-act="deed" data-id="${esc(d.id)}" style="--g:${groupColor(d.group)}"><span class="band"></span><span class="grow"><b>${esc(d.name)}</b><small>${d.mortgaged ? "mortgaged" : ""}</small></span>${buildingsBadge(d.buildings)}</button>`).join("") || '<p class="muted">No property yet.</p>'}
-    ${v.seat !== p.id && !p.out && !g.ended ? btn(`This is me: play as ${esc(p.name)}`, "seat", { id: p.id }, "wide") : ""}`);
+    ${E.isBot(p) ? `<p class="muted small">${icon("bot", "xs")} The app's AI plays ${esc(p.name)} (${esc(E.BOT_LEVELS[p.bot.level].label.toLowerCase())}).</p>` : v.seat !== p.id && !p.out && !g.ended ? btn(`This is me: play as ${esc(p.name)}`, "seat", { id: p.id }, "wide") : ""}`);
 }
 
 function seatPicker(g) {
@@ -1076,7 +1080,8 @@ function seatPicker(g) {
     ${field("Your name", `<input name="viewer-name" maxlength="24" value="${esc(v.sheet?.draft?.["viewer-name"] ?? v.name)}" placeholder="Guest" autocomplete="nickname">`)}
     <div class="vw-seats">${players.map(p => {
       const taken = v.peers.find(x => x.role === "viewer" && x.seat === p.id && x.id !== v.me);
-      return `<button type="button" class="vw-seat${v.seat === p.id ? " on" : ""}" data-act="seat" data-id="${esc(p.id)}" style="--c:${safeColor(p.color)}"><i class="tok" style="--c:${safeColor(p.color)};--ink:${inkOn(p.color)}">${esc(labels[p.id])}</i><span>${esc(p.name)}${taken ? `<small class="muted">${esc(taken.name)} is here</small>` : ""}</span></button>`;
+      const bot = E.isBot(p);
+      return `<button type="button" class="vw-seat${v.seat === p.id ? " on" : ""}${bot ? " bot" : ""}" data-act="seat" data-id="${esc(p.id)}" style="--c:${safeColor(p.color)}"${bot ? " disabled" : ""}><i class="tok" style="--c:${safeColor(p.color)};--ink:${inkOn(p.color)}">${esc(labels[p.id])}</i><span>${esc(p.name)}${bot ? `<small class="muted">${icon("bot", "xs")} played by the app's AI</small>` : taken ? `<small class="muted">${esc(taken.name)} is here</small>` : ""}</span></button>`;
     }).join("")}</div>
     ${devices() ? status : ""}
     ${btn("Just watching", "seat", { id: "" }, `wide${v.chose && !v.seat ? " on" : ""}`)}`;

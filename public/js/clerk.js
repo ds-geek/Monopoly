@@ -339,7 +339,7 @@ export function clerkContext(s) {
   return {
     round: s.round,
     turn: { player: s.turn.playerId, dice: s.turn.dice, canRoll: s.turn.canRoll, landing: s.turn.landing },
-    players: s.players.map(p => ({ id: p.id, name: p.name, ticker: p.ticker, cash: p.cash, square: p.position, inJail: p.inJail || undefined, jailCards: p.jailCards || undefined, out: p.out || undefined })),
+    players: s.players.map(p => ({ id: p.id, name: p.name, ticker: p.ticker, cash: p.cash, square: p.position, inJail: p.inJail || undefined, jailCards: p.jailCards || undefined, out: p.out || undefined, ai: p.bot?.level || undefined })),
     owned,
     unowned: Object.entries(s.props).filter(([, p]) => !p.owners.length).map(([id]) => id),
     squares: SQUARES.map(sq => `${sq.index}:${sq.id}`).join(" "),

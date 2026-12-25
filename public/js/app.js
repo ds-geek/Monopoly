@@ -8,6 +8,8 @@ import * as C from "./clerk.js";
 import * as AI from "./ai.js";
 import * as R from "./remote.js";
 import * as L from "./language.js";
+import * as B from "./bot.js";
+import * as Q from "./quips.js";
 import { loadGame, loadNativeBackup, loadUndo, saveGame, loadPrefs, savePrefs, UNDO_LIMIT } from "./store.js";
 import { haptic, sound, keepAwake, initNative, isNative, shareFile, shareLink, copyText, configureFeedback } from "./native.js";
 import { listen, canListen, speak, canSpeak, stopSpeaking, onSpeaking } from "./speech.js";
@@ -19,7 +21,7 @@ import { setupView, playView, dealsView, marketView, boardView, logView, endView
 import { renderSheet, loanPreview, sharePreview, sellPreview } from "./sheets.js";
 import { icon, esc } from "./ui.js";
 
-export const VERSION = "2.4.0";
+export const VERSION = "2.5.0";
 
 let game = loadGame();
 let undo = game ? loadUndo() : [];
@@ -31,7 +33,9 @@ configureFeedback(prefs);
 const freshSetup = () => {
   const last = Array.isArray(prefs.lastNames) ? prefs.lastNames.map(x => String(x ?? "").slice(0, 20)) : [];
   const names = last.length >= E.MIN_PLAYERS && last.length <= E.MAX_PLAYERS ? last : ["", "", "", ""];
-  return { names, startingCash: 1500, regulator: "classic", freeParking: true, potShare: 0.5, jackpotTax: true, breakingNews: true, joined: [] };
+  const lastBots = Array.isArray(prefs.lastBots) ? prefs.lastBots : [];
+  const bots = names.map((_, i) => (Object.hasOwn(E.BOT_LEVELS, String(lastBots[i])) ? lastBots[i] : ""));
+  return { names, bots, startingCash: 1500, regulator: "classic", freeParking: true, potShare: 0.5, jackpotTax: true, breakingNews: true, joined: [] };
 };
 
 const ui = {
@@ -122,7 +126,9 @@ function doUndo() {
   afterCommit();
   ui.sheet = null;
   sound("tap"); haptic("medium");
-  toast(`Undid: ${step.label}`);
+  // The AI would only play the undone move again: it waits until the host is ready.
+  if (B.botsOf(game).length && !bots.paused) { bots.paused = true; bots.why = "after an undo"; }
+  toast(`Undid: ${step.label}${bots.paused && B.botsOf(game).length ? ". The AI players wait until you tap Resume." : ""}`, bots.paused && B.botsOf(game).length ? { action: { label: "Resume", act: "bots-resume" } } : {});
   render();
 }
 
@@ -301,8 +307,11 @@ const sayPhrase = key => say(L.phrase(prefs.language, key));
 
 /** Read out what just happened (Settings → Announce table events). */
 function announce(before, after) {
+  const line = bots.pendingLine;
+  bots.pendingLine = null;
   if (!prefs.announce || !canSpeak()) return;
   const lines = narration(before, after);
+  if (line) lines.push(`${line.name} says: ${line.text}`);
   if (lines.length) say(lines.join(" "));
 }
 
@@ -614,7 +623,19 @@ function seatTokens() {
 /** The seat a connected device may play: let in by the host, its token still valid, the player still in. */
 function seatOf(peerId) {
   const seat = live.grants.get(peerId);
-  return seat && game && seatTokens()[seat] && E.isActive(game.players.find(p => p.id === seat)) ? seat : null;
+  const p = seat && game ? game.players.find(x => x.id === seat) : null;
+  return p && seatTokens()[seat] && E.isActive(p) && !E.isBot(p) ? seat : null;
+}
+
+/** A seat handed to the AI: any device playing it is let go, and its token no longer works. */
+function releaseSeat(seat) {
+  for (const [peer, s] of [...live.grants]) {
+    if (s !== seat) continue;
+    live.grants.delete(peer);
+    direct(peer, { t: "denied", seat, text: "The host handed this seat to the app's AI. Pick another seat, or ask the host for it back." });
+  }
+  const tokens = seatTokens();
+  if (tokens[seat]) { delete tokens[seat]; savePrefs(prefs); }
 }
 const direct = (peerId, body) => { if (typeof peerId === "string") live.conn?.send({ t: "direct", to: peerId, body }); };
 
@@ -628,6 +649,12 @@ function forgetGone() {
 }
 
 function grantSeat(peerId, seat) {
+  const p = game?.players.find(x => x.id === seat);
+  if (p && E.isBot(p)) {
+    ui.remote.claims = ui.remote.claims.filter(c => c.id !== peerId);
+    direct(peerId, { t: "denied", seat, text: `The app's AI plays ${p.name}. Ask the host to hand the seat to you.` });
+    return;
+  }
   const tokens = seatTokens();
   if (!tokens[seat]) { tokens[seat] = newHostKey(); savePrefs(prefs); }
   live.grants.set(peerId, seat);
@@ -648,6 +675,7 @@ function remoteClaim(msg) {
   if (!game || game.ended) { direct(msg.from, { t: "denied", seat: msg.seat, text: game ? "The game is over." : "The game hasn't started: join the setup instead." }); return; }
   const p = game.players.find(x => x.id === msg.seat);
   if (!p || !E.isActive(p)) { direct(msg.from, { t: "denied", seat: msg.seat, text: "That seat isn't in the game." }); return; }
+  if (E.isBot(p)) { direct(msg.from, { t: "denied", seat: msg.seat, text: `The app's AI plays ${p.name}. Ask the host to hand the seat to you.` }); return; }
   // A device asking for a seat gives up the one it had until the host lets it into the new one.
   live.grants.delete(msg.from);
   const tokens = seatTokens();
@@ -676,10 +704,12 @@ function remoteJoin(msg) {
   let i = names.findIndex(x => key(x) === key(name));
   if (i < 0 && prevRow >= 0) i = prevRow;
   else if (prevRow >= 0) names[prevRow] = "";
-  if (i < 0) i = names.findIndex(x => !x.trim());
-  if (i < 0 && names.length < E.MAX_PLAYERS) { names.push(""); i = names.length - 1; }
+  // An empty row the AI would play is not a free seat; a person who joins under an AI row's name takes it over.
+  if (i < 0) i = names.findIndex((x, k) => !x.trim() && !ui.setup.bots[k]);
+  if (i < 0 && names.length < E.MAX_PLAYERS) { names.push(""); ui.setup.bots.push(""); i = names.length - 1; }
   if (i < 0) { direct(msg.from, { t: "joined", ok: false, text: `The table is full: ${E.MAX_PLAYERS} players.` }); return; }
   names[i] = name;
+  ui.setup.bots[i] = "";
   live.joins.set(msg.from, name);
   ui.setup.joined = [...live.joins.values()];
   direct(msg.from, { t: "joined", ok: true, name });
@@ -691,7 +721,8 @@ function remoteJoin(msg) {
 function seatJoiners() {
   for (const [peer, name] of live.joins) {
     const p = game.players.find(x => x.name.toLowerCase() === name.toLowerCase());
-    if (p) grantSeat(peer, p.id);
+    if (p && !E.isBot(p)) grantSeat(peer, p.id);
+    else if (p) direct(peer, { t: "denied", seat: p.id, text: `The host gave ${p.name} to the app's AI. Pick another seat, or ask the host for it.` });
   }
   live.joins.clear();
 }
@@ -733,6 +764,192 @@ function applyRemote(peer, id, seat, move) {
   } catch (error) {
     if (!(error instanceof E.GameError)) console.error(error);
     direct(peer, { t: "done", id, ok: false, text: error instanceof E.GameError ? error.message : "That didn't work on the host's device." });
+  }
+}
+
+/* ---- AI players (R-31): the host plays their seats, one paced move at a time ---- */
+
+/** How long the table gets to see each kind of move before the next, in ms at normal speed. */
+const BOT_PACE = Object.freeze({ roll: 2000, draw_card: 1800, buy_landing: 1400, auction_landing: 1400, bid: 1300, build: 1100, offer_trade: 1600, pay_rent: 1100, pay_tax: 1000, collect_pot: 1300, end_turn: 900, think: 700 });
+/** A bank auction closes this long after its last bid when people at the table could still bid. */
+const AUCTION_QUIET_MS = 9000;
+const BOT_TURN_LIMIT = 120;
+const bots = { timer: null, closeTimer: null, paused: false, why: "", avoid: [], seq: -1, quiet: new Map(), speaking: false, waited: 0, turnKey: "", moves: 0, pendingLine: null, said: null, saidTimer: null, lastLine: 0, lastAi: 0 };
+onSpeaking(on => { bots.speaking = on; });
+
+const botFactor = () => (B.SPEEDS[prefs.botSpeed] || B.SPEEDS.normal).factor;
+const botPace = kind => Math.round((BOT_PACE[kind] ?? BOT_PACE.think) * botFactor());
+const botsHere = () => (game && !game.ended ? B.botsOf(game) : []);
+
+/** Wake the AI after a change. A pending wake keeps its time unless a delay is given. */
+function wakeBots(delay = null) {
+  if (!botsHere().length || bots.paused) { clearTimeout(bots.timer); bots.timer = null; return; }
+  if (bots.timer && delay === null) return;
+  clearTimeout(bots.timer);
+  bots.timer = setTimeout(botTick, delay ?? botPace("think"));
+}
+
+function pauseBots(why = "") {
+  bots.paused = true; bots.why = why;
+  clearTimeout(bots.timer); bots.timer = null;
+}
+function resumeBots() {
+  bots.paused = false; bots.why = ""; bots.avoid = []; bots.moves = 0;
+  render();
+  wakeBots(400);
+}
+function resetBots() {
+  clearTimeout(bots.timer); clearTimeout(bots.saidTimer); clearTimeout(bots.closeTimer);
+  Object.assign(bots, { timer: null, paused: false, why: "", avoid: [], seq: -1, turnKey: "", moves: 0, pendingLine: null, said: null });
+  bots.quiet.clear();
+}
+
+function botTick() {
+  bots.timer = null;
+  if (!game || game.ended || bots.paused) return;
+  // The read-aloud finishes first, but the table never waits on it for long.
+  if (bots.speaking && bots.waited < 12_000) { bots.waited += 300; wakeBots(300); return; }
+  bots.waited = 0;
+  if (game.ledgerSeq !== bots.seq) { bots.avoid = []; bots.seq = game.ledgerSeq; }
+  if (closeQuietAuction()) return;
+  const pick = B.pickMove(game, { avoid: bots.avoid });
+  if (!pick) return; // people's moves now: the next change wakes the AI
+  const bot = E.getPlayer(game, pick.botId);
+  if (pick.move.type === "stuck") {
+    pauseBots(`${bot.name} needs you`);
+    toast(`${bot.name} (AI) needs you: ${pick.move.why}. Settle it by hand, then tap Resume.`, { kind: "warn", action: { label: "Resume", act: "bots-resume" }, ms: 9000 });
+    render();
+    return;
+  }
+  const key = `${game.round}:${game.turn.playerId}`;
+  if (key !== bots.turnKey) { bots.turnKey = key; bots.moves = 0; }
+  if ((bots.moves += 1) > BOT_TURN_LIMIT) {
+    pauseBots("too many moves in one turn");
+    toast(`The AI players made ${BOT_TURN_LIMIT} moves this turn without finishing it, so they've paused. Check the table, then tap Resume.`, { kind: "warn", action: { label: "Resume", act: "bots-resume" }, ms: 9000 });
+    render();
+    return;
+  }
+  playBot(bot, pick.move);
+}
+
+const BOT_FX = { roll: "dice", end_turn: "turn", collect_pot: "jackpot", auction_landing: "stamp", offer_trade: "stamp", bankrupt: "stamp", sign: "stamp" };
+function playBot(bot, move) {
+  const before = game;
+  let next;
+  try { next = B.applyBotMove(game, bot.id, move, Math.random); }
+  catch (error) {
+    if (!(error instanceof E.GameError)) {
+      console.error(error);
+      pauseBots("a problem");
+      toast(`${bot.name} (AI) hit a problem: ${error.message}. Tap Resume to let it try again.`, { kind: "warn", action: { label: "Resume", act: "bots-resume" }, ms: 9000 });
+      render();
+      return;
+    }
+    // A rule said no: the bot tries its next idea on this state.
+    bots.avoid.push(B.moveKey(bot.id, move));
+    wakeBots(150);
+    return;
+  }
+  const text = B.describe(before, bot.id, move);
+  const moment = Q.momentOf(before, next, bot.id, move);
+  const line = moment ? botLine(bot, moment, move, before) : null;
+  // A fresh line from the model, when asked for: the canned one stands in if it is slow or fails.
+  const fresh = Boolean(line) && prefs.botTalk === "ai" && AI.aiReady() && Date.now() - bots.lastAi >= 15_000;
+  bots.pendingLine = line && !fresh ? { name: bot.name, text: line } : null;
+  commit(next, `${text} (AI)`);
+  const fx = BOT_FX[move.type] || (["buy_landing", "pay_rent", "pay_tax", "buy_shares", "sell_shares", "pay_due", "repay_loan", "take_loan", "build"].includes(move.type) ? "cash" : "tap");
+  const [snd] = FX[fx] || FX.tap;
+  sound(snd);
+  if (line && !fresh) showBotLine(bot, line);
+  // What needs a person's attention gets a toast; the rest shows on the board, the turn card and the record.
+  if (move.type === "offer_trade") toast(`${text}. See Deals to sign or decline.`, { action: { label: "Deals", act: "tab", data: { id: "deals" } }, ms: 7000 });
+  else if (move.type === "withdraw" && move.say === "declined") toast(`${text}.`, { ms: 6500 });
+  else if (move.type === "bankrupt") toast(`${text}.`, { kind: "warn", ms: 6500 });
+  if (move.type === "roll") { ui.rollFx = true; render(); ui.rollFx = false; } else render();
+  if (fresh) aiBotLine(bot, moment, text, line);
+  wakeBots(botPace(move.type));
+}
+
+/** Close an auction no AI player will bid on any more, once the table has been quiet long enough. */
+function closeQuietAuction() {
+  const now = Date.now();
+  const open = new Set(E.openAuctions(game).map(a => a.id));
+  for (const id of bots.quiet.keys()) if (!open.has(id)) bots.quiet.delete(id);
+  let soonest = Infinity;
+  for (const a of B.closableAuctions(game)) {
+    const mark = bots.quiet.get(a.id);
+    if (!mark || mark.seq !== a.seq) { bots.quiet.set(a.id, { seq: a.seq, since: now }); }
+    const since = bots.quiet.get(a.id).since;
+    const people = E.activePlayers(game).some(p => !E.isBot(p) && p.id !== a.sellerId);
+    const wait = Math.round((people ? AUCTION_QUIET_MS : 1200) * botFactor());
+    if (now - since < wait) { soonest = Math.min(soonest, since + wait - now); continue; }
+    bots.quiet.delete(a.id);
+    const before = game;
+    try { commit(E.closeAuction(game, a.id), `close the auction for ${E.prop(game, a.propertyId).name}`); }
+    catch (error) { console.warn(error); continue; }
+    sound("stamp");
+    const sold = (game.auctions || []).find(x => x.id === a.id);
+    const winner = sold?.winnerId && game.players.find(p => p.id === sold.winnerId);
+    toast(game.ledger.at(-1)?.text || "Auction closed.", { ms: 6000 });
+    if (winner && E.isBot(winner)) {
+      const line = botLine(winner, "auction_won", { type: "bid" }, before);
+      if (line) showBotLine(winner, line, true);
+    }
+    render();
+    wakeBots(botPace("think"));
+    return true;
+  }
+  // Nothing else to do yet: come back when the next auction is ready to close.
+  clearTimeout(bots.closeTimer);
+  if (Number.isFinite(soonest)) bots.closeTimer = setTimeout(() => wakeBots(), soonest + 60);
+  return false;
+}
+
+/** The bot's line for a moment, or null: talk off, not this time, or it spoke a moment ago. */
+function botLine(bot, moment, move, before) {
+  if (prefs.botTalk === "off") return null;
+  const seed = `${game?.id}:${before?.ledgerSeq}:${bot.id}`;
+  if (!Q.MUST_SAY.has(moment) && (!Q.speaks(moment, seed) || Date.now() - bots.lastLine < 7000)) return null;
+  const to = move.type === "offer_trade" ? E.nameOf(before, move.to) : "";
+  return Q.quip(moment, { language: prefs.language, seed, to });
+}
+
+function showBotLine(bot, text, speakNow = false) {
+  bots.lastLine = Date.now();
+  bots.said = { id: bot.id, name: bot.name, text, at: Date.now() };
+  liveEvent("say", { name: bot.name, text, bot: true });
+  // Spoken after whatever is being read out, not over it.
+  if (speakNow && prefs.announce && canSpeak()) speak(`${bot.name} says: ${text}`, { lang: L.voiceLocale(text, prefs.language), interrupt: false });
+  clearTimeout(bots.saidTimer);
+  bots.saidTimer = setTimeout(() => { bots.said = null; if (game && ui.tab === "play" && !ui.sheet) render(); }, 8000);
+}
+
+/** With "fresh lines" on and a key, a model writes the line for the moment; the canned one is said if it is slow or fails. */
+async function aiBotLine(bot, moment, what, fallback) {
+  bots.lastAi = Date.now(); bots.lastLine = Date.now();
+  let line = "";
+  const lang = prefs.language === "hi" ? "Write it in Hindi, in Devanagari, keeping names and property names in English letters and amounts as $ figures."
+    : prefs.language === "mixed" ? "Write it in Hinglish, Hindi and English mixed as typed in chats: the Hindi words in English letters, amounts as $ figures." : "Write it in English.";
+  try {
+    const out = await AI.chatJson({
+      system: `You write what an AI player at a family Monopoly table says out loud, in its own voice: one short line in the first person, at most 14 words, witty and friendly, never mean, no emojis or hashtags. ${lang} Reply with JSON: {"line": "..."}`,
+      user: JSON.stringify({ player: bot.name, style: B.levelOf(bot), moment, what_happened: what }),
+      maxTokens: 80, model: AI.monitorModelFor(prefs.language), timeoutMs: 6000, temperature: 0.9, purpose: "banter"
+    });
+    line = cleanLine(out?.data?.line, 140).replace(/^["“]|["”]$/g, "");
+  } catch (error) { console.warn("AI player's line:", error?.message || error); }
+  if (!game || !game.players.some(p => p.id === bot.id)) return;
+  showBotLine(bot, line || fallback, true);
+  if (ui.tab === "play" && !ui.sheet) render();
+}
+
+/** Hand a seat to the AI at a level, or back to a person (level ""). */
+function setBotSeat(id, level) {
+  const p = game?.players.find(x => x.id === id);
+  if (!p) return;
+  if (run(level ? "hand the seat to the AI" : "take the seat back from the AI", g => E.setBot(g, id, level || null), { close: false })) {
+    if (level) releaseSeat(id);
+    toast(level ? `The app's AI plays ${p.name} now (${E.BOT_LEVELS[level].label.toLowerCase()}).` : `${p.name} is played by a person again.`);
   }
 }
 
@@ -904,22 +1121,24 @@ const actions = {
   undo: doUndo,
 
   // setup
-  "setup-add": () => { if (ui.setup.names.length < E.MAX_PLAYERS) ui.setup.names.push(""); render(); document.querySelector(`[name="setup-name-${ui.setup.names.length - 1}"]`)?.focus(); },
-  "setup-remove": d => { if (ui.setup.names.length > E.MIN_PLAYERS) ui.setup.names.splice(Number(d.index), 1); render(); },
+  "setup-add": () => { if (ui.setup.names.length < E.MAX_PLAYERS) { ui.setup.names.push(""); ui.setup.bots.push(""); } render(); document.querySelector(`[name="setup-name-${ui.setup.names.length - 1}"]`)?.focus(); },
+  "setup-add-bot": () => { if (ui.setup.names.length < E.MAX_PLAYERS) { ui.setup.names.push(""); ui.setup.bots.push("normal"); } haptic("light"); render(); },
+  "setup-remove": d => { if (ui.setup.names.length > E.MIN_PLAYERS) { ui.setup.names.splice(Number(d.index), 1); ui.setup.bots.splice(Number(d.index), 1); } render(); },
+  "setup-bot": d => { const i = Number(d.index); ui.setup.bots[i] = ui.setup.bots[i] ? "" : "normal"; haptic("light"); render(); },
   "setup-count": d => {
     const names = ui.setup.names;
-    if (Number(d.delta) > 0 && names.length < E.MAX_PLAYERS) names.push("");
-    if (Number(d.delta) < 0 && names.length > E.MIN_PLAYERS) names.pop();
+    if (Number(d.delta) > 0 && names.length < E.MAX_PLAYERS) { names.push(""); ui.setup.bots.push(""); }
+    if (Number(d.delta) < 0 && names.length > E.MIN_PLAYERS) { names.pop(); ui.setup.bots.pop(); }
     haptic("light"); render();
   },
   "start-game": () => {
     try {
       // A blank row plays under its placeholder name, so the count on screen is the count in the game.
-      const names = ui.setup.names.map((x, i) => x.trim() || `Player ${i + 1}`);
-      const next = E.createGame(names, { startingCash: ui.setup.startingCash, regulator: ui.setup.regulator, freeParking: ui.setup.freeParking, potShare: ui.setup.potShare ?? 0.5, jackpotTax: ui.setup.jackpotTax, breakingNews: ui.setup.breakingNews });
-      prefs.lastNames = ui.setup.names.map(x => x.trim()); savePrefs(prefs);
+      const names = B.seatNames(ui.setup.names, ui.setup.bots);
+      const next = E.createGame(names, { bots: ui.setup.names.map((_, i) => ui.setup.bots?.[i] || null), startingCash: ui.setup.startingCash, regulator: ui.setup.regulator, freeParking: ui.setup.freeParking, potShare: ui.setup.potShare ?? 0.5, jackpotTax: ui.setup.jackpotTax, breakingNews: ui.setup.breakingNews });
+      prefs.lastNames = ui.setup.names.map(x => x.trim()); prefs.lastBots = ui.setup.names.map((_, i) => ui.setup.bots?.[i] || ""); savePrefs(prefs);
       undo = []; game = null;
-      resetTable();
+      resetTable(); resetBots();
       commit(next, "start", { undoable: false });
       seatJoiners();
       ui.tab = "play";
@@ -928,7 +1147,7 @@ const actions = {
     } catch (error) { failed(error); }
   },
   import: () => $("import-file").click(),
-  "import-confirm": () => { const next = ui.pendingImport; ui.pendingImport = null; if (!next) return; undo = []; game = null; resetTable(); commit(next, "import", { undoable: false }); ui.sheet = null; ui.tab = "play"; toast(`Loaded “${next.name}”, round ${next.round}.`); render(); },
+  "import-confirm": () => { const next = ui.pendingImport; ui.pendingImport = null; if (!next) return; undo = []; game = null; resetTable(); resetBots(); commit(next, "import", { undoable: false }); ui.sheet = null; ui.tab = "play"; toast(`Loaded “${next.name}”, round ${next.round}.`); render(); },
   export: async () => {
     if (!game) return;
     try {
@@ -937,14 +1156,18 @@ const actions = {
     } catch (error) { toast(`Could not export the game: ${error.message || error}`, { kind: "warn" }); }
   },
   "add-player": () => {
-    const name = String(val("new-name") || "").trim();
-    if (run("add player", g => E.addPlayer(g, name), { fx: "turn" })) {
+    const level = ui.sheet?.draft?.["new-bot"] || "";
+    const name = String(val("new-name") || "").trim() || (level ? B.botName(game.players.length, game.players.map(p => p.name)) : "");
+    if (run("add player", g => E.addPlayer(g, name, { bot: level || null }), { fx: "turn" })) {
       const p = game.players[game.players.length - 1];
-      toast(`${p.name} joined with ${E.money(game.settings.startingCash)} and lists ${p.ticker}.`);
+      toast(`${p.name} joined${level ? " as an AI player" : ""} with ${E.money(game.settings.startingCash)} and lists ${p.ticker}.`);
     }
   },
+  "bot-seat": d => setBotSeat(d.id, d.level || ""),
+  "bots-pause": () => { pauseBots("paused by the host"); toast("The AI players are paused. Tap the robot to let them play on."); render(); },
+  "bots-resume": () => { resumeBots(); toast("The AI players play on."); },
   "confirm-new": () => confirmSheet("Start a new game?", "The current game will be closed. Export it first if you want to keep the record.", "new-game", { confirm: "New game", danger: true }),
-  "new-game": () => { stopTableListening(); game = null; undo = []; persist(); resetTable(); ui.setup = freshSetup(); ui.sheet = null; ui.tab = "play"; keepAwake(false); render(); },
+  "new-game": () => { stopTableListening(); game = null; undo = []; persist(); resetTable(); resetBots(); ui.setup = freshSetup(); ui.sheet = null; ui.tab = "play"; keepAwake(false); render(); },
   "confirm-end": () => confirmSheet("End the game now?", "The highest net worth wins. You can still review the board afterwards.", "end-game", { confirm: "End game" }),
   "end-game": () => run("end game", g => E.endGame(g), { fx: "jackpot" }),
   "review-ended": () => { ui.reviewEnded = true; render(); },
@@ -985,6 +1208,13 @@ const actions = {
   move: () => run("move", g => E.moveTo(g, val("player"), n(val("square")), { collectGo: val("collectGo") !== false })),
   buy: d => run("buy", g => E.buyProperty(g, val("buyer"), d.id, n(val("price"))), { fx: "cash" }),
   auction: d => run("auction", g => E.recordAuction(g, d.id, val("winner"), n(val("price"))), { fx: "cash" }),
+  "bank-auction": d => {
+    if (run("bank auction", g => E.openAuction(g, { sellerId: E.BANK, propertyId: d.id, mode: "public" }), { fx: "stamp" })) {
+      ui.tab = "play";
+      toast(`The bank's auction for ${E.prop(game, d.id).name} is open: bid on its card. ${botsHere().length ? "It closes a few seconds after the last bid." : "Tap Close on it when the bidding stops."}`);
+      render();
+    }
+  },
   "open-auction": d => run("auction", g => E.openAuction(g, { sellerId: val("seller") || ui.sheet.draft.seller, propertyId: d.id, mode: ui.sheet.draft.mode || "public", reserve: n(val("reserve")) || 0 }), { fx: "stamp" }),
   "bid-step": d => { ui.bids[d.id] = { ...ui.bids[d.id], amount: d.amount }; render(); },
   bid: d => {
@@ -1173,6 +1403,8 @@ const changes = {
     if (table.token) { stopTableListening(); startTableListening(); }
   },
   "pref-announce": el => { prefs.announce = el.checked; if (el.checked) say("I'll announce rolls, purchases and rent."); },
+  "pref-botSpeed": el => { prefs.botSpeed = Object.hasOwn(B.SPEEDS, el.value) ? el.value : "normal"; },
+  "pref-botTalk": el => { prefs.botTalk = ["off", "quips", "ai"].includes(el.value) ? el.value : "quips"; },
   "pref-liveRoll": el => { prefs.liveRoll = el.checked; },
   "pref-liveSeats": el => { prefs.liveSeats = el.value === "open" ? "open" : "ask"; },
   "pref-liveMoves": el => { prefs.liveMoves = el.value === "ask" ? "ask" : "apply"; },
@@ -1223,6 +1455,8 @@ document.addEventListener("change", event => {
   if (!name) return;
   if (name === "setup-cash") { ui.setup.startingCash = Number(el.value); return; }
   if (name === "setup-regulator") { ui.setup.regulator = el.value; render(); return; }
+  if (name.startsWith("setup-bot-level-")) { ui.setup.bots[Number(name.slice(16))] = Object.hasOwn(E.BOT_LEVELS, el.value) ? el.value : "normal"; render(); return; }
+  if (name === "player-bot-level") { const id = ui.sheet?.id; if (id && Object.hasOwn(E.BOT_LEVELS, el.value) && E.isBot(game?.players.find(p => p.id === id))) setBotSeat(id, el.value); return; }
   if (name === "setup-parking") { ui.setup.freeParking = el.checked; render(); return; }
   if (name === "setup-pot-share") { ui.setup.potShare = Number(el.value); return; }
   if (name === "setup-jackpot-tax") { ui.setup.jackpotTax = el.checked; return; }
@@ -1278,9 +1512,17 @@ function topBar() {
     <div class="top-actions">
       ${game ? `<button type="button" class="btn icon ghost" data-act="undo" aria-label="Undo${last ? `: ${esc(last.label)}` : ""}" title="${last ? `Undo ${esc(last.label)}` : "Nothing to undo"}"${last ? "" : " disabled"}>${icon("undo")}</button>` : ""}
       ${game && !game.ended ? `<button type="button" class="btn icon ghost clerk-btn" data-listen="${listenState()}" data-act="open-sheet" data-sheet="clerk" aria-label="Ask the clerk${table.token ? " (listening to the table)" : ""}">${icon("spark")}</button>` : ""}
+      ${botButton()}
       ${liveButton()}
       <button type="button" class="btn icon ghost" data-act="open-sheet" data-sheet="settings" aria-label="Settings">${icon("gear")}</button>
     </div>`;
+}
+
+/** With AI players at the table: pause them, or let them play on. */
+function botButton() {
+  if (!botsHere().length) return "";
+  const label = bots.paused ? "Let the AI players play on" : "Pause the AI players";
+  return `<button type="button" class="btn icon ghost bot-btn${bots.paused ? " paused" : ""}" data-act="${bots.paused ? "bots-resume" : "bots-pause"}" aria-label="${label}" title="${label}">${icon("bot")}${bots.paused ? `<b class="live-count">${icon("pause", "xs")}</b>` : ""}</button>`;
 }
 
 function liveButton() {
@@ -1341,6 +1583,9 @@ function render() {
   const sheetScroll = sheetKey === lastSheetKey ? document.querySelector("#sheet .sheet-body")?.scrollTop : 0;
   const stripScroll = document.querySelector(".strip")?.scrollLeft || 0;
 
+  // A new line from an AI player animates in once, not on every render after.
+  ui.bots = { paused: bots.paused, why: bots.why, said: bots.said, fresh: Boolean(bots.said && !bots.said.drawn), speed: prefs.botSpeed || "normal" };
+  if (bots.said) bots.said.drawn = true;
   $("top").innerHTML = topBar();
   $("view").innerHTML = mainView();
   $("view").className = `view tab-${game ? ui.tab : "setup"}`;
@@ -1365,6 +1610,7 @@ function render() {
   }
   const composer = document.querySelector('[name="clerk-text"]');
   if (composer) autosize(composer);
+  wakeBots();
 }
 
 /* ------------------------------------------------------------------ boot ------------------------------------------------------------------ */
