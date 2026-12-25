@@ -2,13 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as E from "../public/js/engine.js";
 import * as R from "../public/js/remote.js";
+import * as B from "../public/js/bot.js";
 import { DEEDS } from "../public/js/board.js";
 
 /*
  * Random games, played hard: every action the table or a device can take, often at the wrong time, from
  * 2 to 8 players, with colour sets and shared deeds already out in some games. After every step the money
  * must still add up, nothing may throw anything but a rule error, saves must reload, and a device move may
- * never take anything from another player.
+ * never take anything from another player. Seats go to the app's AI and back, and the AI plays its moves
+ * in the middle of all this: they must always be moves its seat may make.
  */
 const seeded = seed => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const total = s => s.players.reduce((sum, p) => sum + p.cash, 0) + s.pot + s.bank.cash - s.bank.emergency;
@@ -19,7 +21,7 @@ const holdings = (s, id) => ({
 });
 const lost = (a, b) => b.cash < a.cash || b.jail < a.jail || b.deeds.some((v, i) => v < a.deeds[i] - 1e-9) || b.shares.some((v, i) => v < a.shares[i]);
 // Device moves that may change only the sender's own things: anyone else can only gain.
-const OWN_ONLY = new Set(["roll", "buy_landing", "pass", "pay_rent", "pay_tax", "collect_pot", "pay_bail", "use_jail_card", "buy_shares", "sell_shares",
+const OWN_ONLY = new Set(["roll", "buy_landing", "pass", "auction_landing", "pay_rent", "pay_tax", "collect_pot", "pay_bail", "use_jail_card", "buy_shares", "sell_shares",
   "take_loan", "repay_loan", "mortgage", "unmortgage", "build", "sell_building", "start_auction", "bid", "cancel_auction", "withdraw", "vote", "pay_due", "pay", "card_read"]);
 
 function playRandomGame(seed, steps) {
@@ -94,6 +96,17 @@ function playRandomGame(seed, steps) {
       else if (r2 < 0.92 && p.cash < 100 && active.length > 2) run("bankrupt", x => E.declareBankruptcy(x, p.id, rng() < 0.5 ? E.BANK : other.id, rng));
       else if (r2 < 0.94 && s.lastMoves && !s.lastMoves.reacted) run("analysts", x => E.marketReaction(x, x.lastMoves.round, x.lastMoves.moves.map(m => ({ companyId: m.companyId, score: rng() * 2 - 1 }))));
       else if (r2 < 0.95) run("news", x => E.breakingNews(x, rng));
+      else if (r2 < 0.96) run("ai seat", x => E.setBot(x, p.id, pick([null, "easy", "normal", "hard"])));
+      else if (r2 < 0.965) { const free = DEEDS.filter(d => !s.props[d.id].owners.length); if (free.length) run("bank auction", x => E.openAuction(x, { sellerId: E.BANK, propertyId: pick(free).id, mode: pick(["public", "silent"]) })); }
+      else if (r2 < 0.99) {
+        // The AI's move, as the host's autopilot would play it.
+        const next = B.pickMove(s), closable = B.closableAuctions(s)[0];
+        if (closable && rng() < 0.5) run("close bank auction", x => E.closeAuction(x, closable.id));
+        else if (next && next.move.type !== "stuck") {
+          if (!B.HOST_MOVES.has(next.move.type)) { try { R.authorize(s, next.botId, R.normalizeMove(next.move), { roll: true }); } catch (error) { problems.push(`the AI chose a move its seat can't make: ${next.move.type} (${error.message}, seed ${seed})`); } }
+          run(`ai ${next.move.type}`, x => B.applyBotMove(x, next.botId, next.move, rng));
+        }
+      }
       else run("undo", x => E.restore(x, E.snapshot(x), "a step"));
     } else {
       // A device move: often nonsense, often from the wrong seat.
@@ -102,7 +115,7 @@ function playRandomGame(seed, steps) {
         { type: "roll" }, { type: "roll", d1: 1 + Math.floor(rng() * 6), d2: 1 + Math.floor(rng() * 6) }, { type: "buy_landing" }, { type: "pass" },
         { type: "pay_rent" }, { type: "pay_tax" }, { type: "collect_pot" }, { type: "draw_card" }, { type: "card_read" }, { type: "pay_bail" }, { type: "use_jail_card" },
         { type: "card", kind: pick(["collect", "pay", "collect_each", "pay_each", "move_to", "go_to_jail", "jail_card", "repairs", "back_three"]), amount: pick([10, 50, 200, 5000]), square: Math.floor(rng() * 40), perHouse: 25, perHotel: 100 },
-        { type: "end_turn" }, { type: "end_turn", force: true },
+        { type: "end_turn" }, { type: "end_turn", force: true }, { type: "auction_landing" },
         { type: "buy_shares", company: pick(Object.keys(s.stocks)), amount: 1 + Math.floor(rng() * 300) }, { type: "sell_shares", company: pick(Object.keys(s.stocks)), shares: 1 + Math.floor(rng() * 20) },
         { type: "take_loan", amount: pick([50, 500, 5000]) }, { type: "repay_loan", loan: pick(s.loans)?.id || "x" },
         { type: pick(["mortgage", "unmortgage", "build", "sell_building", "start_auction"]), property: own.length && rng() < 0.7 ? pick(own) : pick(DEEDS).id, mode: pick(["public", "silent"]) },
@@ -120,7 +133,10 @@ function playRandomGame(seed, steps) {
     }
     if (total(s) !== start) problems.push(`money changed by ${total(s) - start} (seed ${seed}, step ${step})`);
     if (step % 60 === 0) { try { E.importGame(E.exportGame(s)); } catch (error) { problems.push(`the save doesn't reload: ${error.message}`); } }
-    for (const a of E.openAuctions(s)) if (!s.props[a.propertyId].owners.some(o => o.id === a.sellerId)) problems.push(`an open auction for a deed its seller no longer owns (seed ${seed})`);
+    for (const a of E.openAuctions(s)) {
+      const owners = s.props[a.propertyId].owners;
+      if (a.sellerId === E.BANK ? owners.length : !owners.some(o => o.id === a.sellerId)) problems.push(`an open auction for a deed its seller no longer owns (seed ${seed})`);
+    }
   }
   return problems;
 }

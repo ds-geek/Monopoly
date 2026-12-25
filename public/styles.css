@@ -130,7 +130,8 @@ input.w4 { width: 84px; flex: none; } input.w6 { width: 110px; flex: none; }
 .stepper { display: inline-flex; align-items: center; border: 1px solid var(--line2); border-radius: 12px; background: var(--bg2); }
 .stepper b { min-width: 2.2ch; text-align: center; font-size: 1.15rem; font-variant-numeric: tabular-nums; }
 .stepper .btn.icon { border: 0; background: transparent; }
-.names { display: grid; gap: 8px; margin: 10px 0; }
+/* One column the card's width: a name box's natural width must not widen it on a small phone. */
+.names { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin: 10px 0; }
 .name-row { display: flex; align-items: center; gap: 10px; }
 .radio-cards { display: grid; gap: 8px; margin-bottom: 8px; }
 .radio-card { position: relative; display: flex; flex-direction: column; padding: 10px 14px; border: 1px solid var(--line2); border-radius: 12px; cursor: pointer; }
@@ -693,3 +694,53 @@ small.you { display: inline; padding: 0 6px; border-radius: 8px; background: var
   .vw-status { padding: 3px 8px; }
   .vw-me span { max-width: 6em; }
 }
+
+/* AI players (R-31) */
+.who-toggle { flex: none; }
+.who-toggle.on { color: var(--info); border-color: rgba(96, 165, 250, .5); background: rgba(96, 165, 250, .1); }
+.name-row.bot-row input { border-color: rgba(96, 165, 250, .35); }
+.name-row .bot-level { width: auto; flex: none; min-width: 6.5em; }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.row2 > .btn { margin: 0; }
+.bot-banner { display: flex; align-items: center; gap: 10px; margin: 6px 0 10px; padding: 8px 12px; border: 1px solid rgba(96, 165, 250, .35); border-radius: 12px; background: rgba(96, 165, 250, .08); font-size: .88rem; }
+.bot-banner > .ico { flex: none; color: var(--info); }
+.bot-banner > span { flex: 1 1 auto; }
+.bot-banner > .btn { flex: none; }
+.bot-banner.paused { border-color: rgba(245, 158, 11, .45); background: rgba(245, 158, 11, .08); }
+.bot-banner.paused > .ico { color: var(--warn); }
+.bot-said { margin: 0 0 10px; padding: 8px 12px; border: 1px solid rgba(96, 165, 250, .25); border-radius: 12px 12px 12px 4px; background: rgba(96, 165, 250, .1); font-size: .9rem; }
+.bot-said.new { animation: said-in .25s ease-out; }
+/* On an AI player's turn its moves are the app's: the buttons stay usable, but step back. */
+.turn.bot-turn .btn:not(.bot-banner .btn), .endbar.bot-turn .btn { opacity: .5; }
+.endbar.bot-turn .btn.primary { background: var(--card2); color: var(--text); box-shadow: none; }
+.bot-said .ico { color: var(--info); }
+.bot-said b { color: var(--info); margin-right: 4px; }
+@keyframes said-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+.bot-btn { position: relative; color: var(--info); }
+.bot-btn.paused { color: var(--warn); border-color: rgba(245, 158, 11, .45); }
+.bot-btn .live-count { background: var(--warn); color: #261a04; display: inline-flex; align-items: center; justify-content: center; }
+.bot-btn .live-count .ico { width: 10px; height: 10px; }
+.todo.bot-seat select { width: auto; margin: 0 0 0 6px; min-height: 32px; padding: 2px 8px; }
+.todo small { display: block; }
+.card.inset { margin: 0 0 12px; background: var(--card2); }
+.card.inset p { margin: 6px 0 10px; }
+button.radio-card { width: 100%; text-align: left; background: none; color: var(--text); font: inherit; }
+.vw-seat.bot { opacity: .6; cursor: not-allowed; }
+.vw-seat.bot small .ico { color: var(--info); }
+.f-bot b { color: var(--info); }
+.f-bot .ico { color: var(--info); }
+@media (prefers-reduced-motion: reduce) { .bot-said.new { animation: none; } }
+
+/* Narrow screens: a setup row with an AI level fits a 360 px phone, and the header's title gives way to its buttons. */
+.name-row > .dot, .name-row > .btn, .name-row > .chip { flex: none; }
+.name-row > input { flex: 1 1 auto; min-width: 0; width: auto; }
+.brand > div { min-width: 0; }
+.top-actions { flex: none; }
+@media (max-width: 420px) {
+  .name-row { gap: 6px; }
+  .name-row .bot-level { min-width: 0; max-width: 6.8em; padding-left: 8px; padding-right: 4px; }
+  /* The badge keeps its icon; the word goes, but stays for screen readers. */
+  .name-row > .chip.joined { padding: 2px 6px; position: relative; }
+  .name-row > .chip.joined .chip-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+}
+.heard-item.heard-more { padding: 4px; }

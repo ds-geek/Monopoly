@@ -62,17 +62,34 @@ export function loadUndo() {
 }
 
 let mirrorTimer = null;
+/**
+ * Save the game and its undo history. When storage is full the history gives way to the game: it is
+ * dropped, the game saved again, then as much history as fits. Returns "ok", "short" (less undo
+ * history than usual was kept) or "failed" (the game itself could not be saved).
+ */
 export function saveGame(game, undo) {
+  let status = "ok";
+  const prefs = Preferences();
   try {
     if (!game) { localStorage.removeItem(GAME_KEY); localStorage.removeItem(UNDO_KEY); }
     else {
       const text = exportGame(game);
-      localStorage.setItem(GAME_KEY, text);
-      try { localStorage.setItem(UNDO_KEY, JSON.stringify(undo.slice(-UNDO_LIMIT))); }
-      catch { localStorage.setItem(UNDO_KEY, JSON.stringify(undo.slice(-5))); }
+      try { localStorage.setItem(GAME_KEY, text); }
+      catch { localStorage.removeItem(UNDO_KEY); localStorage.setItem(GAME_KEY, text); status = "short"; }
+      for (const keep of [UNDO_LIMIT, 10, 3, 0]) {
+        try {
+          if (keep) localStorage.setItem(UNDO_KEY, JSON.stringify(undo.slice(-keep))); else localStorage.removeItem(UNDO_KEY);
+          if (keep < UNDO_LIMIT && undo.length > keep) status = "short";
+          break;
+        } catch { /* a shorter history */ }
+      }
     }
-  } catch (error) { console.warn("Could not save", error); }
-  const prefs = Preferences();
+  } catch (error) {
+    console.warn("Could not save", error);
+    status = "failed";
+    // In the app the native copy below is the fresher one: an older game left here would load instead of it.
+    if (prefs) try { localStorage.removeItem(GAME_KEY); localStorage.removeItem(UNDO_KEY); } catch { /* nothing more to do */ }
+  }
   if (prefs) {
     clearTimeout(mirrorTimer);
     mirrorTimer = setTimeout(() => {
@@ -80,6 +97,7 @@ export function saveGame(game, undo) {
       else prefs.remove({ key: GAME_KEY }).catch(() => {});
     }, 400);
   }
+  return status;
 }
 
 const DEFAULT_PREFS = Object.freeze({

@@ -5,6 +5,7 @@ import { RULES, RULEBOOK_VERSION } from "./rules.js";
 import { renderBoard, tokenLabels, inkOn } from "./boardview.js";
 import { describeAction } from "./clerk.js";
 import { CARD_BY_ID, DECK_NAMES } from "./cards.js";
+import * as B from "./bot.js";
 import {
   esc, usd, usd2, sel, chk, plural, icon, btn, dot, who, groupColor, squareName, ownersLine, buildingsBadge,
   sparkline, changeChip, die, statusChip, assetText, empty, safeColor, playerColor
@@ -16,13 +17,22 @@ export function setupView(ui, { hasKey, live = false }) {
   const st = ui.setup;
   const count = st.names.length;
   const joined = new Set((st.joined || []).map(x => x.toLowerCase()));
-  const rows = st.names.map((name, i) => `
-    <div class="name-row">
+  const levels = st.bots || [];
+  const botCount = levels.filter(Boolean).length;
+  const playAs = B.seatNames(st.names, levels);
+  const rows = st.names.map((name, i) => {
+    const level = levels[i] || "";
+    const placeholder = playAs[i];
+    return `
+    <div class="name-row${level ? " bot-row" : ""}">
       <span class="dot lg" style="--c:${E.PLAYER_COLORS[i]}"></span>
-      <input name="setup-name-${i}" value="${esc(name)}" placeholder="Player ${i + 1}" maxlength="20" autocomplete="off" enterkeyhint="${i < count - 1 ? "next" : "done"}" aria-label="Player ${i + 1} name">
-      ${name.trim() && joined.has(name.trim().toLowerCase()) ? `<span class="chip joined" title="Joined from their own device">${icon("live", "xs")} device</span>` : ""}
+      <input name="setup-name-${i}" value="${esc(name)}" placeholder="${esc(placeholder)}" maxlength="20" autocomplete="off" enterkeyhint="${i < count - 1 ? "next" : "done"}" aria-label="Player ${i + 1} name">
+      ${name.trim() && joined.has(name.trim().toLowerCase()) ? `<span class="chip joined" title="Joined from their own device">${icon("live", "xs")}<span class="chip-word"> device</span></span>` : ""}
+      ${level ? `<select name="setup-bot-level-${i}" class="bot-level" aria-label="How player ${i + 1} plays">${Object.entries(E.BOT_LEVELS).map(([id, l]) => `<option value="${id}"${sel(id, level)}>${esc(l.label)}</option>`).join("")}</select>` : ""}
+      ${btn(icon(level ? "bot" : "user"), "setup-bot", { index: i }, `icon ghost who-toggle${level ? " on" : ""}`, ` aria-pressed="${level ? "true" : "false"}" aria-label="${level ? `Player ${i + 1} is played by the app's AI: make it a person` : `Player ${i + 1} is a person: let the app's AI play this seat`}" title="${level ? "AI player: tap for a person" : "Person: tap for an AI player"}"`)}
       ${count > E.MIN_PLAYERS ? btn(icon("close"), "setup-remove", { index: i }, "icon ghost", ` aria-label="Remove player ${i + 1}"`) : ""}
-    </div>`).join("");
+    </div>`;
+  }).join("");
   const stepper = `<div class="stepper" role="group" aria-label="Number of players">
       ${btn(icon("minus"), "setup-count", { delta: -1 }, "icon ghost", ` aria-label="One fewer player"${count <= E.MIN_PLAYERS ? " disabled" : ""}`)}
       <b aria-live="polite">${count}</b>
@@ -43,7 +53,8 @@ export function setupView(ui, { hasKey, live = false }) {
     <div class="card">
       <div class="card-head"><h2>Players <span class="muted small">${E.MIN_PLAYERS}–${E.MAX_PLAYERS}</span></h2>${stepper}</div>
       <div class="names">${rows}</div>
-      ${count < E.MAX_PLAYERS ? btn(`${icon("plus")} Add player`, "setup-add", {}, "ghost wide") : ""}
+      ${count < E.MAX_PLAYERS ? `<div class="row2">${btn(`${icon("plus")} Add player`, "setup-add", {}, "ghost wide")}${btn(`${icon("bot")} Add AI player`, "setup-add-bot", {}, "ghost wide")}</div>` : ""}
+      ${botCount ? `<p class="muted small">${icon("bot", "xs")} The app plays ${botCount === 1 ? "the AI seat" : `${botCount} AI seats`} on this device: it rolls, buys, bids, builds, pays and makes deals, and you can watch, outbid or out-deal it. <b>Easy</b> ${esc(E.BOT_LEVELS.easy.blurb)}; <b>Normal</b> ${esc(E.BOT_LEVELS.normal.blurb)}; <b>Hard</b> ${esc(E.BOT_LEVELS.hard.blurb)}.${botCount === count ? " With only AI players, the app plays the whole game: a demo you can watch." : ""}</p>` : ""}
       <p class="muted small">${live ? "Players with the live link can add their own names from their phones or laptops; they get their seats when you start." : `Playing on several devices? Tap ${icon("live", "xs")} at the top to go live and send everyone the link: they add their own names and play from their own screens.`} Someone arriving late can join mid-game from the player strip.</p>
     </div>
     <div class="card">
@@ -77,7 +88,7 @@ function playerStrip(s) {
     const current = s.turn.playerId === p.id && !s.ended;
     const worth = E.netWorth(s, p.id);
     return `<button type="button" role="listitem" class="pchip${current ? " current" : ""}${p.out ? " out" : ""}" style="--c:${safeColor(p.color)}" data-act="open-sheet" data-sheet="player" data-id="${esc(p.id)}"${current ? ' aria-current="true"' : ""}>
-      <span class="pname">${esc(p.name)}${p.inJail ? ` ${icon("jail", "xs")}` : ""}</span>
+      <span class="pname">${E.isBot(p) ? `${icon("bot", "xs")} ` : ""}${esc(p.name)}${p.inJail ? ` ${icon("jail", "xs")}` : ""}</span>
       <span class="pcash">${p.out ? (p.out === "merged" ? "Merged" : "Bankrupt") : usd(p.cash)}</span>
       <span class="pworth">${p.out ? "&nbsp;" : `worth ${usd(worth)}`}</span>
     </button>`;
@@ -174,15 +185,20 @@ export function landingCard(s, ui, { remote = false } = {}) {
   if (!l) return t.canRoll ? "" : `<div class="landing quiet"><p class="muted">${esc(p.name)} is on ${esc(squareName(p.position))}.</p></div>`;
   const sq = SQUARES[l.square];
   const head = (title, sub = "", color = "") => `<div class="landing-head"${color ? ` style="--g:${color}"` : ""}><small>${esc(p.name)} landed on</small><b>${esc(title)}</b>${sub ? `<span>${sub}</span>` : ""}</div>`;
-  const done = l.done && l.outcome ? `<p class="note good">${icon("check", "xs")} ${esc(l.outcome)}</p>` : "";
+  const done = l.done && l.outcome ? `<p class="note good">${icon("check", "xs")} ${esc(l.reason || l.outcome)}</p>` : "";
   let body = "";
   switch (l.kind) {
     case "buy": {
       const d = E.prop(s, l.propertyId);
       body = l.done ? done : `
-        <div class="row">${btn(`Buy for ${usd(d.price)}`, "buy-landing", {}, "primary grow")}${remote ? "" : btn("Auction", "open-sheet", { sheet: "auction", id: d.id })}</div>
+        <div class="row">${btn(`Buy for ${usd(d.price)}`, "buy-landing", {}, "primary grow")}${remote ? btn(`${icon("gavel", "xs")} Auction`, "auction-landing", {}, "", ' title="Pass, and the bank auctions it: everyone may bid, you too"') : btn("Auction", "open-sheet", { sheet: "auction", id: d.id })}</div>
         <div class="row">${btn("Details", "open-sheet", { sheet: "property", id: d.id }, "ghost")}${btn("Pass", "waive", { reason: "passed" }, "ghost")}</div>`;
       return `<div class="landing">${head(d.name, `Unowned · ${usd(d.price)}`, groupColor(d.group))}${body}</div>`;
+    }
+    case "auction": {
+      const d = E.prop(s, l.propertyId);
+      const a = E.auctionFor(s, d.id);
+      return `<div class="landing quiet">${head(d.name, a ? "Up for auction at the bank" : "Unowned", groupColor(d.group))}${a ? `<p class="muted small">The bank is auctioning it: bid on its card below. Landing here meanwhile costs nothing.</p>` : ""}</div>`;
     }
     case "rent": {
       const d = E.prop(s, l.propertyId);
@@ -230,7 +246,7 @@ export function attentionItems(s) {
   for (const r of s.reviews.filter(r => r.status === "auction_due")) {
     items.push(`<div class="todo warn"><div>Antitrust: <b>${esc(who(s, r.companyId))}</b> must auction one unimproved property.</div>${btn("Run auction", "open-sheet", { sheet: "divest", id: r.id }, "sm")}</div>`);
   }
-  for (const a of E.openAuctions(s)) {
+  for (const a of E.openAuctions(s).filter(x => x.sellerId !== E.BANK)) {
     const d = E.prop(s, a.propertyId), top = a.mode === "public" ? E.highBid(a) : null;
     const state = a.mode === "public" ? (top ? `high bid ${usd(top.amount)} (${esc(who(s, top.playerId))})` : "no bids yet") : plural(E.rankedBids(a).length, "sealed bid");
     items.push(`<div class="todo"><div>${icon("gavel", "xs")} ${esc(d.name)}: ${esc(who(s, a.sellerId))}'s ${E.AUCTION_NAMES[a.mode]} · ${state}</div>${btn("Bid", "goto", { tab: "deals", focus: a.id }, "sm ghost")}</div>`);
@@ -270,6 +286,19 @@ function newsTicker(s) {
   </div>`;
 }
 
+/** On an AI player's turn: who plays it, and a way to pause; and the last thing an AI player said. */
+function botBanner(s, ui) {
+  const p = E.currentPlayer(s), st = ui.bots || {};
+  const age = st.said ? Date.now() - st.said.at : Infinity;
+  const said = age < 9000 ? `<div class="bot-said${st.fresh ? " new" : ""}" role="status">${icon("bot", "xs")} <b>${esc(st.said.name)}</b> “${esc(st.said.text)}”</div>` : "";
+  if (!E.isBot(p)) return said;
+  const level = E.BOT_LEVELS[p.bot.level]?.label || "";
+  const status = st.paused
+    ? `<span>The AI players are paused${st.why && st.why !== "paused by the host" ? ` (${esc(st.why)})` : ""}.</span>${btn(`${icon("play", "xs")} Resume`, "bots-resume", {}, "sm primary")}`
+    : `<span>The app plays this turn (${esc(level.toLowerCase())}): move its token on the board when it rolls. You can still bid, deal and record anything.</span>${btn(`${icon("pause", "xs")} Pause`, "bots-pause", {}, "sm ghost")}`;
+  return `<div class="bot-banner${st.paused ? " paused" : ""}">${icon("bot")}${status}</div>${said}`;
+}
+
 export function playView(s, ui) {
   const p = E.currentPlayer(s);
   const todo = attentionItems(s);
@@ -277,12 +306,14 @@ export function playView(s, ui) {
   return `
   ${playerStrip(s)}
   ${breakingView(s)}
-  <section class="turn card" style="--c:${safeColor(p.color)}">
-    <div class="turn-head"><span class="turn-badge">Round ${s.round}</span><h2>${esc(p.name)}'s turn</h2><span class="muted">on ${esc(squareName(p.position))}</span></div>
+  <section class="turn card${E.isBot(p) && !ui.bots?.paused ? " bot-turn" : ""}" style="--c:${safeColor(p.color)}">
+    <div class="turn-head"><span class="turn-badge">Round ${s.round}</span><h2>${E.isBot(p) ? `${icon("bot")} ` : ""}${esc(p.name)}'s turn</h2><span class="muted">on ${esc(squareName(p.position))}</span></div>
+    ${botBanner(s, ui)}
     ${diceBlock(s, ui)}
     ${drawnCard(s)}
     ${landingCard(s, ui)}
   </section>
+  ${E.openAuctions(s).filter(a => a.sellerId === E.BANK).map(a => auctionCard(s, a, ui)).join("")}
   ${todo.length ? `<section class="card"><h3>Needs attention</h3>${todo.join("")}</section>` : ""}
   <section class="quick">
     ${btn(`${icon("coins")}<span>Pay / collect</span>`, "open-sheet", { sheet: "transfer" }, "tile")}
@@ -291,7 +322,7 @@ export function playView(s, ui) {
     ${btn(`${icon("spark")}<span>Ask the clerk</span>`, "open-sheet", { sheet: "clerk" }, "tile")}
   </section>
   ${newsTicker(s)}
-  <div class="endbar">
+  <div class="endbar${E.isBot(p) && !ui.bots?.paused ? " bot-turn" : ""}">
     ${btn(`End turn ${icon("arrow")} <small>${esc(nextName)}</small>`, "end-turn", {}, `primary xl wide${s.turn.landing && !s.turn.landing.done ? " pending" : ""}`)}
   </div>`;
 }
@@ -330,9 +361,11 @@ export function filingCard(s, f, { focus = false } = {}) {
   const showCost = effect && !cond.text.toLowerCase().includes(effect.slice(0, -1).toLowerCase());
   const condition = cond ? `<div class="condition">${icon("gavel", "xs")} <span><b>Condition:</b> ${esc(cond.text)}${showCost ? `<small class="cost"><b>What it costs:</b> ${esc(effect)}</small>` : ""}${open ? '<small class="muted">Sign to accept it, or withdraw the filing (the fee is not refunded).</small>' : ""}</span></div>` : "";
   const drafting = f.status === "awaiting_condition" ? `<div class="condition pending"><span class="spinner"></span> The regulator is drafting a condition…${btn("Use a house condition", "local-condition", { id: f.id }, "sm ghost")}</div>` : "";
+  // An AI player signs only trades the app can settle: anything else waits for the host to sign for it or withdraw.
+  const leftToHost = open && !B.botCanJudge(f) ? f.parties.filter(id => !f.signatures[id] && E.isBot(s.players.find(p => p.id === id))) : [];
   const sigs = ["awaiting_signatures", "scheduled", "stalled"].includes(f.status) || Object.keys(f.signatures).length ? `<div class="sigs">${f.parties.map(id => f.signatures[id]
     ? `<span class="sig ok">${icon("check", "xs")} ${esc(who(s, id))}</span>`
-    : open ? btn(`Sign as ${esc(who(s, id))}`, "sign", { id: f.id, party: id }, "sm primary") : `<span class="sig">${esc(who(s, id))}</span>`).join("")}</div>` : "";
+    : open ? btn(`Sign as ${esc(who(s, id))}`, "sign", { id: f.id, party: id }, "sm primary") : `<span class="sig">${esc(who(s, id))}</span>`).join("")}</div>${leftToHost.length ? `<p class="muted small">${esc(leftToHost.map(id => who(s, id)).join(" and "))}: AI, ${leftToHost.length === 1 ? "signs" : "sign"} only trades the app can settle. Sign for ${leftToHost.length === 1 ? "it" : "them"}, or withdraw the filing.</p>` : ""}` : "";
   const votes = Object.entries(f.votes).map(([companyId, box]) => voteBoxView(s, f, companyId, box, open)).join("");
   const timing = f.status === "scheduled" ? `<p class="muted small">Settles automatically when round ${f.settleRound} begins.</p>`
     : f.status === "stalled" ? `<p class="note warn">Could not settle: ${esc(f.note)} — retries each turn until fixed or withdrawn.</p>`
@@ -357,14 +390,16 @@ export function filingCard(s, f, { focus = false } = {}) {
  */
 export function auctionCard(s, a, ui, { me = null, watch = false } = {}) {
   const d = E.prop(s, a.propertyId);
-  const fee = Math.round(E.AUCTION_FEES[a.mode] * 100);
+  const bank = a.sellerId === E.BANK;
+  const fee = Math.round(E.auctionFee(a) * 100);
   const ranked = E.rankedBids(a);
   const top = ranked[0];
   const seller = who(s, a.sellerId);
   const share = a.pct < 100 ? `${a.pct}% of ` : "";
+  const title = `${bank ? "The bank" : esc(seller)}'s ${E.AUCTION_NAMES[a.mode]}`;
   if (a.status !== "open") {
-    const line = a.status === "sold" ? `sold to ${esc(who(s, a.winnerId))} for ${usd(a.price)} (bank fee ${usd(a.fee)})` : a.status === "unsold" ? "no sale" : esc(a.note || a.status);
-    return `<div class="auction closed"><span class="band" style="--g:${groupColor(d.group)}"></span><div>${esc(share)}${esc(d.name)} · ${esc(seller)}'s ${E.AUCTION_NAMES[a.mode]}: ${line}</div></div>`;
+    const line = a.status === "sold" ? `sold to ${esc(who(s, a.winnerId))} for ${usd(a.price)}${bank ? "" : ` (bank fee ${usd(a.fee)})`}` : a.status === "unsold" ? (bank ? "no bids: it stays with the bank" : "no sale") : esc(a.note || a.status);
+    return `<div class="auction closed"><span class="band" style="--g:${groupColor(d.group)}"></span><div>${esc(share)}${esc(d.name)} · ${title}: ${line}</div></div>`;
   }
   const bidders = watch ? [] : E.activePlayers(s).filter(p => p.id !== a.sellerId && (!me || p.id === me));
   const draft = ui.bids?.[a.id] || {};
@@ -379,10 +414,12 @@ export function auctionCard(s, a, ui, { me = null, watch = false } = {}) {
     ? (top ? `<p>Bid to beat: <b>${usd(top.amount)}</b> by ${esc(who(s, top.playerId))} <span class="muted">· ${plural(a.bids.length, "bid")}</span></p>` : `<p class="muted">No bids yet${a.reserve ? ` · reserve ${usd(a.reserve)}` : ""}.</p>`)
     : `<p>${ranked.length ? `Sealed bids from ${E.sealedBidders(s, a).map(id => esc(who(s, id))).join(", ")}` : "No sealed bids yet"}${a.reserve ? ` <span class="muted">· reserve ${usd(a.reserve)}</span>` : ""}. Amounts stay hidden until the close.</p>`;
   const owner = !watch && (!me || me === a.sellerId);
+  const auto = (bank || s.players.some(p => p.id === a.sellerId && E.isBot(p))) && s.players.some(p => E.isActive(p) && E.isBot(p));
   return `<section class="card auction${ui.focus === a.id ? " focus" : ""}" id="auction-${a.id}" style="--g:${groupColor(d.group)}">
-    <div class="auction-head"><span class="band"></span><div><small>${esc(seller)}'s ${E.AUCTION_NAMES[a.mode]} · the bank keeps ${fee}%</small><b>${esc(share)}${esc(d.name)}</b></div>${btn("Deed", "open-sheet", { sheet: "property", id: d.id }, "sm ghost")}</div>
+    <div class="auction-head"><span class="band"></span><div><small>${title} · ${bank ? `list price ${usd(d.price)} · no fee` : `the bank keeps ${fee}%`}</small><b>${esc(share)}${esc(d.name)}</b></div>${btn("Deed", "open-sheet", { sheet: "property", id: d.id }, "sm ghost")}</div>
     ${status}
     ${controls}
+    ${auto ? `<p class="muted small">${icon("bot", "xs")} The app closes it a few seconds after the last bid: the best bid buys it.</p>` : ""}
     ${owner ? `<div class="row">${btn(`${icon("gavel", "xs")} Close: sell to the best bid`, "close-auction", { id: a.id }, "grow")}${a.bids.length ? "" : btn("Call off", "cancel-auction", { id: a.id }, "ghost")}</div>` : ""}
   </section>`;
 }
@@ -498,7 +535,7 @@ export function logView(s, ui) {
     const entries = s.ledger.filter(e => !query || e.text.toLowerCase().includes(query)).slice(-300).reverse();
     let lastRound = null;
     body = `<div class="row"><input name="log-query" type="search" placeholder="Search the ledger" value="${esc(ui.logQuery || "")}" class="grow"></div>
-      <div class="row"><input name="note-text" placeholder="Add a note to the record" class="grow" maxlength="500">${btn("Add", "add-note", {}, "sm")}</div>
+      <div class="row"><input name="note-text" placeholder="Add a note to the record" class="grow" maxlength="500" value="${esc(ui.noteDraft || "")}">${btn("Add", "add-note", {}, "sm")}</div>
       <ol class="ledger">${entries.map(e => {
         const header = e.round !== lastRound ? `<li class="round-sep">Round ${e.round}</li>` : "";
         lastRound = e.round;
@@ -551,7 +588,9 @@ export function remoteCards(s, remote) {
 /** The floating tray: the latest caption and the heard proposals. Hidden while a sheet is open. */
 export function heardTray(s, heard, caption) {
   const cap = caption ? `<div class="caption${caption.source === "remote" ? " remote" : ""}">${icon(caption.source === "remote" ? "live" : "wave", "xs")}<b>${esc(caption.speaker || (caption.source === "remote" ? "Remote" : "Table"))}</b><span>${esc(caption.text)}</span></div>` : "";
-  return `${cap}${heardCards(s, heard)}`;
+  // The floating tray shows the newest two; the clerk sheet has them all.
+  const more = s && !s.ended && heard.length > 2 ? `<div class="heard-item heard-more">${btn(`${plural(heard.length - 2, "more thing")} heard: open the clerk`, "open-sheet", { sheet: "clerk" }, "ghost sm grow")}</div>` : "";
+  return `${cap}${heardCards(s, heard.slice(0, 2))}${more}`;
 }
 
 /* ------------------------------------------------------------------ the end ------------------------------------------------------------------ */

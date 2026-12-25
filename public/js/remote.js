@@ -2,7 +2,8 @@
  * Moves players make from their own devices: the live table's "act" messages. A move arrives as a small
  * JSON object from a device the host let into a seat; the host's device checks it here before applying
  * it: that the move is one a player may make, on their own turn when it is a turn move, and only with
- * their own money, deeds and shares. Everything else (bank auctions, edits, rulings) stays with the host.
+ * their own money, deeds and shares. Everything else (closing the bank's auctions, edits, rulings) stays with
+ * the host. The app's AI players (bot.js) play through these same moves, so a bot can do no more than a seat.
  *
  * Pure functions over the engine, so the rules are tested in Node.
  */
@@ -12,7 +13,7 @@ import { CARD_KINDS } from "./clerk.js";
 
 /** Each move a device may send, and whether it needs the sender's turn. */
 export const REMOTE_MOVES = Object.freeze({
-  roll: "turn", buy_landing: "turn", pass: "turn", pay_rent: "turn", pay_tax: "turn", collect_pot: "turn",
+  roll: "turn", buy_landing: "turn", pass: "turn", auction_landing: "turn", pay_rent: "turn", pay_tax: "turn", collect_pot: "turn",
   draw_card: "turn", card: "turn", card_read: "turn", pay_bail: "turn", use_jail_card: "turn", end_turn: "turn",
   buy_shares: "any", sell_shares: "any", take_loan: "any", repay_loan: "any", mortgage: "any", unmortgage: "any",
   build: "any", sell_building: "any", start_auction: "any", bid: "any", close_auction: "any", cancel_auction: "any",
@@ -85,22 +86,30 @@ export function authorize(s, seat, m, { roll = true } = {}) {
       if (!t.canRoll) no(t.rolled ? "You've rolled this turn: end the turn when you're done." : "You can't roll right now.");
       if (l && !l.done) no("Settle this square first, then roll.");
       return;
-    case "buy_landing": case "pass": square("buy"); return;
+    case "buy_landing": case "pass": case "auction_landing": square("buy"); return;
     case "pay_rent":
       square("rent");
       if (m.pass && !E.usablePasses(s, seat, l.propertyId).some(x => x.id === m.pass)) no("That rent-free pass doesn't cover this square.");
       return;
     case "pay_tax": square("tax"); return;
     case "collect_pot": square("parking"); return;
-    case "draw_card": case "card": case "card_read": square("card"); return;
+    case "draw_card": case "card_read": square("card"); return;
+    case "card":
+      square("card");
+      // A card read out needs what it says: an amount, the repair rates, or the square it sends the token to.
+      if (["collect", "pay", "collect_each", "pay_each"].includes(m.kind) && !m.amount) no("Enter the amount on the card.");
+      if (m.kind === "repairs" && !m.perHouse && !m.perHotel) no("Enter what the card charges for each house and hotel.");
+      if (m.kind === "move_to" && m.square === undefined) no("Choose the square the card sends you to.");
+      return;
     case "pay_bail": case "use_jail_card": if (!p.inJail) no("You're not in Jail."); return;
     case "end_turn":
       // A device may leave a deed unbought or the jackpot uncollected, but not walk away from what it owes.
       if (l && !l.done && ["rent", "tax", "card"].includes(l.kind)) no(l.kind === "rent" ? "Pay the rent first: raise the cash if you need to, or ask the host to waive it."
         : l.kind === "tax" ? "Pay the tax first: raise the cash if you need to, or ask the host." : "Draw your card, or record the one you drew, first.");
+      // Ending the turn anyway skips a deed or a doubles roll, never the roll itself.
+      if (t.canRoll && !t.rolled) no("You haven't rolled yet.");
       if (m.force) return;
       if (l && !l.done) no("Settle this square first, or end the turn anyway.");
-      if (t.canRoll && !t.rolled) no("You haven't rolled yet.");
       if (t.canRoll && t.rolled && !p.inJail) no("You rolled doubles: roll again.");
       return;
     case "buy_shares": case "sell_shares":
@@ -123,9 +132,12 @@ export function authorize(s, seat, m, { roll = true } = {}) {
       }
       return;
     case "bid": if (!m.amount) no("Enter a bid."); openAuction(s, m.auction); return;
-    case "close_auction": case "cancel_auction":
-      if (openAuction(s, m.auction).sellerId !== seat) no("Only the seller can do that.");
+    case "close_auction": case "cancel_auction": {
+      const seller = openAuction(s, m.auction).sellerId;
+      if (seller === E.BANK) no("The host closes the bank's auctions.");
+      if (seller !== seat) no("Only the seller can do that.");
       return;
+    }
     case "sign": case "withdraw": case "vote":
       if (!s.filings.some(f => f.id === m.filing)) no("That deal is gone.");
       return;
@@ -144,11 +156,13 @@ export function authorize(s, seat, m, { roll = true } = {}) {
 }
 
 /** Apply an authorized move for `seat`. The engine checks the rest (cash, sets, the bank's limits). */
-export function applyMove(s, seat, m, rng = Math.random) {
+export function applyMove(s, seat, m, rng = null) {
   switch (m.type) {
-    case "roll": { const [a, b] = m.d1 ? [m.d1, m.d2] : E.rollTwoDice(rng); return E.rollDice(s, a, b); }
+    // The app's dice come from the table's own draws (or a test's rng); real dice are typed in.
+    case "roll": return m.d1 ? E.rollDice(s, m.d1, m.d2) : E.rollTableDice(s, rng);
     case "buy_landing": return E.buyProperty(s, seat, s.turn.landing.propertyId);
     case "pass": return E.waiveLanding(s, "passed");
+    case "auction_landing": return E.openAuction(s, { sellerId: E.BANK, propertyId: s.turn.landing.propertyId, mode: "public" });
     case "pay_rent": return E.payLandingRent(s, { passId: m.pass || null });
     case "pay_tax": return E.payLandingTax(s);
     case "collect_pot": return E.collectPot(s, seat);
@@ -184,19 +198,27 @@ export function applyMove(s, seat, m, rng = Math.random) {
   }
 }
 
+/** The squares a printed card sends a token to: GO, Illinois, St. Charles, Boardwalk, and the railroads and utilities ("the nearest"). */
+export const CARD_SQUARES = Object.freeze([0, 5, 11, 12, 15, 24, 25, 28, 35, 39]);
+
 /**
- * A move the host approves first even when moves apply at once: a printed card read out for more than any
- * real card pays. Returns the reason, or null.
+ * A move the host approves first even when moves apply at once: what a device could otherwise pick for
+ * itself. A printed card for more than any real card pays, or to a square no card names; any card read
+ * out at a table that draws from the app's decks (`cards: "app"`); and dice typed in at a table whose
+ * players roll the app's dice (`roll`). Returns the reason, or null.
  */
-export function needsHost(s, seat, m) {
+export function needsHost(s, seat, m, { roll = true, cards = "physical" } = {}) {
   if (m?.type === "card" && Object.hasOwn(CARD_LIMITS, m.kind) && (m.amount || 0) > CARD_LIMITS[m.kind]) {
     return `${m.kind === "collect" ? "collecting" : "collecting from each player"} ${E.money(m.amount)} is more than a printed card pays`;
   }
+  if (m?.type === "card" && m.kind === "move_to" && !CARD_SQUARES.includes(m.square)) return `no printed card sends a token to ${SQUARES[m.square]?.name || "that square"}`;
+  if ((m?.type === "card" || m?.type === "card_read") && cards === "app") return "this table draws its cards from the app's decks";
+  if (m?.type === "roll" && m.d1 && roll) return "dice typed in, at a table where players roll the app's dice";
   return null;
 }
 
 /** Check and apply in one step: what the host runs for a device's move. */
-export function playMove(s, seat, raw, { roll = true, rng = Math.random } = {}) {
+export function playMove(s, seat, raw, { roll = true, rng = null } = {}) {
   const m = normalizeMove(raw);
   authorize(s, seat, m, { roll });
   return applyMove(s, seat, m, rng);
@@ -210,6 +232,7 @@ export function describeMove(s, seat, m) {
     case "roll": return m.d1 ? `${name} rolls ${m.d1} and ${m.d2}` : `${name} rolls the dice`;
     case "buy_landing": { const d = s.turn.landing?.propertyId; return `${name} buys ${deedName(d)} for ${E.money(DEED[d]?.price || 0)}`; }
     case "pass": return `${name} passes on ${deedName(s.turn.landing?.propertyId)}`;
+    case "auction_landing": return `${name} passes on ${deedName(s.turn.landing?.propertyId)} and the bank auctions it`;
     case "pay_rent": return `${name} pays the rent on ${deedName(s.turn.landing?.propertyId)}${m.pass ? " with a rent-free pass" : ""}`;
     case "pay_tax": return `${name} pays the tax`;
     case "collect_pot": return `${name} collects Free Parking`;

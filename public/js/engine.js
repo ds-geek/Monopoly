@@ -14,6 +14,14 @@ export const SCHEMA_VERSION = 8;
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 8;
 export const PLAYER_COLORS = Object.freeze(["#ef4444", "#3b82f6", "#22c55e", "#eab308", "#a855f7", "#f97316", "#06b6d4", "#f472b6"]);
+/** AI players (R-31): the app plays the seat, through the same moves a player's own device may make. */
+export const BOT_LEVELS = Object.freeze({
+  easy: Object.freeze({ label: "Easy", blurb: "buys what it likes, rarely builds, never deals" }),
+  normal: Object.freeze({ label: "Normal", blurb: "keeps a cash cushion, builds on its colour sets, deals for a missing deed" }),
+  hard: Object.freeze({ label: "Hard", blurb: "values every deed, builds fast, offers deals for sets" })
+});
+export const isBot = p => Boolean(p?.bot && Object.hasOwn(BOT_LEVELS, String(p.bot.level)));
+const botField = level => (level == null || level === "" || level === false ? null : Object.hasOwn(BOT_LEVELS, String(level)) ? { level: String(level) } : fail("Choose an AI level: easy, normal or hard."));
 export const REGULATOR_MODES = Object.freeze({
   classic: { label: "Classic", approve: 0.10, conditional: 0.40, odds: "10% approved · 40% conditional · 50% rejected" },
   relaxed: { label: "Relaxed", approve: 0.30, conditional: 0.50, odds: "30% approved · 50% conditional · 20% rejected" },
@@ -111,6 +119,25 @@ function log(s, type, text, meta = {}) {
  * Run one transaction on a copy of the state and validate the result. Once the game is over only
  * record-keeping (notes, rulings, headlines) is allowed; undo is the way back into play.
  */
+/**
+ * The table's own random numbers (R-06: no rerolls). The generator's state is kept in the game, so undoing
+ * a roll, a filing or an end of turn and doing it again draws the same numbers. It never leaves the host
+ * (live.js leaves it out of what devices get), so nobody can work out a roll or a ruling before it happens.
+ */
+function tableRng(s) {
+  if (!Number.isInteger(s.seed) || s.seed < 0 || s.seed > 0xffffffff) s.seed = Math.floor(Math.random() * 0x100000000) >>> 0;
+  return () => {
+    s.seed = (s.seed + 0x6d2b79f5) >>> 0;
+    let t = s.seed;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+/** A caller's own generator (tests, simulations), or the table's. */
+const drawWith = (s, rng) => (typeof rng === "function" ? rng : tableRng(s));
+const freshSeed = () => Math.floor(Math.random() * 0x100000000) >>> 0;
+
 export function act(state, mutator, { afterEnd = false } = {}) {
   if (state.ended && !afterEnd) fail("The game is over. Undo the last step to keep playing.");
   const s = clone(state);
@@ -292,7 +319,9 @@ function listStock(ticker, companyId, price) {
 }
 
 export function createGame(names, options = {}) {
-  const clean = names.map(cleanName).filter(Boolean);
+  // options.bots lines up with names: an AI level for a seat the app plays, or nothing for a person.
+  const seats = names.map((name, i) => ({ name: cleanName(name), bot: botField(options.bots?.[i]) })).filter(x => x.name);
+  const clean = seats.map(x => x.name);
   if (clean.length < MIN_PLAYERS || clean.length > MAX_PLAYERS) fail(`Boardroom Chaos needs ${MIN_PLAYERS} to ${MAX_PLAYERS} players.`);
   if (new Set(clean.map(n => n.toLowerCase())).size !== clean.length) fail("Player names must be different.");
   const settings = { ...DEFAULT_SETTINGS };
@@ -304,12 +333,16 @@ export function createGame(names, options = {}) {
 
   const tickers = new Set();
   const players = clean.map((name, index) => makePlayer(`P${index + 1}`, name, PLAYER_COLORS[index], makeTicker(name, index, tickers), settings.startingCash));
+  players.forEach((p, i) => { if (seats[i].bot) p.bot = seats[i].bot; });
   const startPrice = listingPrice(settings.startingCash);
   const bankCash = Math.max(5000, BANK_RULES.totalCash - players.length * settings.startingCash);
   const s = {
     schemaVersion: SCHEMA_VERSION,
     rulebookVersion: RULEBOOK_VERSION,
     id: `game-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    // The table's draws (tableRng) and the AI players' private salt: both stay on the host.
+    seed: Number.isInteger(options.seed) ? options.seed >>> 0 : freshSeed(),
+    secret: Number.isInteger(options.secret) ? options.secret >>> 0 : freshSeed(),
     name: String(options.name || "Boardroom Chaos").trim().slice(0, 60) || "Boardroom Chaos",
     createdAt: nowIso(),
     updatedAt: nowIso(),
@@ -338,15 +371,17 @@ export function createGame(names, options = {}) {
     ledger: []
   };
   s.bank.rateHistory.push(bankQuote(s).rate);
-  log(s, "game_created", `New game for ${clean.join(", ")}. Everyone starts with ${money(settings.startingCash)}; regulator: ${REGULATOR_MODES[settings.regulator].label}.`);
+  const bots = players.filter(isBot);
+  log(s, "game_created", `New game for ${clean.join(", ")}. Everyone starts with ${money(settings.startingCash)}; regulator: ${REGULATOR_MODES[settings.regulator].label}.${bots.length ? ` The app plays ${bots.map(p => p.name).join(" and ")}.` : ""}`);
   validate(s);
   return s;
 }
 
 /** A late arrival joins at the end of the turn order with starting cash from the bank and a fresh listing. */
-export function addPlayer(state, name) {
+export function addPlayer(state, name, { bot = null } = {}) {
   return act(state, s => {
     const clean = cleanName(name);
+    const ai = botField(bot);
     if (!clean) fail("Enter the new player's name.");
     if (s.players.length >= MAX_PLAYERS) fail(`A game has at most ${MAX_PLAYERS} seats, counting players who are out.`);
     if (s.players.some(p => p.name.toLowerCase() === clean.toLowerCase())) fail("Player names must be different.");
@@ -356,10 +391,24 @@ export function addPlayer(state, name) {
     const color = PLAYER_COLORS.find(c => !s.players.some(p => p.color === c)) || PLAYER_COLORS[s.players.length % PLAYER_COLORS.length];
     const ticker = makeTicker(clean, s.players.length, new Set(Object.values(s.stocks).map(st => st.ticker)));
     s.players.push(makePlayer(id, clean, color, ticker, 0));
+    if (ai) s.players.at(-1).bot = ai;
     pay(s, BANK, id, s.settings.startingCash);
     const price = listingPrice(s.settings.startingCash);
     s.stocks[id] = listStock(ticker, id, price);
-    log(s, "player_joined", `${clean} joined the game with ${money(s.settings.startingCash)} from the bank and lists ${ticker} at ${sharePrice(price)}.`, { playerId: id });
+    log(s, "player_joined", `${clean} joined the game${ai ? ` as an AI player (${BOT_LEVELS[ai.level].label.toLowerCase()})` : ""} with ${money(s.settings.startingCash)} from the bank and lists ${ticker} at ${sharePrice(price)}.`, { playerId: id, bot: ai?.level || null });
+  });
+}
+
+/** Hand a seat to the AI (a level) or give it back to a person (null): someone leaves the table, or comes back (R-31). */
+export function setBot(state, playerId, level) {
+  return act(state, s => {
+    const p = getPlayer(s, playerId);
+    if (!isActive(p)) fail(`${p.name} is out of the game.`);
+    const ai = botField(level);
+    if ((p.bot?.level || null) === (ai?.level || null)) return;
+    const was = isBot(p);
+    if (ai) p.bot = ai; else delete p.bot;
+    log(s, "bot", ai ? `${was ? `The AI now plays ${p.name} at ${BOT_LEVELS[ai.level].label.toLowerCase()}` : `The app's AI takes over ${p.name} (${BOT_LEVELS[ai.level].label.toLowerCase()})`}.` : `${p.name} is played by a person again.`, { playerId, level: ai?.level || null });
   });
 }
 
@@ -379,12 +428,13 @@ export function rentFor(s, id, diceTotal = 0) {
     return ownsWholeGroup(s, id) ? { total: p.rents[0] * 2, note: "Full colour group (double rent)" } : { total: p.rents[0], note: "Base rent" };
   }
   if (p.kind === "railroad") {
-    const count = DEEDS.filter(d => d.kind === "railroad" && !s.props[d.id].mortgaged && signature(prop(s, d.id)) === sig).length;
+    // Mortgaged railroads still count towards the number owned (ordinary rules, R-00); they just collect nothing themselves.
+    const count = DEEDS.filter(d => d.kind === "railroad" && signature(prop(s, d.id)) === sig).length;
     return { total: [0, 25, 50, 100, 200][count], note: `${count} railroad${count > 1 ? "s" : ""}` };
   }
   const dice = whole(diceTotal);
   if (dice < 2 || dice > 12) fail("Utility rent needs the dice total (2–12).", "NEEDS_DICE");
-  const count = DEEDS.filter(d => d.kind === "utility" && !s.props[d.id].mortgaged && signature(prop(s, d.id)) === sig).length;
+  const count = DEEDS.filter(d => d.kind === "utility" && signature(prop(s, d.id)) === sig).length;
   const multiplier = count >= 2 ? 10 : 4;
   return { total: multiplier * dice, note: `${multiplier}× dice (${dice})` };
 }
@@ -420,9 +470,13 @@ function collectRevenue(s, companyId, amount) {
 function applyRent(s, visitorId, id, diceTotal, pass = null) {
   const visitor = getPlayer(s, visitorId);
   if (!isActive(visitor)) fail(`${visitor.name} is not in the game.`);
-  const quote = rentQuote(s, visitorId, id, diceTotal, pass ? [pass.grantorId] : []);
-  const passNote = pass ? `, rent-free pass from ${nameOf(s, pass.grantorId)}` : "";
-  if (pass) { pass.used = true; pass.usedRound = s.round; }
+  // A rent-free pass is spent only when it saves something: where no rent is owed, it stays unused.
+  const full = rentQuote(s, visitorId, id, diceTotal);
+  const freed = pass ? rentQuote(s, visitorId, id, diceTotal, [pass.grantorId]) : full;
+  const passUsed = Boolean(pass) && freed.total < full.total;
+  const quote = { ...(passUsed ? freed : full), passUsed };
+  const passNote = passUsed ? `, rent-free pass from ${nameOf(s, pass.grantorId)}` : "";
+  if (passUsed) { pass.used = true; pass.usedRound = s.round; }
   if (!quote.total) { log(s, "rent", `${visitor.name} owes no rent on ${deed(id).name} (${quote.note}${passNote}).`, { visitorId, propertyId: id, total: 0 }); return quote; }
   debit(s, visitorId, quote.total);
   for (const split of quote.splits) if (split.amount) collectRevenue(s, split.id, split.amount);
@@ -445,7 +499,12 @@ function takePass(s, visitorId, id, passId) {
 }
 
 export function payRent(state, visitorId, id, diceTotal = 0, { passId = null } = {}) {
-  return act(state, s => applyRent(s, visitorId, id, diceTotal, takePass(s, visitorId, id, passId)));
+  return act(state, s => {
+    const quote = applyRent(s, visitorId, id, diceTotal, takePass(s, visitorId, id, passId));
+    // Rent recorded by hand (the clerk, the table) settles the visitor's open landing on that deed, so it isn't charged twice.
+    const l = s.turn.landing;
+    if (s.turn.playerId === visitorId && l?.kind === "rent" && l.propertyId === id) resolveLanding(s, quote.passUsed ? "paid with a rent-free pass" : "paid", ["rent"]);
+  });
 }
 
 /* ------------------------------------------------------------------ simple money actions ------------------------------------------------------------------ */
@@ -454,6 +513,8 @@ export function transfer(state, fromId, toId, amount, memo = "") {
   const value = whole(amount);
   if (value <= 0) fail("Enter a positive amount.");
   if (fromId === toId) fail("Choose two different parties.");
+  // Money leaves Free Parking only as the jackpot, which pays the jackpot tax and settles the landing.
+  if (fromId === POT) fail("Free Parking pays out only as the jackpot, to the player who lands there: use Collect Free Parking.");
   return act(state, s => {
     pay(s, fromId, toId, value);
     log(s, "transfer", `${capital(nameOf(s, fromId))} paid ${nameOf(s, toId)} ${money(value)}${memo ? ` — ${memo}` : ""}.`, { fromId, toId, amount: value, memo });
@@ -492,17 +553,23 @@ export function collectPot(state, playerId) {
     if (!isActive(p)) fail(`${p.name} is not in the game.`);
     if (!s.settings.freeParking) fail("The Free Parking jackpot is off in this game.");
     if (s.pot <= 0) fail("The Free Parking pot is empty.");
+    // The jackpot goes to the player who lands on Free Parking: the one whose landing there is open, or,
+    // when nobody's is, a player still standing on it.
+    const l = s.turn.landing;
+    const open = l?.kind === "parking" && !l.done;
+    if (open && s.turn.playerId !== p.id) fail(`${currentPlayer(s).name} just landed on Free Parking: the jackpot is theirs.`);
+    if (!open && p.position !== PARKING_INDEX) fail(`Only a player who lands on Free Parking collects the jackpot, and ${p.name} isn't on it.`);
     const amount = s.pot;
     if (s.settings.jackpotTax) {
       const { tax, net } = jackpotTax(amount);
       pay(s, POT, p.id, net);
       pay(s, POT, BANK, tax);
-      if (s.turn.playerId === p.id) resolveLanding(s, "collected", ["parking"]);
+      resolveLanding(s, "collected", ["parking"]);
       log(s, "jackpot", `${p.name} hit the Free Parking jackpot: ${money(amount)}, less ${money(tax)} jackpot tax, so ${money(net)} collected!`, { playerId, amount, tax, net });
       return;
     }
     pay(s, POT, p.id, amount);
-    if (s.turn.playerId === p.id) resolveLanding(s, "collected", ["parking"]);
+    resolveLanding(s, "collected", ["parking"]);
     log(s, "jackpot", `${p.name} hit the Free Parking jackpot: ${money(amount)}!`, { playerId, amount });
   });
 }
@@ -514,6 +581,7 @@ function buyFromBank(s, playerId, id, price) {
   const buyer = getPlayer(s, playerId);
   if (!isActive(buyer)) fail("Only an active company can buy property.");
   if (ownersOf(p).length) fail(`${p.name} is already owned.`);
+  if (auctionFor(s, p.id)) fail(`${p.name} is up for auction: the best bid buys it when the auction closes.`);
   const amount = whole(price ?? p.price);
   if (amount <= 0) fail("The price must be positive.");
   pay(s, playerId, BANK, amount);
@@ -539,8 +607,9 @@ export function recordAuction(state, id, winnerId, price) {
 
 /* ------------------------------------------------------------------ property auctions ------------------------------------------------------------------ */
 
-/** What the bank keeps from the seller when a property sells at auction (R-29). */
+/** What the bank keeps from the seller when a property sells at auction (R-29). The bank's own auctions pay no fee. */
 export const AUCTION_FEES = Object.freeze({ public: 0.05, silent: 0.2 });
+export const auctionFee = a => (a?.sellerId === BANK ? 0 : AUCTION_FEES[a?.mode] || 0);
 export const AUCTION_NAMES = Object.freeze({ public: "public auction", silent: "silent auction" });
 const AUCTION_STATUSES = new Set(["open", "sold", "unsold", "cancelled", "void"]);
 
@@ -569,6 +638,11 @@ export const sealedBidders = (s, auction) => s.players.filter(p => auction.bids.
 /** The bid to beat at a public auction; silent auctions keep theirs sealed until the close. */
 export const highBid = auction => rankedBids(auction)[0] || null;
 
+/** A company that leaves the game takes its bids with it: nobody has to beat a bid that can never be paid. */
+function dropBids(s, playerId) {
+  for (const a of openAuctions(s)) a.bids = a.bids.filter(b => b.playerId !== playerId);
+}
+
 function voidAuctions(s, test, note) {
   for (const a of openAuctions(s)) if (test(a)) { a.status = "void"; a.closedRound = s.round; a.note = note; log(s, "auction_closed", `The auction for ${deed(a.propertyId).name} is off: ${note}.`, { auctionId: a.id }); }
 }
@@ -579,6 +653,7 @@ function voidAuctions(s, test, note) {
  * bank keeps 20%. Every other active player may bid; the reserve is the lowest price the seller accepts.
  */
 export function openAuction(state, { sellerId, propertyId, mode = "public", reserve = 0 }) {
+  if (sellerId === BANK) return openBankAuction(state, { propertyId, mode, reserve });
   return act(state, s => {
     const seller = getPlayer(s, sellerId);
     if (!isActive(seller)) fail(`${seller.name} is not in the game.`);
@@ -601,6 +676,29 @@ export function openAuction(state, { sellerId, propertyId, mode = "public", rese
 }
 
 const others = (s, id) => activePlayers(s).filter(p => p.id !== id);
+
+/**
+ * The bank auctions a deed nobody owns (R-31): a player who lands on it passes, and everyone, the lander
+ * and the app's AI players included, may bid. The winner pays the bank; there is no fee. Opened from the
+ * landing, it settles the landing, and while it runs the deed can't be bought over the counter.
+ */
+function openBankAuction(state, { propertyId, mode = "public", reserve = 0 }) {
+  return act(state, s => {
+    if (!Object.hasOwn(AUCTION_FEES, String(mode))) fail("Choose a public or a silent auction.");
+    const p = prop(s, propertyId);
+    if (ownersOf(p).length) fail(`${p.name} is owned: only its owner can put it up for auction.`);
+    if (auctionFor(s, p.id)) fail(`${p.name} is already up for auction.`);
+    const floor = whole(reserve);
+    if (floor < 0 || floor > 100_000) fail("Enter a reserve of $0 or more.");
+    if (!activePlayers(s).length) fail("Nobody is left to bid.");
+    const auction = { id: nextId(s, "auc"), propertyId: p.id, sellerId: BANK, pct: 100, mode, reserve: floor, round: s.round, bids: [], seq: 0, status: "open" };
+    s.auctions = [auction, ...(s.auctions || []).filter(a => a.status === "open"), ...(s.auctions || []).filter(a => a.status !== "open").slice(0, 20)];
+    const landing = s.turn.landing;
+    const lander = landing?.kind === "buy" && !landing.done && landing.propertyId === p.id ? currentPlayer(s) : null;
+    if (lander) resolveLanding(s, "up for auction", ["buy"]);
+    log(s, "auction_open", `${lander ? `${lander.name} passed on ${p.name}: the bank` : "The bank"} puts it up for a ${AUCTION_NAMES[mode]} (list price ${money(p.price)}${floor ? `, reserve ${money(floor)}` : ""}). Everyone may bid${mode === "silent" ? " once, in secret" : ""}; the best bid buys it from the bank.`, { auctionId: auction.id, propertyId: p.id });
+  });
+}
 
 /** Bid at an open auction: at a public one, more than the current high bid; at a silent one, a sealed bid that replaces your last. */
 export function placeBid(state, auctionId, bidderId, amount) {
@@ -635,6 +733,7 @@ export function placeBid(state, auctionId, bidderId, amount) {
 export function closeAuction(state, auctionId) {
   return act(state, s => {
     const auction = findAuction(s, auctionId);
+    if (auction.sellerId === BANK) { closeBankAuction(s, auction); return; }
     const p = prop(s, auction.propertyId);
     const seller = getPlayer(s, auction.sellerId);
     const pct = Math.min(auction.pct, ownedPct(p, auction.sellerId));
@@ -645,11 +744,13 @@ export function closeAuction(state, auctionId) {
       return;
     }
     if (p.kind === "street" && groupHasBuildings(s, p.group)) fail(`Sell the buildings on the ${p.group} group first: ${p.name} can't change hands while its group has buildings.`);
+    // A mortgaged deed changes hands with the 10% mortgage interest, paid by the buyer to the bank (as in a trade).
+    const interest = p.mortgaged ? whole(p.mortgage * 0.1 * pct / 100) : 0;
     const ranked = rankedBids(auction);
     const passed = [];
     const win = ranked.find(b => {
       const bidder = s.players.find(x => x.id === b.playerId);
-      const ok = Boolean(bidder) && isActive(bidder) && bidder.cash >= b.amount;
+      const ok = Boolean(bidder) && isActive(bidder) && bidder.cash >= b.amount + interest;
       if (!ok) passed.push(b);
       return ok;
     });
@@ -663,6 +764,7 @@ export function closeAuction(state, auctionId) {
     const fee = whole(win.amount * AUCTION_FEES[auction.mode]);
     pay(s, win.playerId, seller.id, win.amount);
     pay(s, seller.id, BANK, fee);
+    if (interest) pay(s, win.playerId, BANK, interest);
     const owners = ownersOf(p).map(o => ({ ...o }));
     const from = owners.find(o => o.id === seller.id);
     from.pct -= pct;
@@ -671,8 +773,38 @@ export function closeAuction(state, auctionId) {
     setOwners(s, p.id, owners);
     Object.assign(auction, { status: "sold", winnerId: win.playerId, price: win.amount, fee });
     const share = pct < 100 ? `${round2(pct)}% of ` : "";
-    log(s, "auction_closed", `${nameOf(s, win.playerId)} won ${share}${p.name} for ${money(win.amount)} at a ${AUCTION_NAMES[auction.mode]}. The bank kept ${money(fee)} (${Math.round(AUCTION_FEES[auction.mode] * 100)}%), so ${seller.name} nets ${money(win.amount - fee)}.${passedText}${sealed}`, { auctionId, winnerId: win.playerId, price: win.amount, fee });
+    log(s, "auction_closed", `${nameOf(s, win.playerId)} won ${share}${p.name} for ${money(win.amount)} at a ${AUCTION_NAMES[auction.mode]}. The bank kept ${money(fee)} (${Math.round(AUCTION_FEES[auction.mode] * 100)}%), so ${seller.name} nets ${money(win.amount - fee)}.${interest ? ` ${nameOf(s, win.playerId)} also paid ${money(interest)} mortgage interest to the bank.` : ""}${passedText}${sealed}`, { auctionId, winnerId: win.playerId, price: win.amount, fee, interest });
   });
+}
+
+/** Close a bank auction: the best bid that can still be paid buys the deed from the bank; unsold, it stays the bank's. */
+function closeBankAuction(s, auction) {
+  const p = prop(s, auction.propertyId);
+  auction.closedRound = s.round;
+  if (ownersOf(p).length) {
+    auction.status = "void"; auction.note = `${p.name} is no longer the bank's`;
+    log(s, "auction_closed", `The auction for ${p.name} is off: ${auction.note}.`, { auctionId: auction.id });
+    return;
+  }
+  const ranked = rankedBids(auction);
+  const passed = [];
+  const win = ranked.find(b => {
+    const bidder = s.players.find(x => x.id === b.playerId);
+    const ok = Boolean(bidder) && isActive(bidder) && bidder.cash >= b.amount;
+    if (!ok) passed.push(b);
+    return ok;
+  });
+  const sealed = auction.mode === "silent" && ranked.length ? ` Sealed bids: ${ranked.map(b => `${nameOf(s, b.playerId)} ${money(b.amount)}`).join(", ")}.` : "";
+  const passedText = passed.length ? ` ${passed.map(b => nameOf(s, b.playerId)).join(" and ")} couldn't pay and ${passed.length === 1 ? "was" : "were"} passed over.` : "";
+  if (!win) {
+    auction.status = "unsold";
+    log(s, "auction_closed", `${p.name} didn't sell (${ranked.length ? "no bid could be paid" : "no bids"}): it stays with the bank.${passedText}${sealed}`, { auctionId: auction.id });
+    return;
+  }
+  pay(s, win.playerId, BANK, win.amount);
+  setOwners(s, p.id, [{ id: win.playerId, pct: 100 }]);
+  Object.assign(auction, { status: "sold", winnerId: win.playerId, price: win.amount, fee: 0 });
+  log(s, "auction_closed", `${nameOf(s, win.playerId)} won ${p.name} for ${money(win.amount)} at the bank's ${AUCTION_NAMES[auction.mode]} (list price ${money(p.price)}).${passedText}${sealed}`, { auctionId: auction.id, winnerId: win.playerId, price: win.amount, fee: 0 });
 }
 
 /** The seller can call an auction off until the first bid; after that it runs to the close (the reserve protects them). */
@@ -683,7 +815,7 @@ export function cancelAuction(state, auctionId, byId = null) {
     // A seller can't fish for prices: once someone bids, the auction runs to its close (every bid met the reserve).
     if (auction.bids.length) fail(`Bids are in on ${deed(auction.propertyId).name}, so the auction can't be called off: close it and the best bid wins.`);
     auction.status = "cancelled"; auction.closedRound = s.round;
-    log(s, "auction_closed", `${nameOf(s, auction.sellerId)} called off the auction for ${deed(auction.propertyId).name}.`, { auctionId });
+    log(s, "auction_closed", `${auction.sellerId === BANK ? "The bank" : nameOf(s, auction.sellerId)} called off the auction for ${deed(auction.propertyId).name}.`, { auctionId });
   });
 }
 
@@ -711,6 +843,9 @@ export function changeBuildings(state, id, delta) {
     if (![1, -1].includes(delta)) fail("Build or sell one building at a time.");
     if (!ownsWholeGroup(s, id)) fail(`You need the whole ${p.group} group, with identical ownership, to build.`);
     if (delta > 0 && groupOnAuction(s, p.group)) fail(`A ${p.group} property is up for auction: no building in the group until it closes.`);
+    // Rent is owed as it stood when the token landed: the group's buildings wait until that rent is paid.
+    const due = s.turn.landing;
+    if (due?.kind === "rent" && !due.done && deed(due.propertyId).group === p.group) fail(`${currentPlayer(s).name} owes rent on ${deed(due.propertyId).name}: build or sell in the ${p.group} group once it is paid.`);
     const group = DEEDS.filter(d => d.kind === "street" && d.group === p.group).map(d => prop(s, d.id));
     if (group.some(g => g.mortgaged)) fail("Unmortgage every property in the group before building.");
     const target = p.buildings + delta;
@@ -762,7 +897,7 @@ function landOn(s, p, index) {
   if (square.kind === "gotojail") { sendToJail(s, p, "landed on Go to Jail"); return; }
   if (OWNABLE_KINDS.has(square.kind)) {
     const live = prop(s, square.id);
-    if (!ownersOf(live).length) Object.assign(landing, { kind: "buy", propertyId: square.id, done: false });
+    if (!ownersOf(live).length) Object.assign(landing, auctionFor(s, square.id) ? { kind: "auction", propertyId: square.id } : { kind: "buy", propertyId: square.id, done: false });
     else if (soleOwner(live, p.id)) Object.assign(landing, { kind: "own", propertyId: square.id });
     else if (live.mortgaged) Object.assign(landing, { kind: "mortgaged", propertyId: square.id });
     else Object.assign(landing, { kind: "rent", propertyId: square.id, done: false });
@@ -774,6 +909,8 @@ function landOn(s, p, index) {
   if (s.turn.playerId === p.id) s.turn.landing = landing;
   log(s, "move", `${p.name} landed on ${square.name}.`, { playerId: p.id, square: index });
 }
+
+const PARKING_INDEX = SQUARES.findIndex(square => square.kind === "parking");
 
 function advanceBy(s, p, steps) {
   const from = p.position;
@@ -795,41 +932,49 @@ export const rollTwoDice = (rng = Math.random) => [1 + Math.floor(rng() * 6), 1 
 
 /** Apply a dice roll (virtual or typed in from real dice) for the active player. */
 export function rollDice(state, a, b) {
-  return act(state, s => {
-    if (s.ended) fail("The game is over.");
-    const d1 = whole(a), d2 = whole(b);
-    if (![d1, d2].every(d => d >= 1 && d <= 6)) fail("Each die shows 1 to 6.");
-    const p = currentPlayer(s);
-    if (!s.turn.canRoll) fail(`${p.name} has already rolled. End the turn first.`);
-    const open = s.turn.landing;
-    if (open && !open.done) fail(`Settle ${SQUARES[open.square].name} first (or skip it), then roll again.`, "LANDING_OPEN");
-    const doubles = d1 === d2;
-    s.turn.rolled = true;
-    s.turn.dice = [d1, d2];
-    s.turn.landing = null;
-    log(s, "roll", `${p.name} rolled ${d1} + ${d2} = ${d1 + d2}${doubles ? " (doubles)" : ""}.`, { playerId: p.id, dice: [d1, d2] });
-    if (p.inJail) {
-      s.turn.canRoll = false;
-      if (doubles) {
-        p.inJail = false; p.jailTries = 0;
-        log(s, "jail", `${p.name} rolled doubles and walked out of Jail.`, { playerId: p.id });
-        advanceBy(s, p, d1 + d2);
-        return;
-      }
-      p.jailTries += 1;
-      if (p.jailTries < 3) { s.turn.landing = { square: JAIL_INDEX, kind: "jailed", done: true }; log(s, "jail", `${p.name} stays in Jail (attempt ${p.jailTries} of 3).`); return; }
+  return act(state, s => applyRoll(s, a, b));
+}
+
+/** Roll the app's dice for the active player, from the table's own draws: undo and roll again gives the same dice. */
+export function rollTableDice(state, rng = null) {
+  // A roll that isn't allowed fails as a whole, so it leaves the table's draws where they were.
+  return act(state, s => applyRoll(s, ...rollTwoDice(drawWith(s, rng))));
+}
+
+function applyRoll(s, a, b) {
+  if (s.ended) fail("The game is over.");
+  const d1 = whole(a), d2 = whole(b);
+  if (![d1, d2].every(d => d >= 1 && d <= 6)) fail("Each die shows 1 to 6.");
+  const p = currentPlayer(s);
+  if (!s.turn.canRoll) fail(`${p.name} has already rolled. End the turn first.`);
+  const open = s.turn.landing;
+  if (open && !open.done) fail(`Settle ${SQUARES[open.square].name} first (or skip it), then roll again.`, "LANDING_OPEN");
+  const doubles = d1 === d2;
+  s.turn.rolled = true;
+  s.turn.dice = [d1, d2];
+  s.turn.landing = null;
+  log(s, "roll", `${p.name} rolled ${d1} + ${d2} = ${d1 + d2}${doubles ? " (doubles)" : ""}.`, { playerId: p.id, dice: [d1, d2] });
+  if (p.inJail) {
+    s.turn.canRoll = false;
+    if (doubles) {
       p.inJail = false; p.jailTries = 0;
-      settleBail(s, p, "after three failed attempts");
+      log(s, "jail", `${p.name} rolled doubles and walked out of Jail.`, { playerId: p.id });
       advanceBy(s, p, d1 + d2);
       return;
     }
-    if (doubles) {
-      s.turn.doubles += 1;
-      if (s.turn.doubles >= 3) { sendToJail(s, p, "three doubles in a row"); return; }
-    }
-    s.turn.canRoll = doubles;
+    p.jailTries += 1;
+    if (p.jailTries < 3) { s.turn.landing = { square: JAIL_INDEX, kind: "jailed", done: true }; log(s, "jail", `${p.name} stays in Jail (attempt ${p.jailTries} of 3).`); return; }
+    p.inJail = false; p.jailTries = 0;
+    settleBail(s, p, "after three failed attempts");
     advanceBy(s, p, d1 + d2);
-  });
+    return;
+  }
+  if (doubles) {
+    s.turn.doubles += 1;
+    if (s.turn.doubles >= 3) { sendToJail(s, p, "three doubles in a row"); return; }
+  }
+  s.turn.canRoll = doubles;
+  advanceBy(s, p, d1 + d2);
 }
 
 function settleBail(s, p, reason) {
@@ -875,12 +1020,18 @@ export function useJailCard(state, playerId) {
   });
 }
 
-/** Manual correction or card movement: put a token on a square. */
+/** A square given as a number 0–39. A missing or unreadable one is refused, never read as GO (square 0). */
+function squareIndex(value) {
+  const n = typeof value === "number" ? value : typeof value === "string" && /^\s*\d{1,2}\s*$/.test(value) ? Number(value) : NaN;
+  if (!Number.isInteger(n) || n < 0 || n >= BOARD_SIZE) fail("Choose a square on the board.");
+  return n;
+}
+
+/** Manual correction or card movement: put a token on a square. With collectGo, a square behind the token means it went round past GO. */
 export function moveTo(state, playerId, index, { collectGo = true } = {}) {
   return act(state, s => {
     const p = getPlayer(s, playerId);
-    const target = whole(index);
-    if (target < 0 || target >= BOARD_SIZE) fail("Choose a square on the board.");
+    const target = squareIndex(index);
     if (collectGo && target < p.position) salary(s, p, target === 0 ? "advanced to GO" : "passed GO");
     if (p.inJail && target !== JAIL_INDEX) { p.inJail = false; p.jailTries = 0; }
     landOn(s, p, target);
@@ -898,14 +1049,16 @@ export function payLandingTax(state) {
   });
 }
 
-export function payLandingRent(state, { passId = null } = {}) {
+export function payLandingRent(state, { passId = null, diceTotal = null } = {}) {
   return act(state, s => {
     const landing = s.turn.landing;
     if (landing?.kind !== "rent" || landing.done) fail("No rent is waiting.");
     const p = currentPlayer(s);
     const pass = takePass(s, p.id, landing.propertyId, passId);
-    applyRent(s, p.id, landing.propertyId, s.turn.dice ? s.turn.dice[0] + s.turn.dice[1] : 0, pass);
-    resolveLanding(s, pass ? "paid with a rent-free pass" : "paid", ["rent"]);
+    // A utility's rent needs a dice total: the roll that brought the token here, or one given (a token moved by hand).
+    const dice = whole(diceTotal) || (s.turn.dice ? s.turn.dice[0] + s.turn.dice[1] : 0);
+    const quote = applyRent(s, p.id, landing.propertyId, dice, pass);
+    resolveLanding(s, quote.passUsed ? "paid with a rent-free pass" : "paid", ["rent"]);
   });
 }
 
@@ -913,9 +1066,13 @@ export function waiveLanding(state, reason = "waived") {
   return act(state, s => {
     const landing = s.turn.landing;
     if (!landing || landing.done) fail("Nothing is waiting on this square.");
-    resolveLanding(s, reason);
+    // The reason is free text (the clerk words it): it is kept as such, never as the outcome token,
+    // which a save may only hold plain (a reason like "owner didn't ask" made the save unreadable).
+    const why = String(reason ?? "").replace(/\s+/g, " ").trim().slice(0, 80) || "waived";
+    resolveLanding(s, "waived");
+    landing.reason = why;
     const square = SQUARES[landing.square];
-    log(s, "waived", `${currentPlayer(s).name}: ${square.name} — ${reason}.`);
+    log(s, "waived", `${currentPlayer(s).name}: ${square.name} — ${why}.`);
   });
 }
 
@@ -974,7 +1131,7 @@ function cardEffect(s, p, card) {
     case "go_to_jail": resolveLanding(s, "card", ["card"]); sendToJail(s, p, "drew a card"); return;
     case "move_to": case "move_nearest": {
       resolveLanding(s, "card", ["card"]);
-      const target = card.type === "move_to" ? whole(card.square) : nextSquareOfKind(p.position, card.kind);
+      const target = card.type === "move_to" ? squareIndex(card.square) : nextSquareOfKind(p.position, card.kind);
       if (target < 0 || target >= BOARD_SIZE) fail("Choose a square on the board.");
       if (target < p.position || target === 0) salary(s, p, target === 0 ? "advanced to GO" : "passed GO");
       landOn(s, p, target);
@@ -1000,11 +1157,12 @@ export function applyCard(state, card) {
  * Draw the next card from the app's shuffled deck (R-28) and play it. A Get Out of Jail Free card
  * leaves the deck while someone holds it; an empty deck is reshuffled.
  */
-export function drawCard(state, rng = Math.random) {
+export function drawCard(state, rng = null) {
   return act(state, s => {
     const l = s.turn.landing;
     if (!l || l.kind !== "card" || l.done) fail("Draw a card when the player lands on Chance or Community Chest.");
     const p = currentPlayer(s);
+    rng = drawWith(s, rng);
     if (!s.decks) s.decks = freshDecks(rng);
     const deck = s.decks[l.deck];
     let card = null;
@@ -1470,7 +1628,7 @@ function assertActiveParties(s, ids) {
   for (const id of ids) if (!isActive(getPlayer(s, id))) fail(`${nameOf(s, id)} is no longer an active company.`);
 }
 
-export function fileTrade(state, input, rng = Math.random) {
+export function fileTrade(state, input, rng = null) {
   return act(state, s => {
     const a = input.proposerId, b = input.counterpartyId;
     if (!a || !b || a === b) fail("Choose two different companies.");
@@ -1482,7 +1640,7 @@ export function fileTrade(state, input, rng = Math.random) {
     const f = newFiling(s, "trade", [a, b], input.title || `${nameOf(s, a)} ⇄ ${nameOf(s, b)}`, input.terms);
     f.gives = gives;
     for (const asset of [...gives[a], ...gives[b]]) if (asset.type === "shares" && asset.issue) addVote(s, f, asset.companyId);
-    openFiling(s, f, rng);
+    openFiling(s, f, drawWith(s, rng));
   });
 }
 
@@ -1493,24 +1651,24 @@ export function fileContract(state, input) {
     assertActiveParties(s, parties);
     if (!String(input.terms || "").trim()) fail("Write the contract terms.");
     const f = newFiling(s, "contract", parties, input.title || "Contract", input.terms);
-    openFiling(s, f, Math.random);
+    openFiling(s, f, drawWith(s, null));
     refreshFiling(s, f);
   });
 }
 
-export function filePolicy(state, input, rng = Math.random) {
+export function filePolicy(state, input, rng = null) {
   return act(state, s => {
     const companyId = input.companyId;
     assertActiveParties(s, [companyId]);
     if (!String(input.terms || "").trim()) fail("Write the policy.");
     const f = newFiling(s, "policy", [companyId], input.title || `${nameOf(s, companyId)} policy`, input.terms);
     addVote(s, f, companyId);
-    openFiling(s, f, rng);
+    openFiling(s, f, drawWith(s, rng));
     refreshFiling(s, f);
   });
 }
 
-export function fileMerger(state, input, rng = Math.random) {
+export function fileMerger(state, input, rng = null) {
   return act(state, s => {
     const { acquirerId, targetId } = input;
     if (!acquirerId || !targetId || acquirerId === targetId) fail("Choose two different companies.");
@@ -1521,7 +1679,7 @@ export function fileMerger(state, input, rng = Math.random) {
     f.ratio = round2(t.price / Math.max(1, a.price));
     addVote(s, f, acquirerId);
     addVote(s, f, targetId);
-    openFiling(s, f, rng);
+    openFiling(s, f, drawWith(s, rng));
     refreshFiling(s, f);
   });
 }
@@ -1905,6 +2063,14 @@ function executeMerger(s, f) {
   }
   closeReviews(s, targetId, `${target.name} merged into ${acquirer.name}`);
   voidAuctions(s, a => a.sellerId === targetId, `${target.name} merged into ${acquirer.name}`);
+  dropBids(s, targetId);
+  // Rent-free passes the target owed or held carry over to the acquirer, which now holds its deeds.
+  for (const pass of s.passes || []) {
+    if (pass.used) continue;
+    if (pass.grantorId === targetId) pass.grantorId = acquirerId;
+    if (pass.holderId === targetId) pass.holderId = acquirerId;
+    if (pass.holderId === pass.grantorId) { pass.used = true; pass.usedRound = s.round; }
+  }
   target.out = "merged"; target.mergedInto = acquirerId; target.inJail = false;
   log(s, "merger", `${acquirer.name} absorbed ${target.name}. ${tStock.ticker} shares converted at ${f.ratio} ${aStock.ticker} each; ${target.name} no longer takes turns.`, { filingId: f.id });
   if (activePlayers(s).length <= 1) finish(s, "one company owns the board");
@@ -1966,7 +2132,7 @@ export function antitrustTriggers(s, companyId) {
 }
 
 /** A deed the company could be forced to auction: wholly its own, unmortgaged, with no buildings. */
-const divestible = (s, companyId, id) => soleOwner(prop(s, id), companyId) && !s.props[id].mortgaged && !s.props[id].buildings;
+const divestible = (s, companyId, id) => soleOwner(prop(s, id), companyId) && !s.props[id].mortgaged && !(deed(id).kind === "street" && groupHasBuildings(s, deed(id).group));
 
 /** The deeds an open forced-sale review can still use. */
 export function divestOptions(s, review) {
@@ -2093,8 +2259,9 @@ function advanceTurn(s, rng) {
 }
 
 /** End the current turn: next player, and at a new round the market, taxes, and settlements. */
-export function endTurn(state, rng = Math.random) {
+export function endTurn(state, rng = null) {
   return act(state, s => {
+    rng = drawWith(s, rng);
     const before = s.round;
     const finished = s.turn.playerId;
     advanceTurn(s, rng);
@@ -2238,9 +2405,10 @@ function maybeBreakingNews(s, rng) {
 }
 
 /** Run a story now, whatever the odds (Settings → Game rules). */
-export function breakingNews(state, rng = Math.random) {
+export function breakingNews(state, rng = null) {
   return act(state, s => {
     if (!s.settings.breakingNews) fail("Breaking news is off in this game.");
+    rng = drawWith(s, rng);
     announceNews(s, drawNews(s, rng));
   });
 }
@@ -2266,13 +2434,15 @@ export function setPotShare(state, share) {
 
 /* ------------------------------------------------------------------ bankruptcy and the end ------------------------------------------------------------------ */
 
-export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math.random) {
+export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = null) {
   return act(state, s => {
+    rng = drawWith(s, rng);
     const debtor = getPlayer(s, debtorId);
     if (!isActive(debtor)) fail(`${debtor.name} is already out.`);
     if (creditorId !== BANK && (creditorId === debtorId || !isActive(getPlayer(s, creditorId)))) fail("Choose an active creditor, or the bank.");
     const toPlayer = creditorId !== BANK;
     if (debtor.cash) pay(s, debtorId, creditorId, debtor.cash);
+    let interest = 0;
     for (const d of DEEDS) {
       const p = prop(s, d.id);
       const share = ownedPct(p, debtorId);
@@ -2287,8 +2457,19 @@ export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math
       if (toPlayer) {
         const existing = owners.find(o => o.id === creditorId);
         if (existing) existing.pct += share; else owners.push({ id: creditorId, pct: share });
+        // As in a trade, a mortgaged deed changes hands with 10% mortgage interest, owed by the new owner to the bank.
+        if (p.mortgaged) interest += whole(p.mortgage * 0.1 * share / 100);
       } else if (!owners.length) s.props[d.id].mortgaged = false;
+      // The bank holds no part of a deed others still own: the debtor's share passes to them, by their stakes.
+      else absorbShare(owners, share);
       setOwners(s, d.id, owners);
+    }
+    if (interest) {
+      const creditor = getPlayer(s, creditorId);
+      const now = Math.min(creditor.cash, interest);
+      if (now) pay(s, creditorId, BANK, now);
+      if (interest > now) s.dues.push({ id: nextId(s, "due"), kind: "interest", playerId: creditorId, to: BANK, amount: interest - now, round: s.round, status: "due", label: "Mortgage interest on deeds from a bankruptcy" });
+      log(s, "interest", `${creditor.name} ${interest > now ? `owes the bank ${money(interest)}` : `paid the bank ${money(interest)}`} mortgage interest on the mortgaged deeds taken over${interest > now ? ` (${money(now)} paid now, the rest as a bill)` : ""}.`, { playerId: creditorId, amount: interest });
     }
     for (const [companyId, stock] of Object.entries(s.stocks)) {
       const shares = stock.holdings[debtorId];
@@ -2308,6 +2489,7 @@ export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math
     for (const due of openDues(s).filter(d => d.to === debtorId)) { due.status = "void"; due.note = `${debtor.name} went bankrupt`; }
     for (const f of s.filings) if (isOpenFiling(f) && f.parties.includes(debtorId)) { f.status = "void"; f.note = `Void: ${debtor.name} went bankrupt.`; }
     voidAuctions(s, a => a.sellerId === debtorId, `${debtor.name} went bankrupt`);
+    dropBids(s, debtorId);
     closeReviews(s, debtorId, `${debtor.name} went bankrupt`);
     log(s, "bankrupt", `${debtor.name} went bankrupt to ${nameOf(s, creditorId)}.`, { debtorId, creditorId });
     if (activePlayers(s).length <= 1) finish(s, "last company standing");
@@ -2319,6 +2501,15 @@ export function declareBankruptcy(state, debtorId, creditorId = BANK, rng = Math
       if (!s.ended) maybeBreakingNews(s, rng);
     }
   });
+}
+
+/** Spread a share of a deed over its other owners by their stakes, keeping the total exact. */
+function absorbShare(owners, share) {
+  const rest = owners.reduce((sum, o) => sum + o.pct, 0);
+  const total = round2(rest + share);
+  for (const o of owners) o.pct = round2(o.pct + share * o.pct / rest);
+  const largest = owners.reduce((top, o) => (o.pct > top.pct ? o : top), owners[0]);
+  largest.pct = round2(largest.pct + total - owners.reduce((sum, o) => sum + o.pct, 0));
 }
 
 function finish(s, reason) {
@@ -2417,6 +2608,12 @@ export function validate(s) {
   if (!s.events.every(story)) invalid("Invalid breaking news.");
   if (!int(s.round, 1)) invalid("Invalid round.");
   if (!s.settings || !Object.hasOwn(REGULATOR_MODES, String(s.settings.regulator)) || !Object.hasOwn(POT_SHARES, String(s.settings.potShare))) invalid("Invalid game settings.");
+  const st = s.settings;
+  if (!int(st.startingCash, 0, 100_000) || !int(st.goSalary, 0, 100_000) || !int(st.bail, 0, 100_000) || !int(st.lagRounds, 0, 50) || !int(st.legalFee, 0, 100_000)
+    || !int(st.mergerFee, 0, 100_000) || !int(st.taxInterval, 1, 1000) || typeof st.dividendRate !== "number" || !(st.dividendRate >= 0 && st.dividendRate <= 1)
+    || typeof st.freeParking !== "boolean" || !Object.keys(GAME_RULES).every(key => typeof st[key] === "boolean")) invalid("Invalid game settings.");
+  // The table's draws and the AI's salt stay on the host: a device's copy of the game has neither.
+  if ((s.seed != null && !int(s.seed, 0, 0xffffffff)) || (s.secret != null && !int(s.secret, 0, 0xffffffff))) invalid("Invalid game settings.");
   if (!s.stocks || typeof s.stocks !== "object" || !s.props || typeof s.props !== "object") invalid("This is not a Boardroom Chaos game.");
   const ids = new Set();
   for (const p of s.players) {
@@ -2428,9 +2625,11 @@ export function validate(s) {
     if (!int(p.position, 0, BOARD_SIZE - 1)) invalid(`Invalid position for ${p.name}.`);
     if (!OUT_STATES.has(p.out ?? null)) invalid(`Invalid status for ${p.name}.`);
     if (!Object.hasOwn(s.stocks, p.id)) invalid(`${p.name} has no stock listing.`);
+    if (p.bot != null && !(typeof p.bot === "object" && Object.keys(p.bot).length === 1 && isBot(p))) invalid(`Invalid AI setting for ${p.name}.`);
   }
   if (!int(s.pot, 0)) invalid("Invalid Free Parking pot.");
   if (!int(s.bank?.cash, 0) || !int(s.bank.emergency, 0)) invalid("Invalid bank balance.");
+  if (!Array.isArray(s.bank.rateHistory) || s.bank.rateHistory.length > 60 || !s.bank.rateHistory.every(r => typeof r === "number" && Number.isFinite(r))) invalid("Invalid bank history.");
   if (!int(s.supply?.houses, 0, 32) || !int(s.supply.hotels, 0, 12)) invalid("Invalid building supply.");
   for (const d of DEEDS) {
     const live = s.props[d.id];
@@ -2450,6 +2649,7 @@ export function validate(s) {
     if (!Array.isArray(stock.revenue) || stock.revenue.length > 8 || !stock.revenue.every(r => int(r, 0, 1_000_000)) || !int(stock.flow ?? 0, -100_000, 100_000)) invalid(`Invalid ${stock.ticker} market data.`);
     if (!Array.isArray(stock.why) || stock.why.length > 4 || !stock.why.every(w => typeof w?.label === "string" && typeof w.effect === "number")) invalid(`Invalid ${stock.ticker} market data.`);
     if (typeof stock.fair !== "number" || !(stock.fair >= 0 && stock.fair <= STOCK.maxPrice)) invalid(`Invalid ${stock.ticker} fair value.`);
+    if (!Array.isArray(stock.history) || stock.history.length > 60 || !stock.history.every(x => typeof x === "number" && Number.isFinite(x))) invalid(`Invalid ${stock.ticker} price history.`);
   }
   if (s.lastMoves != null && (typeof s.lastMoves !== "object" || !int(s.lastMoves.round, 1) || !Array.isArray(s.lastMoves.moves)
     || !s.lastMoves.moves.every(m => Object.hasOwn(s.stocks, String(m?.companyId)) && (m.analyst === undefined || (typeof m.analyst === "number" && Math.abs(m.analyst) <= MARKET.analyst * 100 + 0.001))))) invalid("Invalid market close.");
@@ -2462,18 +2662,23 @@ export function validate(s) {
   if (s.turn?.lastCard != null && !CARD_BY_ID[s.turn.lastCard.id]) invalid("Invalid card.");
   if (!Array.isArray(s.auctions) || s.auctions.length > 40) invalid("Invalid auctions.");
   for (const a of s.auctions) {
-    if (typeof a?.id !== "string" || !DEEDS.some(d => d.id === a.propertyId) || !ids.has(a.sellerId) || !Object.hasOwn(AUCTION_FEES, String(a.mode)) || !AUCTION_STATUSES.has(a.status)
+    if (typeof a?.id !== "string" || !DEEDS.some(d => d.id === a.propertyId) || !(ids.has(a.sellerId) || a.sellerId === BANK) || !Object.hasOwn(AUCTION_FEES, String(a.mode)) || !AUCTION_STATUSES.has(a.status)
       || !int(a.reserve, 0, 100_000) || !(a.pct > 0 && a.pct <= 100) || !int(a.seq, 0) || !Array.isArray(a.bids)
       || !a.bids.every(b => ids.has(b?.playerId) && b.playerId !== a.sellerId && int(b.amount, 1, 1_000_000) && int(b.seq, 1, a.seq))) invalid("Invalid auction.");
   }
   const auctioned = openAuctions(s).map(a => a.propertyId);
   if (new Set(auctioned).size !== auctioned.length) invalid("A property has two open auctions.");
   if (!ids.has(s.turn?.playerId)) invalid("Invalid turn.");
+  if (typeof s.turn.canRoll !== "boolean" || !int(s.turn.doubles ?? 0, 0, 3)
+    || (s.turn.dice != null && !(Array.isArray(s.turn.dice) && s.turn.dice.length === 2 && s.turn.dice.every(d => int(d, 1, 6))))) invalid("Invalid turn.");
   if (s.turn.landing && !int(s.turn.landing.square, 0, BOARD_SIZE - 1)) invalid("Invalid landing square.");
   for (const f of s.filings) {
     if (typeof f?.id !== "string" || !FILING_KINDS.has(f.kind) || !FILING_STATUSES.has(f.status)) invalid("Invalid filing.");
     if (!Array.isArray(f.parties) || !f.parties.length || !f.parties.every(id => ids.has(id))) invalid(`Invalid parties on “${f.title}”.`);
     if (Object.keys(f.votes || {}).some(id => !Object.hasOwn(s.stocks, id))) invalid(`Invalid vote on “${f.title}”.`);
+    const box = x => x && typeof x === "object" && x.snapshot && typeof x.snapshot === "object" && x.ballots && typeof x.ballots === "object"
+      && Object.values(x.snapshot).every(n => int(n, 0)) && Object.values(x.ballots).every(v => v === "yes" || v === "no");
+    if (!Object.values(f.votes || {}).every(box)) invalid(`Invalid vote on “${f.title}”.`);
     const cond = f.regulator?.condition;
     if (cond && ((cond.value != null && !(typeof cond.value === "number" && cond.value >= 0 && cond.value <= 100_000)) || (cond.until != null && !int(cond.until, 1)))) invalid(`Invalid condition on “${f.title}”.`);
     if (f.expiresRound != null && !int(f.expiresRound, 1)) invalid(`Invalid sunset on “${f.title}”.`);
@@ -2552,6 +2757,14 @@ export function importGame(text) {
   try { raw = typeof text === "string" ? JSON.parse(text) : clone(text); } catch { invalid("That file is not a saved game (it is not valid JSON)."); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid("That file is not a saved game.");
   const s = [5, 6, 7, SCHEMA_VERSION].includes(raw.schemaVersion) ? upgrade(raw) : migrateV4(raw);
+  // 2.4 kept a waived landing's reason in its outcome token: a reason with an apostrophe made the save
+  // unreadable. Such a save moves the reason to where it belongs and loads.
+  const landing = s?.turn?.landing;
+  if (landing && typeof landing.outcome === "string" && UNSAFE.test(landing.outcome)) { landing.reason = landing.outcome.slice(0, 80); landing.outcome = "waived"; }
+  // Fields an earlier version could leave out get their starting values (validate then insists on them).
+  if (s && s.settings && typeof s.settings === "object") for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) if (s.settings[key] === undefined) s.settings[key] = value;
+  if (s?.bank && typeof s.bank === "object" && !Array.isArray(s.bank.rateHistory)) s.bank.rateHistory = [];
+  for (const stock of Object.values(s?.stocks && typeof s.stocks === "object" ? s.stocks : {})) if (stock && typeof stock === "object" && !Array.isArray(stock.history)) stock.history = [stock.price];
   assertSafeData(s);
   validate(s);
   return s;

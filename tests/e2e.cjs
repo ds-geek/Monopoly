@@ -161,6 +161,7 @@ const ready = page => page.waitForFunction(() => globalThis.__boardroom || globa
     await liveChecks(browser, errors);
     await voiceChecks(browser, errors);
     await rulesChecks(browser, errors);
+    await botChecks(browser, errors);
     assert.deepEqual(errors, []);
     console.log("e2e: ok");
   } finally {
@@ -288,10 +289,15 @@ async function liveChecks(browser, errors) {
   await host.click('#top [data-act="undo"]');
   await viewer.waitForFunction(() => !globalThis.__boardroomViewer.game.turn.rolled);
   // Real dice, entered on the player's own screen: 1 + 2 lands on Baltic Avenue, which they buy themselves.
+  // Where devices roll the app's dice, dice typed in wait for the host, who can see the real ones.
   await viewer.click('.vw-turn [data-act="toggle-real-dice"]');
   await viewer.click('.vw-turn [data-act="pick-die"][data-die="0"][data-n="1"]');
   await viewer.click('.vw-turn [data-act="pick-die"][data-die="1"][data-n="2"]');
   await viewer.click('.vw-turn [data-act="roll-real"]');
+  await host.waitForSelector('#heard [data-act="remote-apply"]');
+  assert.match(await host.locator("#heard").innerText(), /Sam rolls 1 and 2[\s\S]*dice typed in/i);
+  assert.equal((await H()).turn.rolled, false, "nothing moves before the host applies it");
+  await host.click('#heard [data-act="remote-apply"]');
   await viewer.waitForSelector('.vw-turn [data-act="buy-landing"]');
   assert.equal(await viewer.locator('.vw-turn [data-sheet="auction"], .vw-turn [data-reason="rent waived"]').count(), 0, "the bank's auction and waivers stay with the host");
   await viewer.click('.vw-turn [data-act="buy-landing"]');
@@ -429,6 +435,22 @@ async function liveChecks(browser, errors) {
   // Remote rolls can be switched off.
   await host.click('#sheet [data-change="pref-liveRoll"] + span');
   await viewer.waitForFunction(() => globalThis.__boardroomViewer.settings.roll === false);
+
+  // Handing Sam's seat to the AI (R-31) lets Sam's device go, and nobody can claim the seat while the AI plays it.
+  await host.keyboard.press("Escape");
+  await host.click('[data-act="tab"][data-id="play"]');
+  await host.click('.pchip[data-id="P1"]');
+  await host.click('#sheet [data-act="bot-seat"][data-level="normal"]');
+  await viewer.waitForFunction(() => !globalThis.__boardroomViewer.grant && !globalThis.__boardroomViewer.seat);
+  assert.match(await viewer.evaluate(() => globalThis.__boardroomViewer.toast || ""), /handed this seat to the app's AI/);
+  assert.equal(await host.evaluate(() => JSON.parse(localStorage.getItem("boardroom-chaos-prefs-v2")).seatTokens.tokens.P1 ?? null), null, "its token no longer works");
+  await viewer.click('[data-act="who"]');
+  await viewer.waitForSelector('#sheet .vw-seat[data-id="P1"][disabled]');
+  assert.match(await viewer.locator('#sheet .vw-seat[data-id="P1"]').innerText(), /played by the app's AI/);
+  await viewer.keyboard.press("Escape");
+  await host.click('#sheet [data-act="close-sheet"].icon');
+  await host.click('#top [data-act="bots-pause"]');
+  await host.click('#top [data-sheet="live"]');
 
   // Ending the table tells everyone and forgets the room.
   await host.click('#sheet [data-act="live-end"]');
@@ -702,4 +724,105 @@ async function rulesChecks(browser, errors) {
   assert.match(await page.locator(".drawn-card").innerText(), /community chest/i);
   assert.ok(g.ledger.some(e => e.type === "card_drawn" && e.text.startsWith("Ann drew Community Chest: ")));
   await page.context().close();
+}
+
+/** AI players (R-31): seats the app plays at setup, a bank auction they bid in, paced turns, pause, and handing seats over. */
+async function botChecks(browser, errors) {
+  const page = await browser.newPage({ viewport: { width: 400, height: 860 } });
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+  const G = () => page.evaluate(() => globalThis.__boardroom.game);
+  const shot = async name => { if (shots) await page.screenshot({ path: join(shots, `${name}.png`) }); };
+  const until = (fn, arg, ms = 30_000) => page.waitForFunction(fn, arg, { timeout: ms, polling: 100 });
+  await page.goto(`http://localhost:${PORT}/`);
+  await ready(page);
+
+  // Fast pace, from the settings sheet before the game.
+  await page.click('#top [data-act="open-sheet"][data-sheet="settings"]');
+  await page.selectOption('#sheet select[data-change="pref-botSpeed"]', "fast");
+  await page.click('#sheet [data-act="close-sheet"].icon');
+
+  // Three seats: Sam, an AI at the default level, and a hard one; the AI rows take a name of their own.
+  await page.fill('[name="setup-name-0"]', "Sam");
+  await page.click('[data-act="setup-count"][data-delta="-1"]');
+  await page.click('[data-act="setup-bot"][data-index="1"]');
+  await page.click('[data-act="setup-bot"][data-index="2"]');
+  await page.selectOption('[name="setup-bot-level-2"]', "hard");
+  assert.equal(await page.locator('[name="setup-name-1"]').getAttribute("placeholder"), "Byte Buffett");
+  assert.match(await page.locator(".setup").innerText(), /The app plays 2 AI seats/);
+  await page.click('[name="setup-regulator"][value="off"] >> xpath=..');
+  await page.click('[name="setup-breaking-news"] >> xpath=..');
+  await shot("20-bot-setup");
+  await page.click('[data-act="start-game"]');
+  let g = await G();
+  assert.deepEqual(g.players.map(p => [p.name, p.bot?.level || null]), [["Sam", null], ["Byte Buffett", "normal"], ["Chip Carnegie", "hard"]]);
+  assert.equal(await page.locator('.pchip[data-id="P2"] .ico').count(), 1, "AI seats show a robot in the strip");
+  assert.equal(await page.locator('#top [data-act="bots-pause"]').count(), 1);
+
+  // Sam passes on Baltic and the bank auctions it in the app: the AI players bid, and it closes on its own.
+  await page.click('[data-act="toggle-real-dice"]');
+  await page.click('[data-act="pick-die"][data-die="0"][data-n="1"]');
+  await page.click('[data-act="pick-die"][data-die="1"][data-n="2"]');
+  await page.click('[data-act="roll-real"]');
+  await page.click('.landing [data-act="open-sheet"][data-sheet="auction"]');
+  await page.click('#sheet [data-act="bank-auction"]');
+  g = await G();
+  assert.equal(g.auctions[0].sellerId, "BANK");
+  assert.equal(g.turn.landing.kind, "buy");
+  assert.equal(g.turn.landing.done, true);
+  await until(() => globalThis.__boardroom.game.auctions[0].bids.length >= 1, null, 10_000);
+  await shot("21-bank-auction");
+  assert.match(await page.locator(".auction").first().innerText(), /The bank's public auction · list price \$60 · no fee/);
+  await until(() => globalThis.__boardroom.game.auctions[0].status !== "open", null, 20_000);
+  g = await G();
+  assert.equal(g.auctions[0].status, "sold");
+  assert.ok(["P2", "P3"].includes(g.auctions[0].winnerId));
+  assert.deepEqual(g.props.baltic.owners, [{ id: g.auctions[0].winnerId, pct: 100 }]);
+
+  // Sam ends the turn; the AI players play theirs, paced, and the turn comes back to Sam.
+  await page.click('[data-act="end-turn"]');
+  if (await page.locator('#sheet [data-act="end-turn-force"]').count()) await page.click('#sheet [data-act="end-turn-force"]');
+  await until(() => globalThis.__boardroom.game.turn.playerId !== "P1");
+  assert.match(await page.locator(".bot-banner").innerText(), /The app plays this turn/);
+  await shot("22-bot-turn");
+  await until(() => globalThis.__boardroom.game.turn.playerId === "P1" && globalThis.__boardroom.game.round === 2, null, 60_000);
+  g = await G();
+  const rolls = g.ledger.filter(e => e.type === "roll" || /rolled/.test(e.text)).length;
+  assert.ok(rolls >= 3, "both AI players rolled");
+  assert.equal(await page.locator(".bot-banner").count(), 0, "no AI banner on a person's turn");
+  await shot("23-back-to-sam");
+
+  // Pause: nothing moves until Resume.
+  await page.click('.strip [data-sheet="join"]');
+  await page.click('#sheet [data-act="set-draft"][data-name="new-bot"][data-value="easy"]');
+  await page.click('#sheet [data-act="add-player"]');
+  g = await G();
+  assert.deepEqual([g.players[3].name, g.players[3].bot], ["Ada Assets", { level: "easy" }]);
+  await page.click('#top [data-act="bots-pause"]');
+  await page.click('.pchip[data-id="P1"]');
+  await page.click('#sheet [data-act="bot-seat"][data-level="normal"]');
+  await page.click('#sheet [data-act="close-sheet"].icon');
+  g = await G();
+  assert.deepEqual(g.players[0].bot, { level: "normal" });
+  const seq = g.ledgerSeq;
+  await page.waitForTimeout(1500);
+  assert.equal((await G()).ledgerSeq, seq, "paused: the AI waits");
+  assert.match(await page.locator(".bot-banner").innerText(), /paused/);
+  await page.click('.bot-banner [data-act="bots-resume"]');
+  // A table of AI players plays on by itself.
+  await until(s => globalThis.__boardroom.game.ledgerSeq > s + 8, seq, 30_000);
+  // Sam takes the seat back; the AI stops at Sam's turn.
+  await page.click('.pchip[data-id="P1"]');
+  await page.click('#sheet [data-act="bot-seat"][data-level=""]');
+  await page.click('#sheet [data-act="close-sheet"].icon');
+  assert.equal((await G()).players[0].bot, undefined);
+  await until(() => globalThis.__boardroom.game.turn.playerId === "P1" && globalThis.__boardroom.game.turn.canRoll, null, 60_000);
+  const at = (await G()).ledgerSeq;
+  await page.waitForTimeout(1200);
+  assert.equal((await G()).ledgerSeq, at, "the AI doesn't play a person's turn");
+  // Every AI move went through the rules: the save still loads.
+  await page.reload();
+  await ready(page);
+  assert.equal((await G()).players.filter(p => p.bot).length, 3);
+  await page.close();
 }

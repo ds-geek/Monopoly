@@ -46,7 +46,7 @@ export function wordsToNumbers(text) {
 /** Lower case, amounts in digits (English and Hindi number words, rupees as dollars), Devanagari in Latin letters. */
 function normalize(text, names = []) {
   const latin = L.latinize(String(text || ""), names).toLowerCase().replace(/[’']/g, "'").replace(/\$|dollars?|bucks/g, " ").replace(L.RUPEES, " ").replace(/(\d),(\d{3})/g, "$1$2");
-  return L.hindiNumbers(wordsToNumbers(latin).replace(/[.!?]+$/g, "").replace(/\s+/g, " ").trim());
+  return L.hindiNumbers(wordsToNumbers(latin).replace(/[.!?]+$/g, "").replace(/\s+/g, " ").trim(), names.map(n => L.toLatin(n)));
 }
 
 function playerMatcher(state) {
@@ -68,7 +68,8 @@ const PARTY_WORDS = { "the bank": E.BANK, bank: E.BANK, "free parking": E.POT, "
 function parseClause(clause, state, players) {
   const P = players.pattern, N = "(\\d+)";
   const party = text => players.id(text) || PARTY_WORDS[text] || null;
-  const square = text => findSquare(text.replace(/^(the|on|to)\s+/, ""));
+  // A token moving to a square that appears more than once (Chance) goes to the next one ahead of it.
+  const square = (text, who = null) => findSquare(text.replace(/^(the|on|to)\s+/, ""), { from: state.players.find(p => p.id === who)?.position ?? null });
   let m;
   if (/^(end|finish)( (the|my|his|her|their))? turn$|^next( player)?$|^done$|^pass the dice$/.test(clause)) return { type: "end_turn" };
   if (/^roll( the)?( dice)?$/.test(clause)) return { type: "roll" };
@@ -93,7 +94,7 @@ function parseClause(clause, state, players) {
   if ((m = clause.match(/^(?:close|end|finish) (?:the )?(?:auction (?:on|for) (.+)|(.+?) auction)$/))) { const sq = square(m[1] || m[2]); return sq && DEED[sq.id] ? { type: "close_auction", property: sq.id } : null; }
   if ((m = clause.match(/^(?:cancel|call off|stop) (?:the )?(?:auction (?:on|for) (.+)|(.+?) auction)$/))) { const sq = square(m[1] || m[2]); return sq && DEED[sq.id] ? { type: "cancel_auction", property: sq.id } : null; }
   if ((m = clause.match(new RegExp(`^${P} (?:buys?|bought|purchases?|purchased) (.+?)(?: for ${N})?$`)))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: "buy", player: players.id(m[1]), property: sq.id, price: m[3] ? Number(m[3]) : null } : null; }
-  if ((m = clause.match(new RegExp(`^${P} (?:landed|lands|is|moves?|moved|goes|went) (?:on|to) (.+)$`)))) { const sq = square(m[2]); return sq ? { type: "move_to", player: players.id(m[1]), square: sq.index } : null; }
+  if ((m = clause.match(new RegExp(`^${P} (?:landed|lands|is|moves?|moved|goes|went) (?:on|to) (.+)$`)))) { const sq = square(m[2], players.id(m[1])); return sq ? { type: "move_to", player: players.id(m[1]), square: sq.index } : null; }
   if ((m = clause.match(/^(un)?mortgage (.+)$/))) { const sq = square(m[2]); return sq && DEED[sq.id] ? { type: m[1] ? "unmortgage" : "mortgage", property: sq.id } : null; }
   if ((m = clause.match(/^(?:build|add|buy) (?:a |one )?(?:house|hotel)? ?(?:on|to|for) (.+)$/))) { const sq = square(m[1]); return sq && DEED[sq.id] ? { type: "build", property: sq.id } : null; }
   if ((m = clause.match(/^sell (?:a |one )?(?:house|hotel) (?:on|from) (.+)$/))) { const sq = square(m[1]); return sq && DEED[sq.id] ? { type: "sell_building", property: sq.id } : null; }
@@ -166,8 +167,23 @@ export function normalizeAction(raw) {
   copy("text", v => str(v, 500));
   if (Array.isArray(raw.parties)) a.parties = raw.parties.map(v => str(v, 10)).slice(0, E.MAX_PLAYERS);
   if (type === "file_trade") { a.proposerGives = normalizeAssets(raw.proposerGives); a.counterpartyGives = normalizeAssets(raw.counterpartyGives); }
+  // An action without what it needs is dropped (the card that shows it can't say "pays ? $?").
+  const need = REQUIRED[type] || [];
+  if (need.some(key => (Array.isArray(key) ? key.every(k => a[k] === undefined || a[k] === null) : a[key] === undefined || a[key] === null))) return null;
+  if (type === "file_contract" && !a.parties?.length) return null;
   return a;
 }
+
+/** The fields each action needs (an inner list: any one of them). */
+const REQUIRED = Object.freeze({
+  transfer: ["from", "to", "amount"], buy: ["player", "property"], move_to: ["player", "square"], pay_rent: ["player", "property"],
+  pass_go: ["player"], mortgage: ["property"], unmortgage: ["property"], build: ["property"], sell_building: ["property"],
+  go_to_jail: ["player"], collect_pot: ["player"], take_loan: ["player", "amount"], repay_loan: ["player"],
+  buy_shares: ["player", "company", "amount"], sell_shares: ["player", "company", "shares"], vote: ["filing", "player"], withdraw: ["filing", "player"],
+  pay_bail: ["player"], use_jail_card: ["player"], card: ["kind"], pay_due: ["due"], start_auction: ["player", "property"],
+  bid: ["player", "amount", ["auction", "property"]], close_auction: [["auction", "property"]], cancel_auction: [["auction", "property"]],
+  file_trade: ["proposer", "counterparty"], sign: ["filing", "player"], note: ["text"], add_player: ["name"]
+});
 
 const cardText = a => ({
   collect: `collect ${usd(a.amount)} from the bank`, pay: `pay the bank ${usd(a.amount)}`, collect_each: `collect ${usd(a.amount)} from each player`,
@@ -190,6 +206,11 @@ function assetText(state, a) {
 }
 
 export function describeAction(state, a) {
+  try { return describeOne(state, a); }
+  catch { return String(a?.type || "action").replace(/_/g, " "); }
+}
+
+function describeOne(state, a) {
   switch (a.type) {
     case "end_turn": return "End the current turn";
     case "roll": return a.d1 ? `Roll ${a.d1} + ${a.d2} for ${who(state, state.turn.playerId)}` : `Roll the dice for ${who(state, state.turn.playerId)}`;
@@ -238,7 +259,7 @@ export function describeAction(state, a) {
     default: return a.type;
   }
 }
-const capital = text => text.charAt(0).toUpperCase() + text.slice(1);
+const capital = text => { const t = String(text ?? ""); return t.charAt(0).toUpperCase() + t.slice(1); };
 /** The open auction an action names, by id or by its property (a property has at most one open auction). */
 const auctionOf = (state, a) => E.openAuctions(state).find(x => x.id === a.auction || (!a.auction && x.propertyId === a.property));
 const auctionName = (state, a) => DEED[auctionOf(state, a)?.propertyId || a.property]?.name || "the deed";
@@ -249,7 +270,7 @@ function openAuctionFor(s, a) {
 }
 
 /** Apply a confirmed plan. All or nothing: the first failing step aborts the whole batch. */
-export function applyActions(state, actions, rng = Math.random) {
+export function applyActions(state, actions, rng = null) {
   let s = state;
   actions.forEach((a, index) => {
     try { s = applyOne(s, a, rng); }
@@ -261,11 +282,13 @@ export function applyActions(state, actions, rng = Math.random) {
 function applyOne(s, a, rng) {
   switch (a.type) {
     case "end_turn": return E.endTurn(s, rng);
-    case "roll": { const [d1, d2] = a.d1 && a.d2 ? [a.d1, a.d2] : E.rollTwoDice(rng); return E.rollDice(s, d1, d2); }
+    case "roll": return a.d1 && a.d2 ? E.rollDice(s, a.d1, a.d2) : E.rollTableDice(s, rng);
     case "pass_go": return E.passGo(s, a.player);
     case "transfer": return E.transfer(s, a.from, a.to, a.amount, a.memo || "");
     case "buy": return E.buyProperty(s, a.player, a.property, a.price || null);
-    case "move_to": return E.moveTo(s, a.player, a.square);
+    // A token put on a square by word of mouth: a correction or a move the app didn't see, so no GO salary
+    // (pass_go says so when it was earned; a card read out is a card action).
+    case "move_to": return E.moveTo(s, a.player, a.square, { collectGo: false });
     case "pay_rent": return E.payRent(s, a.player, a.property, a.dice || (s.turn.dice ? s.turn.dice[0] + s.turn.dice[1] : 0));
     case "mortgage": return E.setMortgage(s, a.property, true);
     case "unmortgage": return E.setMortgage(s, a.property, false);
@@ -322,7 +345,7 @@ Use only ids from the context (players P1…, property ids, filing ids, square i
 Players write and speak English, Hindi or both in one sentence (Hinglish), in Latin letters or Devanagari, with names spelled as they sound (सैम is Sam) and amounts as Hindi number words (do sau 200, dhai sau 250, dedh sau 150, hazaar 1000): understand them all alike, and hold them to the same standard: "usko", "unko", "woh" and "ise" are as vague as "him", "her" or "it", so when a Hindi sentence leaves out who pays or who is paid, ask. Write "reply" and "question" in English unless REPLY LANGUAGE says otherwise; rulings are always in English. In Hindi, address players in forms that assume no gender ("aap karte hain", "tum karte ho", never "karti ho").
 
 Each action is one flat JSON object whose "type" names it, with only that type's fields, e.g. {"type":"pay_rent","player":"P4","property":"boardwalk"} or {"type":"transfer","from":"P1","to":"POT","amount":15,"memo":"Speeding fine"}. Types and fields:
-end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from/to may be "BANK" or "POT" for Free Parking) · buy {player,property,price?} · move_to {player,square} · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on a company's shares at market; company is that company's player id from the context, never its ticker) · sell_shares {player,company,shares} (sell shares the player holds in another company to the exchange at market) · vote {filing,player,choice} (choice "yes" or "no") · withdraw {filing,player} · pay_tax {} · pay_bail {player} · use_jail_card {player} · draw_card {} (draw from the app's shuffled Chance or Community Chest deck) · start_auction {player,property,mode,reserve?} (an owner sells a deed to the highest bidder; mode "public": open bidding, the bank keeps 5%; "silent": sealed bids, the bank keeps 20%) · bid {player,property,amount} (public auctions only: a sealed bid said out loud is no longer sealed, so for a silent auction tell the bidder to tap Place a sealed bid) · close_auction {property} · cancel_auction {property} (only before the first bid) · card {kind,amount?,perHouse?,perHotel?,square?} (a physical card read out; the app plays it, and what a card pays goes to the bank, never into Free Parking, so say so; kind: collect, pay, collect_each, pay_each, repairs, jail_card, go_to_jail, move_to, back_three) · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
+end_turn {} · roll {d1?,d2?} · pass_go {player} · transfer {from,to,amount,memo} (from may be "BANK"; to may be "BANK" or "POT" for Free Parking; money leaves Free Parking only with collect_pot) · buy {player,property,price?} · move_to {player,square} (puts a token on a square without GO salary: add pass_go when they passed GO; for a card read out use card) · pay_rent {player,property,dice?} · mortgage {property} · unmortgage {property} · build {property} · sell_building {property} · go_to_jail {player} · collect_pot {player} · take_loan {player,amount} · repay_loan {player} · buy_shares {player,company,amount} (spend up to amount dollars on a company's shares at market; company is that company's player id from the context, never its ticker) · sell_shares {player,company,shares} (sell shares the player holds in another company to the exchange at market) · vote {filing,player,choice} (choice "yes" or "no") · withdraw {filing,player} · pay_tax {} · pay_bail {player} · use_jail_card {player} · draw_card {} (draw from the app's shuffled Chance or Community Chest deck) · pay_due {due} (pay one of the bills in "dues" in full) · waive {reason} (settle the current square with nothing to pay: the owner didn't ask for rent in time, a deed nobody buys) · start_auction {player,property,mode,reserve?} (an owner sells a deed to the highest bidder; mode "public": open bidding, the bank keeps 5%; "silent": sealed bids, the bank keeps 20%) · bid {player,property,amount} (public auctions only: a sealed bid said out loud is no longer sealed, so for a silent auction tell the bidder to tap Place a sealed bid) · close_auction {property} · cancel_auction {property} (only before the first bid) · card {kind,amount?,perHouse?,perHotel?,square?} (a physical card read out; the app plays it, and what a card pays goes to the bank, never into Free Parking, so say so; kind: collect, pay, collect_each, pay_each, repairs, jail_card, go_to_jail, move_to, back_three) · file_trade {proposer,counterparty,proposerGives,counterpartyGives,title,terms} · file_contract {parties,title,terms} · sign {filing,player} · note {text} · add_player {name} (a late arrival joins with starting cash)
 Trade assets: {"type":"cash","amount":N} · {"type":"property","propertyId":"...","pct":100} · {"type":"shares","companyId":"P2","shares":N,"issue":false} (issue:true only when the company sells its own new shares) · {"type":"jail_card","qty":1}
 Player-to-player property or stock transfers are always file_trade (they settle after the regulator and a delay), never transfer. Buying a company's shares at the market price is buy_shares and selling them at market is sell_shares, not a trade.
 You cannot file mergers or company policies: players start those in the Deals tab (New, then Merger or Policy). Explain the fees and steps instead, with no action.
@@ -339,13 +362,14 @@ export function clerkContext(s) {
   return {
     round: s.round,
     turn: { player: s.turn.playerId, dice: s.turn.dice, canRoll: s.turn.canRoll, landing: s.turn.landing },
-    players: s.players.map(p => ({ id: p.id, name: p.name, ticker: p.ticker, cash: p.cash, square: p.position, inJail: p.inJail || undefined, jailCards: p.jailCards || undefined, out: p.out || undefined })),
+    players: s.players.map(p => ({ id: p.id, name: p.name, ticker: p.ticker, cash: p.cash, square: p.position, inJail: p.inJail || undefined, jailCards: p.jailCards || undefined, out: p.out || undefined, ai: p.bot?.level || undefined })),
     owned,
     unowned: Object.entries(s.props).filter(([, p]) => !p.owners.length).map(([id]) => id),
     squares: SQUARES.map(sq => `${sq.index}:${sq.id}`).join(" "),
     stocks: Object.fromEntries(Object.entries(s.stocks).map(([id, st]) => [id, { ticker: st.ticker, price: st.price, holdings: st.holdings, status: st.status }])),
     filings: s.filings.slice(0, 15).map(f => ({ id: f.id, kind: f.kind, title: f.title, parties: f.parties, status: f.status, terms: f.terms || undefined, condition: f.regulator?.condition?.text, settleRound: f.settleRound || undefined, signed: Object.keys(f.signatures) })),
     pot: s.pot,
+    dues: E.openDues(s).map(d => ({ id: d.id, player: d.playerId, to: d.to || undefined, amount: d.amount, label: d.label })),
     // Sealed bids stay sealed: the clerk sees who has bid, never how much.
     auctions: E.openAuctions(s).map(x => ({ id: x.id, property: x.propertyId, seller: x.sellerId, mode: x.mode, reserve: x.reserve || undefined, highBid: x.mode === "public" ? E.highBid(x) || undefined : undefined, bidders: x.mode === "public" ? E.rankedBids(x).map(b => b.playerId) : E.sealedBidders(s, x) })),
     news: E.activeEvents(s).map(e => e.text),

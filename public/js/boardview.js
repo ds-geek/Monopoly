@@ -44,14 +44,19 @@ export function inkOn(color) {
 /** One or two letters per player, two only where first letters collide. */
 export function tokenLabels(s) {
   const names = s.players.map(p => [...p.name.trim().toLowerCase()]);
+  const used = new Set();
   return Object.fromEntries(s.players.map((p, i) => {
     const me = names[i];
     const first = (me[0] || "?").toUpperCase();
     const rivals = names.filter((n, j) => j !== i && n[0] === me[0]);
-    if (!rivals.length) return [p.id, first];
-    // Sam and Sara become "Sm" and "Sr": the first letter where this name differs from every rival.
-    for (let k = 1; k < me.length; k += 1) if (rivals.every(r => r[k] !== me[k])) return [p.id, first + me[k]];
-    return [p.id, first + (i + 1)];
+    const options = rivals.length ? [] : [first];
+    // Sam and Sara become "Sm" and "Sr": a letter where this name differs from every rival. Each label is
+    // used once (Sam and Smo would both make "Sm"), so a later one takes its next letter, or its seat number.
+    for (let k = 1; k < me.length; k += 1) if (rivals.every(r => r[k] !== me[k])) options.push(first + me[k]);
+    options.push(first + (i + 1), String(i + 1));
+    const label = options.find(x => !used.has(x)) ?? `${first}${i + 1}`;
+    used.add(label);
+    return [p.id, label];
   }));
 }
 
@@ -64,18 +69,19 @@ export function turnStatus(s) {
     return t.canRoll ? `${p.name} to roll.` : `${p.name} is on ${SQUARES[p.position].name}.`;
   }
   const sq = SQUARES[l.square];
-  if (l.done) return l.outcome ? `${p.name}: ${l.outcome}` : t.canRoll ? `${p.name} rolls again.` : `${p.name} is on ${sq.name}.`;
+  if (l.done) return l.outcome ? `${p.name}: ${l.reason || l.outcome}` : t.canRoll ? `${p.name} rolls again.` : `${p.name} is on ${sq.name}.`;
   switch (l.kind) {
     case "buy": return `${p.name} is on ${sq.name}: for sale at ${usd(sq.price)}.`;
     case "rent": {
       let amount = "";
       try { amount = ` ${usd(E.rentQuote(s, p.id, l.propertyId, t.dice ? t.dice[0] + t.dice[1] : 0).total)}`; } catch { /* quote needs more context */ }
-      const owners = E.prop(s, l.propertyId).owners.map(o => who(s, o.id)).join(" & ");
+      // A co-owner who lands on the deed pays only the other owners.
+      const owners = E.prop(s, l.propertyId).owners.filter(o => o.id !== p.id).map(o => who(s, o.id)).join(" & ");
       return `${p.name} owes${amount} rent to ${owners} on ${sq.name}.`;
     }
     case "tax": return `${p.name} owes ${usd(l.amount)} ${sq.name}.`;
     case "card": return `${p.name} draws a ${l.deck === "chance" ? "Chance" : "Community Chest"} card.`;
-    case "parking": return `${p.name} hits the Free Parking jackpot: ${usd(s.pot)}.`;
+    case "parking": return s.settings.jackpotTax && s.pot > 0 ? `${p.name} hits the Free Parking jackpot: ${usd(s.pot)}, ${usd(E.jackpotTax(s.pot).net)} after the jackpot tax.` : `${p.name} hits the Free Parking jackpot: ${usd(s.pot)}.`;
     default: return `${p.name} is on ${sq.name}.`;
   }
 }
