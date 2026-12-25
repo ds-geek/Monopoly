@@ -27,7 +27,7 @@ export function setupView(ui, { hasKey, live = false }) {
     <div class="name-row${level ? " bot-row" : ""}">
       <span class="dot lg" style="--c:${E.PLAYER_COLORS[i]}"></span>
       <input name="setup-name-${i}" value="${esc(name)}" placeholder="${esc(placeholder)}" maxlength="20" autocomplete="off" enterkeyhint="${i < count - 1 ? "next" : "done"}" aria-label="Player ${i + 1} name">
-      ${name.trim() && joined.has(name.trim().toLowerCase()) ? `<span class="chip joined" title="Joined from their own device">${icon("live", "xs")} device</span>` : ""}
+      ${name.trim() && joined.has(name.trim().toLowerCase()) ? `<span class="chip joined" title="Joined from their own device">${icon("live", "xs")}<span class="chip-word"> device</span></span>` : ""}
       ${level ? `<select name="setup-bot-level-${i}" class="bot-level" aria-label="How player ${i + 1} plays">${Object.entries(E.BOT_LEVELS).map(([id, l]) => `<option value="${id}"${sel(id, level)}>${esc(l.label)}</option>`).join("")}</select>` : ""}
       ${btn(icon(level ? "bot" : "user"), "setup-bot", { index: i }, `icon ghost who-toggle${level ? " on" : ""}`, ` aria-pressed="${level ? "true" : "false"}" aria-label="${level ? `Player ${i + 1} is played by the app's AI: make it a person` : `Player ${i + 1} is a person: let the app's AI play this seat`}" title="${level ? "AI player: tap for a person" : "Person: tap for an AI player"}"`)}
       ${count > E.MIN_PLAYERS ? btn(icon("close"), "setup-remove", { index: i }, "icon ghost", ` aria-label="Remove player ${i + 1}"`) : ""}
@@ -185,7 +185,7 @@ export function landingCard(s, ui, { remote = false } = {}) {
   if (!l) return t.canRoll ? "" : `<div class="landing quiet"><p class="muted">${esc(p.name)} is on ${esc(squareName(p.position))}.</p></div>`;
   const sq = SQUARES[l.square];
   const head = (title, sub = "", color = "") => `<div class="landing-head"${color ? ` style="--g:${color}"` : ""}><small>${esc(p.name)} landed on</small><b>${esc(title)}</b>${sub ? `<span>${sub}</span>` : ""}</div>`;
-  const done = l.done && l.outcome ? `<p class="note good">${icon("check", "xs")} ${esc(l.outcome)}</p>` : "";
+  const done = l.done && l.outcome ? `<p class="note good">${icon("check", "xs")} ${esc(l.reason || l.outcome)}</p>` : "";
   let body = "";
   switch (l.kind) {
     case "buy": {
@@ -361,9 +361,11 @@ export function filingCard(s, f, { focus = false } = {}) {
   const showCost = effect && !cond.text.toLowerCase().includes(effect.slice(0, -1).toLowerCase());
   const condition = cond ? `<div class="condition">${icon("gavel", "xs")} <span><b>Condition:</b> ${esc(cond.text)}${showCost ? `<small class="cost"><b>What it costs:</b> ${esc(effect)}</small>` : ""}${open ? '<small class="muted">Sign to accept it, or withdraw the filing (the fee is not refunded).</small>' : ""}</span></div>` : "";
   const drafting = f.status === "awaiting_condition" ? `<div class="condition pending"><span class="spinner"></span> The regulator is drafting a condition…${btn("Use a house condition", "local-condition", { id: f.id }, "sm ghost")}</div>` : "";
+  // An AI player signs only trades the app can settle: anything else waits for the host to sign for it or withdraw.
+  const leftToHost = open && !B.botCanJudge(f) ? f.parties.filter(id => !f.signatures[id] && E.isBot(s.players.find(p => p.id === id))) : [];
   const sigs = ["awaiting_signatures", "scheduled", "stalled"].includes(f.status) || Object.keys(f.signatures).length ? `<div class="sigs">${f.parties.map(id => f.signatures[id]
     ? `<span class="sig ok">${icon("check", "xs")} ${esc(who(s, id))}</span>`
-    : open ? btn(`Sign as ${esc(who(s, id))}`, "sign", { id: f.id, party: id }, "sm primary") : `<span class="sig">${esc(who(s, id))}</span>`).join("")}</div>` : "";
+    : open ? btn(`Sign as ${esc(who(s, id))}`, "sign", { id: f.id, party: id }, "sm primary") : `<span class="sig">${esc(who(s, id))}</span>`).join("")}</div>${leftToHost.length ? `<p class="muted small">${esc(leftToHost.map(id => who(s, id)).join(" and "))}: AI, ${leftToHost.length === 1 ? "signs" : "sign"} only trades the app can settle. Sign for ${leftToHost.length === 1 ? "it" : "them"}, or withdraw the filing.</p>` : ""}` : "";
   const votes = Object.entries(f.votes).map(([companyId, box]) => voteBoxView(s, f, companyId, box, open)).join("");
   const timing = f.status === "scheduled" ? `<p class="muted small">Settles automatically when round ${f.settleRound} begins.</p>`
     : f.status === "stalled" ? `<p class="note warn">Could not settle: ${esc(f.note)} — retries each turn until fixed or withdrawn.</p>`
@@ -533,7 +535,7 @@ export function logView(s, ui) {
     const entries = s.ledger.filter(e => !query || e.text.toLowerCase().includes(query)).slice(-300).reverse();
     let lastRound = null;
     body = `<div class="row"><input name="log-query" type="search" placeholder="Search the ledger" value="${esc(ui.logQuery || "")}" class="grow"></div>
-      <div class="row"><input name="note-text" placeholder="Add a note to the record" class="grow" maxlength="500">${btn("Add", "add-note", {}, "sm")}</div>
+      <div class="row"><input name="note-text" placeholder="Add a note to the record" class="grow" maxlength="500" value="${esc(ui.noteDraft || "")}">${btn("Add", "add-note", {}, "sm")}</div>
       <ol class="ledger">${entries.map(e => {
         const header = e.round !== lastRound ? `<li class="round-sep">Round ${e.round}</li>` : "";
         lastRound = e.round;
@@ -586,7 +588,9 @@ export function remoteCards(s, remote) {
 /** The floating tray: the latest caption and the heard proposals. Hidden while a sheet is open. */
 export function heardTray(s, heard, caption) {
   const cap = caption ? `<div class="caption${caption.source === "remote" ? " remote" : ""}">${icon(caption.source === "remote" ? "live" : "wave", "xs")}<b>${esc(caption.speaker || (caption.source === "remote" ? "Remote" : "Table"))}</b><span>${esc(caption.text)}</span></div>` : "";
-  return `${cap}${heardCards(s, heard)}`;
+  // The floating tray shows the newest two; the clerk sheet has them all.
+  const more = s && !s.ended && heard.length > 2 ? `<div class="heard-item heard-more">${btn(`${plural(heard.length - 2, "more thing")} heard: open the clerk`, "open-sheet", { sheet: "clerk" }, "ghost sm grow")}</div>` : "";
+  return `${cap}${heardCards(s, heard.slice(0, 2))}${more}`;
 }
 
 /* ------------------------------------------------------------------ the end ------------------------------------------------------------------ */

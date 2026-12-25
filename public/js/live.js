@@ -5,7 +5,8 @@
  * escaped before use.
  */
 import { CARD_DECKS } from "./cards.js";
-export const PROTOCOL = 1;
+// 2: the 2.5 game (AI players, the table's draws held on the host). A device on an older page is told to reload.
+export const PROTOCOL = 2;
 /** The hosted relay this build points at by default (empty: set one in Settings → Live table). */
 export const DEFAULT_LIVE_SERVER = "";
 
@@ -95,8 +96,9 @@ export class LiveLink {
       this.onMessage(msg);
     };
     ws.onclose = event => {
-      clearInterval(this.pingTimer);
+      // An old socket closing late leaves the new one's heartbeat alone.
       if (this.ws !== ws) return;
+      clearInterval(this.pingTimer);
       this.ws = null;
       if (this.stopped) { this.onStatus("closed", {}); return; }
       const fatal = FATAL[event.code];
@@ -148,7 +150,10 @@ export function liveSnapshot(game, level = 0) {
   let closed = keep.closed;
   // Filings and rulings are stored newest first, the ledger oldest first.
   const filings = game.filings.filter(f => !CLOSED.has(f.status) || closed-- > 0);
-  return { ...game, ledger: game.ledger.slice(-keep.ledger), filings, rulings: game.rulings.slice(0, keep.rulings), auctions: sealed(game.auctions), decks: faceDown(game.decks) };
+  // The table's draws and the AI players' salt stay on the host: with them, anyone could work out the next
+  // roll, a regulator ruling or an AI player's sealed bid before it happens.
+  const { seed, secret, ...rest } = game;
+  return { ...rest, ledger: game.ledger.slice(-keep.ledger), filings, rulings: game.rulings.slice(0, keep.rulings), auctions: sealed(game.auctions), decks: faceDown(game.decks) };
 }
 
 /**

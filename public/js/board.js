@@ -72,12 +72,18 @@ export function deed(id) {
 }
 
 /** Find a square from loose spoken or typed text ("boardwalk", "B&O", "electric"). */
-export function findSquare(text) {
+/**
+ * The square a name means. Where several fit, a street before a railroad ("Pennsylvania" is the avenue),
+ * then the first one ahead of square `from` (a token moving "to Chance" goes to the next Chance).
+ */
+export function findSquare(text, { from = null } = {}) {
   const needle = String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
   if (!needle) return null;
   const normalized = SQUARES.map(square => ({ square, name: square.name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() }));
-  return normalized.find(item => item.name === needle)?.square
-    || normalized.find(item => item.name.startsWith(needle))?.square
-    || normalized.find(item => needle.length >= 4 && item.name.includes(needle))?.square
+  const ahead = item => (Number.isInteger(from) ? (item.square.index - from - 1 + SQUARES.length) % SQUARES.length : item.square.index);
+  const best = list => list.sort((a, b) => Number(b.square.kind === "street") - Number(a.square.kind === "street") || ahead(a) - ahead(b))[0]?.square;
+  return best(normalized.filter(item => item.name === needle))
+    || best(normalized.filter(item => item.name.startsWith(needle)))
+    || best(normalized.filter(item => needle.length >= 4 && item.name.includes(needle)))
     || null;
 }

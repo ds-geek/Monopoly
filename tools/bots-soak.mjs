@@ -20,8 +20,8 @@ export function playGame(seed, { players = 3, rounds = 250, maxMoves = 25_000 } 
   const rng = seeded(seed * 7919 + 17);
   const names = Array.from({ length: players }, (_, i) => `Bot ${i + 1}`);
   const bots = names.map((_, i) => LEVELS[(i + seed) % LEVELS.length]);
-  let s = E.createGame(names, { bots, rng });
-  // The game id seeds the AI's tie-breaks: a fixed one makes a run repeat exactly.
+  // The game id and secret seed the AI's tie-breaks, and the seed the table's draws: fixed ones make a run repeat exactly.
+  let s = E.createGame(names, { bots, rng, seed, secret: seed });
   s = { ...structuredClone(s), id: `soak-${seed}` };
   const start = total(s);
   let avoid = [], seq = -1, perTurn = 0, turnKey = "", moves = 0;

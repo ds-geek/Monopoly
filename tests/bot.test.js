@@ -12,7 +12,7 @@ const seeded = seed => () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 const total = s => s.players.reduce((sum, p) => sum + p.cash, 0) + s.pot + s.bank.cash - s.bank.emergency;
 const edit = (s, fn) => { const j = JSON.parse(E.exportGame(s)); fn(j); return E.importGame(JSON.stringify(j)); };
 // A fixed game id: a bot's small personal taste for each deed comes from it, so tests see the same bot every run.
-const game = (bots = [null, "normal", null, null], options = {}) => edit(E.createGame(["Sam", "Robo", "Priya", "Jo"], { regulator: "off", bots, ...options }), j => { j.id = "game-test"; });
+const game = (bots = [null, "normal", null, null], options = {}) => edit(E.createGame(["Sam", "Robo", "Priya", "Jo"], { regulator: "off", bots, ...options }), j => { j.id = "game-test"; j.seed = 1; j.secret = 1; });
 const give = (s, id, ...props) => props.reduce((acc, p) => E.buyProperty(acc, id, p, 1), s);
 const at = id => SQUARES.findIndex(sq => sq.id === id);
 /** Put the current player (a bot or not) on a square with that landing open, as if just moved there. */
@@ -212,8 +212,10 @@ test("a bot signs a good trade, declines a poor one with what it wants, and won'
   assert.match(B.describe(poor, "P2", no), /Robo declines Sam ⇄ Robo: it wants about/);
   const after = B.applyBotMove(poor, "P2", no);
   assert.equal(after.filings[0].status, "withdrawn");
+  // Written terms are the host's to sign or withdraw: the AI leaves them alone rather than kill the deal.
   const worded = offer(900, "Robo also never charges Sam rent");
-  assert.equal(B.nextMove(worded, "P2").type, "withdraw");
+  assert.equal(B.nextMove(worded, "P2"), null);
+  assert.equal(B.botCanJudge(worded.filings[0]), false);
 });
 
 test("a bot one deed short of a set offers a price the holder's own valuation accepts", () => {
@@ -230,7 +232,62 @@ test("a bot one deed short of a set offers a price the holder's own valuation ac
   assert.equal(f.status, "awaiting_signatures");
   assert.match(f.title, /^Robo: .* for New York Avenue$/);
   assert.equal(B.nextMove(s, "P3").type, "sign", "Priya's own valuation says yes");
+  assert.ok(f.signatures.P2, "filing it is Robo's signature");
   assert.notEqual(B.nextMove(s, "P2").type, "offer_trade", "one open offer at a time");
+});
+
+test("a bot signs its own offer again once the regulator adds a condition it can live with", () => {
+  let s = give(game([null, "hard", "normal", null], { regulator: "classic" }), "P2", "st-james", "tennessee");
+  s = give(s, "P3", "new-york");
+  s = afterRoll(robosTurn(s));
+  const m = B.nextMove(s, "P2");
+  assert.equal(m.type, "offer_trade");
+  s = B.applyBotMove(s, "P2", m, () => 0.3); // conditional in Classic
+  let f = s.filings[0];
+  assert.equal(f.status, "awaiting_condition");
+  s = E.setCondition(s, f.id, E.houseCondition(s, f));
+  f = s.filings[0];
+  assert.deepEqual(f.signatures, {}, "a condition clears the signatures");
+  assert.deepEqual(B.nextMove(s, "P2"), { type: "sign", filing: f.id, say: "signed" }, "its own offer, still a gain after the condition");
+});
+
+test("a hard bot raises enough to buy the deed that completes its set, without mortgaging that set", () => {
+  let s = give(game([null, "hard", null, null]), "P2", "st-james", "tennessee", "boardwalk");
+  s = afterRoll(robosTurn(s));
+  s = E.moveTo(s, "P2", 19, { collectGo: false }); // New York Avenue, for sale
+  s = edit(s, j => { j.players[1].cash = 210; });
+  assert.equal(s.turn.landing.kind, "buy");
+  const raise = B.nextMove(s, "P2");
+  assert.deepEqual(raise, { type: "mortgage", property: "boardwalk" }, "cash in hand covers the price, not the cushion: raise first");
+  s = B.applyBotMove(s, "P2", raise);
+  assert.equal(B.nextMove(s, "P2").type, "buy_landing");
+});
+
+test("a bot uses its Get Out of Jail Free card rather than pay bail on the third try", () => {
+  let s = edit(robosTurn(game()), j => {
+    Object.assign(j.players[1], { inJail: true, jailTries: 2, jailCards: 1, position: 10 });
+    for (const d of DEEDS.slice(0, 22)) j.props[d.id].owners = [{ id: "P3", pct: 100 }]; // late: few deeds left to buy
+  });
+  assert.equal(B.nextMove(s, "P2").type, "use_jail_card");
+  s = edit(s, j => { j.players[1].jailTries = 0; });
+  assert.equal(B.nextMove(s, "P2").type, "roll", "earlier, Jail is a safe place to wait");
+});
+
+test("a rent-free pass on a shared deed still leaves the other owner's rent, raised if need be", () => {
+  let s = edit(give(game(), "P2", "baltic"), j => {
+    j.props.boardwalk.owners = [{ id: "P3", pct: 50 }, { id: "P4", pct: 50 }];
+    j.passes.push({ id: "pass-1", holderId: "P2", grantorId: "P3", untilRound: 9, filingId: "F9", used: false, usedRound: null });
+  });
+  s = afterRoll(robosTurn(s));
+  s = E.moveTo(s, "P2", 39, { collectGo: false });
+  s = edit(s, j => { j.players[1].cash = 5; });
+  assert.equal(s.turn.landing.kind, "rent");
+  assert.deepEqual(B.nextMove(s, "P2"), { type: "mortgage", property: "baltic" }, "$25 to Jo is still due");
+  s = B.applyBotMove(s, "P2", B.nextMove(s, "P2"));
+  assert.deepEqual(B.nextMove(s, "P2"), { type: "pay_rent", pass: "pass-1" });
+  s = B.applyBotMove(s, "P2", B.nextMove(s, "P2"));
+  assert.equal(E.getPlayer(s, "P4").cash, 1525);
+  assert.equal(E.getPlayer(s, "P3").cash, 1500);
 });
 
 /* ------------------------------------------------------------------ whole games ------------------------------------------------------------------ */

@@ -55,6 +55,12 @@ export const botsOf = s => E.activePlayers(s).filter(E.isBot);
 const styleOf = p => STYLE[levelOf(p)] || STYLE.normal;
 
 /** A steady number in [0, 1) for a choice: the same state gives the same move. */
+/**
+ * What makes each AI player's choices its own: the game, and a secret the game keeps on the host. Devices
+ * get the game without the secret (live.js), so nobody can work out an AI player's sealed bid from it.
+ */
+const salt = s => `${s.id}:${s.secret ?? ""}`;
+
 export function noise(...parts) {
   let h = 2166136261;
   for (const ch of parts.join("|")) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); }
@@ -105,7 +111,7 @@ export function worth(s, me, id, style = styleOf(me), along = []) {
   else factor += mine ? 0.25 : -0.1;
   if (DEEDS.filter(x => !owners(s, x.id).length).length < 8) factor += 0.1;
   // A little taste of its own, on the list price only: bots don't all value a deed alike.
-  return Math.round(d.price * (factor + (noise(s.id, me.id, id) - 0.5) * 0.16));
+  return Math.round(d.price * (factor + (noise(salt(s), me.id, id) - 0.5) * 0.16));
 }
 
 /**
@@ -138,11 +144,18 @@ export function cushion(s, me, style = styleOf(me)) {
   return Math.round(Math.min(style.maxCushion, Math.max(style.cushion, near * style.danger * 1.5, far * style.danger * 0.6)));
 }
 
-/** Cash that could be raised without selling a building: mortgages outside built-up groups, and shares. */
+/**
+ * Cash a soft raise could find (raiseMoves with soft): shares it may sell now, and mortgages on deeds outside
+ * its sets and built-up groups. Nothing it would not actually sell for a purchase.
+ */
 function liquid(s, me) {
   let total = me.cash;
-  for (const d of DEEDS) if (alone(s, d.id, me.id) && !s.props[d.id].mortgaged && !hasBuildings(s, d.group)) total += d.mortgage;
-  for (const [id, st] of Object.entries(s.stocks)) if (id !== me.id && st.status === "listed") total += Math.floor((st.holdings[me.id] || 0) * st.price * 0.9);
+  for (const d of DEEDS) if (alone(s, d.id, me.id) && !s.props[d.id].mortgaged && !hasBuildings(s, d.group) && !wholeSet(s, d.id, me.id) && !E.auctionFor(s, d.id)) total += d.mortgage;
+  for (const [id, st] of Object.entries(s.stocks)) {
+    if (id === me.id || st.status !== "listed") continue;
+    const free = Math.min((st.holdings[me.id] || 0) - E.promisedShares(s, me.id, id), E.exchangeRoom(st));
+    if (free > 0) total += Math.floor(free * st.price * 0.9);
+  }
   return total;
 }
 
@@ -153,14 +166,15 @@ function liquid(s, me) {
  * a bank loan, buildings, then the deeds of complete sets. `soft` stops before anything that hurts the
  * bot's sets (used to raise cash for a purchase rather than a debt).
  */
-function* raiseMoves(s, me, need, { soft = false } = {}) {
+function* raiseMoves(s, me, need, { soft = false, keepGroup = null } = {}) {
   if (need <= 0) return;
   const stocks = Object.entries(s.stocks).filter(([id, st]) => id !== me.id && st.status === "listed" && (st.holdings[me.id] || 0) > 0)
     .map(([id, st]) => ({ id, st, free: Math.min((st.holdings[me.id] || 0) - E.promisedShares(s, me.id, id), E.exchangeRoom(st)) }))
     .filter(x => x.free > 0).sort((a, b) => b.free * b.st.price - a.free * a.st.price);
   for (const { id, st, free } of stocks) yield { type: "sell_shares", company: id, shares: Math.min(free, Math.max(1, Math.ceil(need / Math.max(1, st.price * 0.95)))) };
   const mortgageable = DEEDS.filter(d => alone(s, d.id, me.id) && !s.props[d.id].mortgaged && !hasBuildings(s, d.group) && !E.auctionFor(s, d.id));
-  const loose = mortgageable.filter(d => !wholeSet(s, d.id, me.id)).sort((a, b) => a.price - b.price);
+  // Cheapest first, and never first the group a purchase is meant to complete.
+  const loose = mortgageable.filter(d => !wholeSet(s, d.id, me.id)).sort((a, b) => Number(a.group === keepGroup) - Number(b.group === keepGroup) || a.price - b.price);
   for (const d of loose) yield { type: "mortgage", property: d.id };
   if (soft) return;
   const q = E.bankQuote(s);
@@ -194,12 +208,12 @@ function* landingMoves(s, me, style) {
   const t = s.turn, l = t.landing;
   switch (l.kind) {
     case "rent": {
+      // A rent-free pass frees the share of the owner who granted it: the other owners' rent is still due.
       const pass = E.usablePasses(s, me.id, l.propertyId)[0];
-      if (pass) { yield { type: "pay_rent", pass: pass.id }; break; }
       let q;
-      try { q = E.rentQuote(s, me.id, l.propertyId, t.dice ? t.dice[0] + t.dice[1] : 0); }
+      try { q = E.rentQuote(s, me.id, l.propertyId, t.dice ? t.dice[0] + t.dice[1] : 0, pass ? [pass.grantorId] : []); }
       catch (error) { yield { type: "stuck", why: error.message }; return; }
-      yield* settle(s, me, q.total, { type: "pay_rent" }, rentCreditor(s, me, l.propertyId), `${E.money(q.total)} rent on ${DEED[l.propertyId].name}`);
+      yield* settle(s, me, q.total, { type: "pay_rent", ...(pass ? { pass: pass.id } : {}) }, rentCreditor(s, me, l.propertyId), `${E.money(q.total)} rent on ${DEED[l.propertyId].name}`);
       return;
     }
     case "tax": yield* settle(s, me, l.amount, { type: "pay_tax" }, E.BANK, `${E.money(l.amount)} ${SQUARES[l.square].name}`); return;
@@ -219,9 +233,12 @@ function* buyMoves(s, me, style, l) {
   const value = worth(s, me, d.id, style);
   const keen = value >= price * 1.45;
   const level = levelOf(me);
-  const fancy = level === "easy" ? d.kind !== "utility" || noise(s.id, me.id, d.id, "utility") < 0.5 : true;
-  if (me.cash >= price && fancy && (me.cash - price >= reserve || (keen && me.cash - price >= reserve * 0.3))) yield { type: "buy_landing", say: keen ? "set" : "buy" };
-  else if (style.raiseToBuy && keen && me.cash < price && liquid(s, me) - price >= reserve * 0.5) yield* raiseMoves(s, me, price - me.cash, { soft: true });
+  const fancy = level === "easy" ? d.kind !== "utility" || noise(salt(s), me.id, d.id, "utility") < 0.5 : true;
+  // What must be left after paying: the cushion, or less of it for a deed it really wants.
+  const keep = keen ? reserve * 0.3 : reserve;
+  if (fancy && me.cash - price >= keep) yield { type: "buy_landing", say: keen ? "set" : "buy" };
+  // Hard bots raise the cash for a deed they really want, enough to buy it and keep that much back.
+  else if (style.raiseToBuy && keen && fancy && liquid(s, me) - price >= reserve * 0.5) yield* raiseMoves(s, me, Math.ceil(price + keep - me.cash), { soft: true, keepGroup: d.group });
   // Declined: the bank auctions it, and everyone, this bot included, may bid.
   yield { type: "auction_landing" };
   yield { type: "pass" };
@@ -230,10 +247,12 @@ function* buyMoves(s, me, style, l) {
 function* jailMoves(s, me, style) {
   const bail = s.settings.bail;
   const unowned = DEEDS.filter(d => !owners(s, d.id).length).length;
-  const out = style.bailOut ? me.cash >= bail + style.bailOut : unowned >= 10 && me.cash - bail >= cushion(s, me, style);
-  if (out && me.jailCards > 0) yield { type: "use_jail_card" };
+  // Out early while there are deeds to buy (easy bots always want out); late in the game Jail is a safe place.
+  const wantOut = Boolean(style.bailOut) || unowned >= 10;
+  // A Get Out of Jail Free card costs nothing: use it to get out, and on the third try rather than pay the bail.
+  if (me.jailCards > 0 && (wantOut || me.jailTries >= 2)) yield { type: "use_jail_card" };
+  const out = style.bailOut ? me.cash >= bail + style.bailOut : wantOut && me.cash - bail >= cushion(s, me, style);
   if (out && me.cash >= bail) yield { type: "pay_bail" };
-  // Late in the game Jail is a safe place: roll for doubles.
 }
 
 /** The business of a turn once the dice are done: bills, loans, mortgages, building, the market, deals. */
@@ -241,18 +260,23 @@ function* manageMoves(s, me, style) {
   const reserve = cushion(s, me, style);
   const dues = E.openDues(s, me.id);
   for (const due of dues) if (me.cash >= due.amount) yield { type: "pay_due", due: due.id };
-  // A bill is a debt: raise the cash for it, short of selling buildings, and spend nothing until it's paid.
-  if (dues.length) { yield* raiseMoves(s, me, Math.min(...dues.map(d => d.amount)) - me.cash, { soft: true }); return; }
+  // A bill is a debt: raise the cash for it and spend nothing until it's paid. One owed to a player, who is
+  // waiting for the money, is raised in full (a loan, buildings); the bank's, short of selling buildings.
+  if (dues.length) {
+    const first = [...dues].sort((a, b) => Number(Boolean(b.to && b.to !== E.BANK)) - Number(Boolean(a.to && a.to !== E.BANK)) || a.amount - b.amount)[0];
+    yield* raiseMoves(s, me, first.amount - me.cash, { soft: !(first.to && first.to !== E.BANK) });
+    return;
+  }
   for (const loan of E.openLoans(s, me.id)) {
     const due = loan.status === "delinquent" || loan.dueRound <= s.round;
     if (me.cash >= loan.balance && (due || me.cash - loan.balance >= reserve + 300)) yield { type: "repay_loan", loan: loan.id };
-    if (due) { yield* raiseMoves(s, me, loan.balance - me.cash, { soft: true }); return; }
+    // An overdue loan is raised in full: the bank's penalties cost more than a building.
+    if (due) { yield* raiseMoves(s, me, loan.balance - me.cash); return; }
   }
   const mortgaged = DEEDS.filter(d => alone(s, d.id, me.id) && s.props[d.id].mortgaged && !E.auctionFor(s, d.id))
     .sort((a, b) => Number(groupComplete(s, b.id, me.id)) - Number(groupComplete(s, a.id, me.id)) || b.price - a.price);
   for (const d of mortgaged) if (me.cash - Math.round(d.mortgage * 1.1) >= reserve + style.unmortgageCushion) { yield { type: "unmortgage", property: d.id }; break; }
-  const build = buildMove(s, me, style, reserve);
-  if (build) yield build;
+  yield* buildMoves(s, me, style, reserve);
   // A set first, then the market.
   if (style.deals) { const offer = dealMove(s, me, style, reserve); if (offer) yield offer; }
   if (style.shares) yield* marketMoves(s, me, style, reserve);
@@ -264,10 +288,11 @@ function groupComplete(s, id, pid) {
   return d.kind === "street" && groupDeeds(d.group).every(x => alone(s, x.id, pid));
 }
 
-function buildMove(s, me, style, reserve) {
-  if (me.freezeUntil >= s.round) return null;
+/** Houses it can afford on its sets, the best rent gain per dollar first (the planner tries the next if one fails). */
+function* buildMoves(s, me, style, reserve) {
+  if (me.freezeUntil >= s.round) return;
   const groups = new Set(DEEDS.filter(d => wholeSet(s, d.id, me.id)).map(d => d.group));
-  let best = null;
+  const options = [];
   for (const group of groups) {
     const streets = groupDeeds(group).map(d => ({ d, b: s.props[d.id].buildings, mortgaged: s.props[d.id].mortgaged }));
     if (streets.some(x => x.mortgaged) || E.openAuctions(s).some(a => DEED[a.propertyId].group === group)) continue;
@@ -275,13 +300,13 @@ function buildMove(s, me, style, reserve) {
     if (low >= style.maxHouses) continue;
     if (low < 4 ? s.supply.houses < 1 : s.supply.hotels < 1) continue;
     const target = streets.filter(x => x.b === low).sort((a, b) => b.d.price - a.d.price)[0].d;
-    const cost = target.buildCost;
+    // What the engine charges now: a lumber tariff or a subsidy in the news changes the price.
+    const cost = Math.round(target.buildCost * E.buildFactor(s));
     if (me.cash - cost < reserve + style.buildCushion) continue;
     const now = low === 0 ? target.rents[0] * 2 : target.rents[low];
-    const gain = (target.rents[low + 1] - now) / cost;
-    if (!best || gain > best.gain) best = { gain, id: target.id };
+    options.push({ gain: (target.rents[low + 1] - now) / Math.max(1, cost), id: target.id });
   }
-  return best ? { type: "build", property: best.id } : null;
+  for (const o of options.sort((a, b) => b.gain - a.gain)) yield { type: "build", property: o.id };
 }
 
 /** Normal and hard bots buy shares the market undervalues with spare cash, at most once a turn; hard ones sell the overvalued. */
@@ -367,17 +392,22 @@ export function bidMove(s, me, a, style = styleOf(me)) {
   const live = s.props[d.id];
   let value = a.sellerId === E.BANK || a.pct >= 99.99 ? worth(s, me, d.id, style) : Math.round(d.price * a.pct / 100 * 0.8);
   if (live.mortgaged) value -= Math.round(d.mortgage * 1.1 * a.pct / 100);
-  const limit = Math.min(Math.round(value * style.bidOver), me.cash - Math.round(cushion(s, me, style) * 0.6));
+  let limit = Math.min(Math.round(value * style.bidOver), me.cash - Math.round(cushion(s, me, style) * 0.6));
+  // The deed it just declined at list price: never more than that at the bank's auction of it.
+  const l = s.turn.landing;
+  if (a.sellerId === E.BANK && s.turn.playerId === me.id && l?.propertyId === a.propertyId) limit = Math.min(limit, d.price);
   const floor = Math.max(1, a.reserve || 0);
   if (limit < floor) return null;
   if (a.mode === "silent") {
     if (a.bids.some(b => b.playerId === me.id)) return null;
-    const bid = Math.min(limit, round5(limit * (0.8 + 0.15 * noise(s.id, me.id, a.id))));
+    const bid = Math.min(limit, round5(limit * (0.8 + 0.15 * noise(salt(s), me.id, a.id))));
     return bid >= floor ? { type: "bid", auction: a.id, amount: bid } : null;
   }
   const top = E.highBid(a);
   if (top?.playerId === me.id) return null;
-  const next = top ? top.amount + Math.max(style.step, round5(d.price * 0.08)) : Math.max(floor, round5(d.price * 0.4));
+  // A share on sale is bid on by its size: half a deed opens at half the price and rises in half steps.
+  const share = Math.min(1, (a.pct || 100) / 100);
+  const next = top ? top.amount + Math.max(style.step, round5(d.price * 0.08 * share)) : Math.max(floor, round5(d.price * 0.4 * share));
   return next <= limit ? { type: "bid", auction: a.id, amount: next } : null;
 }
 
@@ -407,12 +437,20 @@ export function judge(s, me, f, style = styleOf(me)) {
   const gives = sideValue(s, me, f.gives?.[me.id], { giving: true, otherId: other, style });
   let gain = gets - gives;
   const cond = f.regulator?.condition;
-  if (cond?.mechanic === "levy") gain -= cond.value || 0;
+  const levy = cond?.mechanic === "levy" ? cond.value || 0 : 0;
+  gain -= levy;
   if (cond?.mechanic === "rent_relief" && f.parties[1] === me.id) gain -= 60;
   if (cond?.mechanic === "no_build") gain -= 40 * (f.gives?.[other] || []).filter(a => a.type === "property").length;
+  // Cash it hands over, and the levy: a deal it can't pay for stalls at settlement.
+  const cashOut = (f.gives?.[me.id] || []).reduce((sum, a) => sum + (a.type === "cash" ? a.amount : 0), 0) + levy;
+  if (cashOut > me.cash) return { ok: false, why: `it can't pay ${E.money(cashOut)} now` };
+  // Its own offer was priced when it made it: it signs unless a condition or a change since makes it a loss.
+  const mine = f.parties[0] === me.id;
+  if (!mine && me.cash - cashOut < cushion(s, me, style) * 0.5) return { ok: false, why: "it would leave too little cash" };
   const size = Math.max(100, gets + gives);
-  const need = style.accept * size;
+  const need = mine ? 0 : style.accept * size;
   if (gain >= need) return { ok: true, gain: Math.round(gain) };
+  if (mine) return { ok: false, why: cond ? "the regulator's condition makes it a loss" : "it no longer pays" };
   return { ok: false, short: round10(need - gain), why: `it wants about ${E.money(round10(need - gain))} more` };
 }
 
@@ -423,13 +461,20 @@ function voteChoice(s, me, f, companyId) {
     const value = list => list.reduce((sum, a) => sum + (a.type === "cash" ? a.amount : a.type === "property" ? DEED[a.propertyId].price * a.pct / 100 : a.type === "shares" ? a.shares * (s.stocks[a.companyId]?.price || 0) : 40), 0);
     return value(back) >= value(side) * 0.95 ? "yes" : "no";
   }
-  return noise(s.id, me.id, f.id, "vote") > (f.kind === "merger" ? 0.35 : 0.4) ? "yes" : "no";
+  return noise(salt(s), me.id, f.id, "vote") > (f.kind === "merger" ? 0.35 : 0.4) ? "yes" : "no";
 }
+
+/** A deal the AI can weigh and the app can settle: a trade of cash, deeds, shares and cards, with no written terms. */
+export const botCanJudge = f => f.kind === "trade" && !String(f.terms || "").trim();
 
 function* filingMoves(s, me, style) {
   for (const f of s.filings) {
+    // Its own offer that couldn't settle (the cash or a deed is gone): withdrawn, so it doesn't hang on.
+    if (f.status === "stalled" && f.parties[0] === me.id && botCanJudge(f)) { yield { type: "withdraw", filing: f.id, why: "it could not settle", say: "stale" }; continue; }
     if (f.status !== "awaiting_signatures") continue;
     if (f.parties.includes(me.id)) {
+      // Written terms, a contract, a policy or a merger: the host signs for it or withdraws (views.js says so).
+      if (!botCanJudge(f)) continue;
       if (!f.signatures[me.id]) {
         const verdict = judge(s, me, f, style);
         yield verdict.ok ? { type: "sign", filing: f.id, say: "signed" } : { type: "withdraw", filing: f.id, why: verdict.why, say: "declined" };
@@ -549,7 +594,7 @@ export function describe(s, botId, m) {
  * Apply a bot's move to the game. Device moves go through R.playMove, the same check a player's own device
  * gets; host moves go to the engine. Throws a GameError if the move no longer fits the state.
  */
-export function applyBotMove(s, botId, m, rng = Math.random) {
+export function applyBotMove(s, botId, m, rng = null) {
   const me = s.players.find(p => p.id === botId);
   if (!me || !E.isBot(me)) throw new E.GameError("That seat isn't played by the AI.");
   switch (m.type) {

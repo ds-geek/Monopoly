@@ -147,7 +147,11 @@ function cloudLoop({ language, onLine, onState, players, samples, canSpend }) {
       mic?.close();
       onState("idle");
     },
-    pause(on) { paused = on; if (on) segmenter?.reset(); }
+    pause(on) {
+      paused = on;
+      if (on && segmenter?.speaking) { segmenter.reset(); onState("listening"); if (queue.length && !timer && !busy) timer = setTimeout(flush, 1200); }
+      else if (on) segmenter?.reset();
+    }
   };
   let segmenter = null;
   (async () => {
@@ -155,7 +159,12 @@ function cloudLoop({ language, onLine, onState, players, samples, canSpend }) {
     if (stopped) { mic.close(); return; }
     segmenter = createSegmenter({
       rate: mic.rate,
-      onSpeech: on => { if (on) { clearTimeout(timer); timer = null; onState("hearing"); } else onState("listening"); },
+      onSpeech: on => {
+        if (on) { clearTimeout(timer); timer = null; onState("hearing"); return; }
+        onState("listening");
+        // A cough or a word too short to count still ends the wait: the talk queued before it goes out.
+        if (queue.length && !timer && !busy) timer = setTimeout(flush, 1200);
+      },
       onSegment: samplesOut => {
         queue.push(samplesOut);
         queuedSamples += samplesOut.length;
@@ -192,28 +201,51 @@ export async function recordClip(ms = 3500) {
 /** Android's recognizer stops after each pause, so this restarts it and stitches results into lines. */
 function nativeLoop({ language, onLine, onState }) {
   const sr = nativeSpeech();
-  let stopped = false, paused = false, starting = false, partial = "", watchdog = null;
+  let stopped = false, paused = false, starting = false, partial = "", watchdog = null, failures = 0, lang = language, fellBack = false;
   const handles = [];
-  const finish = () => { const text = partial.trim(); partial = ""; if (text) onLine({ text, speaker: null }); };
+  // What was heard while the app was talking, or after the loop stopped, is not table talk.
+  const finish = () => { const text = partial.trim(); partial = ""; if (text && !stopped && !paused) onLine({ text, speaker: null }); };
   const begin = async () => {
     if (stopped || paused || starting) return;
     starting = true;
-    try { await sr.start({ language, maxResults: 1, partialResults: true, popup: false }); onState("listening"); }
-    catch { /* busy: the watchdog tries again */ }
-    finally { starting = false; }
+    try {
+      await sr.start({ language: lang, maxResults: 1, partialResults: true, popup: false });
+      failures = 0;
+      if (!stopped && !paused) onState("listening");
+    } catch (error) {
+      // Busy right after a stop is normal (the watchdog tries again); a language the phone can't
+      // recognize falls back to English (India) once; a recognizer that keeps refusing is reported.
+      failures += 1;
+      const message = String(error?.message || error || "");
+      if (/language/i.test(message) && !fellBack && lang !== "en-IN") {
+        fellBack = true; failures = 0;
+        onState("error", `This phone can't recognize ${lang}: listening in English (India) instead.`);
+        lang = "en-IN";
+      } else if (failures >= 8 && !stopped) {
+        onState("error", `The phone's speech recognizer keeps refusing${message ? ` (${message})` : ""}. Try cloud listening in Settings.`);
+        handle.stop();
+      }
+    } finally { starting = false; }
+  };
+  const listen = async (event, fn) => {
+    const h = await sr.addListener(event, fn);
+    if (stopped) h?.remove?.(); else handles.push(h);
   };
   (async () => {
     const available = await sr.available().catch(() => ({ available: false }));
+    if (stopped) return;
     if (!available.available) throw new Error("This device has no speech recognizer. Use cloud listening instead.");
     const perm = await sr.checkPermissions().catch(() => ({}));
     if (perm.speechRecognition !== "granted" && (await sr.requestPermissions()).speechRecognition !== "granted") throw new Error("Microphone permission was denied.");
-    handles.push(await sr.addListener("partialResults", data => { if (data?.matches?.[0]) partial = data.matches[0]; }));
-    handles.push(await sr.addListener("listeningState", data => { if (data?.status === "stopped") setTimeout(() => { finish(); begin(); }, 700); }));
+    if (stopped) return;
+    await listen("partialResults", data => { if (!stopped && !paused && data?.matches?.[0]) partial = data.matches[0]; });
+    await listen("listeningState", data => { if (data?.status === "stopped") setTimeout(() => { if (!stopped) { finish(); begin(); } }, 700); });
+    if (stopped) return;
     // Silence ends a session with an error and no "stopped" event: check and restart.
     watchdog = setInterval(async () => {
       if (stopped || paused || starting) return;
       const state = await sr.isListening().catch(() => ({ listening: true }));
-      if (!state.listening) { finish(); begin(); }
+      if (!state.listening && !stopped && !paused) { finish(); begin(); }
     }, 2000);
     await begin();
   })().catch(error => { onState("error", error.message); handle.stop(); });
@@ -221,40 +253,72 @@ function nativeLoop({ language, onLine, onState }) {
     engine: "device",
     stop() {
       if (stopped) return;
+      finish();
       stopped = true;
       clearInterval(watchdog);
       sr.stop().catch(() => {});
-      finish();
-      handles.forEach(h => h.remove?.());
+      handles.splice(0).forEach(h => h?.remove?.());
       onState("idle");
     },
-    pause(on) { paused = on; if (on) sr.stop().catch(() => {}); else begin(); }
+    pause(on) {
+      if (on === paused) return;
+      paused = on;
+      if (on) { partial = ""; sr.stop().catch(() => {}); } else begin();
+    }
   };
   return handle;
 }
 
 function browserLoop({ language, onLine, onState }) {
   const Recognition = BrowserRecognition();
-  let rec = null, stopped = false, paused = false;
+  let rec = null, stopped = false, paused = false, errors = 0, lang = language, fellBack = false, restart = null;
+  const fail = message => { onState("error", message); handle.stop(); };
+  const quit = r => { try { r?.abort ? r.abort() : r?.stop(); } catch { /* not running */ } };
+  // One recognizer at a time: a stopped one's late events are ignored, and only the current one restarts.
   const begin = () => {
-    if (stopped || paused) return;
-    rec = new Recognition();
-    rec.lang = language; rec.continuous = true; rec.interimResults = false; rec.maxAlternatives = 1;
-    rec.onresult = event => {
+    clearTimeout(restart); restart = null;
+    if (stopped || paused || rec) return;
+    const self = rec = new Recognition();
+    self.lang = lang; self.continuous = true; self.interimResults = false; self.maxAlternatives = 1;
+    self.onresult = event => {
+      if (rec !== self || stopped || paused) return;
       for (let i = event.resultIndex; i < event.results.length; i += 1) {
         if (!event.results[i].isFinal) continue;
         const text = event.results[i][0].transcript.trim();
-        if (text) onLine({ text, speaker: null });
+        if (text) { errors = 0; onLine({ text, speaker: null }); }
       }
     };
-    rec.onerror = event => { if (["not-allowed", "service-not-allowed"].includes(event.error)) { onState("error", "Microphone permission was denied."); handle.stop(); } };
-    rec.onend = () => { if (!stopped && !paused) setTimeout(begin, 250); };
-    try { rec.start(); onState("listening"); } catch { setTimeout(begin, 1000); }
+    self.onerror = event => {
+      if (rec !== self) return;
+      const error = event.error;
+      if (error === "not-allowed" || error === "service-not-allowed") { fail("Microphone permission was denied."); return; }
+      if (error === "audio-capture") { fail("No microphone was found."); return; }
+      if (error === "language-not-supported") {
+        if (!fellBack) { fellBack = true; onState("error", `This browser can't recognize ${lang}: listening in English instead.`); lang = lang === "en-IN" ? "en-US" : "en-IN"; return; }
+        fail("This browser's recognizer doesn't support the table's language. Try cloud listening in Settings.");
+        return;
+      }
+      if (error === "no-speech" || error === "aborted") return;
+      errors += 1;
+      if (errors >= 6) fail(`The browser's speech recognizer keeps failing (${error}). Try cloud listening in Settings.`);
+    };
+    self.onend = () => {
+      if (rec !== self) return;
+      rec = null;
+      // Back off while it keeps failing (a lost connection), up to 8 seconds.
+      if (!stopped && !paused) restart = setTimeout(begin, Math.min(8000, 250 * 2 ** errors));
+    };
+    try { self.start(); onState("listening"); }
+    catch { rec = null; errors += 1; if (errors >= 6) fail("The browser's speech recognizer won't start. Try cloud listening in Settings."); else restart = setTimeout(begin, 1000); }
   };
   const handle = {
     engine: "device",
-    stop() { if (stopped) return; stopped = true; try { rec?.stop(); } catch { /* not running */ } onState("idle"); },
-    pause(on) { paused = on; if (on) { try { rec?.stop(); } catch { /* not running */ } } else begin(); }
+    stop() { if (stopped) return; stopped = true; clearTimeout(restart); const r = rec; rec = null; quit(r); onState("idle"); },
+    pause(on) {
+      if (on === paused) return;
+      paused = on;
+      if (on) { clearTimeout(restart); const r = rec; rec = null; quit(r); } else begin();
+    }
   };
   begin();
   return handle;

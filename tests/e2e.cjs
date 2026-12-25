@@ -289,10 +289,15 @@ async function liveChecks(browser, errors) {
   await host.click('#top [data-act="undo"]');
   await viewer.waitForFunction(() => !globalThis.__boardroomViewer.game.turn.rolled);
   // Real dice, entered on the player's own screen: 1 + 2 lands on Baltic Avenue, which they buy themselves.
+  // Where devices roll the app's dice, dice typed in wait for the host, who can see the real ones.
   await viewer.click('.vw-turn [data-act="toggle-real-dice"]');
   await viewer.click('.vw-turn [data-act="pick-die"][data-die="0"][data-n="1"]');
   await viewer.click('.vw-turn [data-act="pick-die"][data-die="1"][data-n="2"]');
   await viewer.click('.vw-turn [data-act="roll-real"]');
+  await host.waitForSelector('#heard [data-act="remote-apply"]');
+  assert.match(await host.locator("#heard").innerText(), /Sam rolls 1 and 2[\s\S]*dice typed in/i);
+  assert.equal((await H()).turn.rolled, false, "nothing moves before the host applies it");
+  await host.click('#heard [data-act="remote-apply"]');
   await viewer.waitForSelector('.vw-turn [data-act="buy-landing"]');
   assert.equal(await viewer.locator('.vw-turn [data-sheet="auction"], .vw-turn [data-reason="rent waived"]').count(), 0, "the bank's auction and waivers stay with the host");
   await viewer.click('.vw-turn [data-act="buy-landing"]');

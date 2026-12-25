@@ -187,7 +187,15 @@ export function phoneticKeys(word) {
 // Hindi words that are never a player's name, however they sound.
 const NOT_NAMES = new Set(("ne ko ka ki ke se pe par me men mein main mai hai hain he tha thi the aur ya to toh bhi hi na nahi nahin kya ek do jo vo vah voh yah ye is us un in "
   + "apna mera meri mere tera teri uska iska unka sab kuch abhi phir fir sau hazar de di diya diye die lo le liya liye kar karo kiya gaya gayi aya mil mila mile rupye rupae "
-  + "paise bhai yar yaar ji han haan ab jab tab kab sath sat ath tin char panch das bis tis chalis pachas sattar assi nabbe").split(" "));
+  + "paise bhai yar yaar ji han haan ab jab tab kab sath sat ath tin char panch das bis tis chalis pachas sattar assi nabbe "
+  // Pronouns, question words and verbs that sound like names (तुम is not Tom, करना is not Karan, कौन is not Khan).
+  + "tum tumhe tumhen tumne tumko tumhara tumhari tumhare tujhe tujhko mujhe mujhko ham hum hame hamen hamne hamko hamara hamari hamare "
+  + "aap ap apko aapko aapka aapki aapke apne apni maine mainne usne unhone kisne kisko kiska kiski kaun kaunsa kahan kahaan yahan vahan wahan "
+  + "kyon kyun kaise kitna kitne kitni agar lekin magar par bas sirf thik thik accha acha achha chalo chal chalie ruko dekho suno sunao bolo "
+  + "bola bole boli kaha kahe kahi dena dene deni deta deti dete dega degi denge lena lene leti leta lete lega legi lenge karna karne karni "
+  + "karta karti karte karega karegi karenge karen karein kare chahie chahiye hua hue hui raha rahi rahe gae gai gaye gayi gaya wala wale wali "
+  + "vala vale vali jita jiti jite jeeta hara hare haar kam jyada zyada thoda bahut bina sath sar sir pahle pehle bad baad vapas wapas jaldi "
+  + "abhi kal aj aaj koi kuchh sabko sabse sabka bari chaal pasa ghar kiraya kharida becha liya diya kiya lie die kie").split(" "));
 
 // English game words that Hindi writes in Devanagari, as wordToLatin spells them.
 const LOANWORDS = {
@@ -210,8 +218,15 @@ function nameIndex(names) {
   return owners;
 }
 /** The player a word in Devanagari names, when exactly one does. */
+// Hindi's commonest little words stay words even beside a player of that name: जो (who) is not Jo, दिया (gave) is not Diya.
+const ALWAYS_WORDS = new Set("ne ko ka ki ke se pe par me men mein main hai hain ho tha thi the aur ya to toh bhi hi na nahi nahin kya ek do jo vo vah voh ye yah is us un in diya diye di de lo le liya liye kar karo kiya".split(" "));
+
 function nameFor(word, latin, index, names) {
   if (names.includes(word)) return word;
+  if (ALWAYS_WORDS.has(latin)) return null;
+  // A name the way the table typed it (बीना for Bina) is that player, however common the word.
+  const exact = names.find(name => !hasDevanagari(name) && !/\s/.test(name) && fold(name.toLowerCase()) === fold(latin));
+  if (exact) return exact;
   if (NOT_NAMES.has(latin) || LOANWORDS[latin]) return null;
   const found = new Set(phoneticKeys(latin).map(key => index.get(key)).filter(n => n !== undefined));
   return found.size === 1 && !found.has(null) ? [...found][0] : null;
@@ -228,11 +243,24 @@ export function latinize(text, names = []) {
   const index = nameIndex(names);
   const twoWord = names.filter(n => /\s/.test(n));
   let out = source.replace(/[०-९]/g, d => DIGITS[d]).replace(/\s*[\u0964\u0965]+/g, ".");
-  // Two-word names first ("मिस्टर स्मिथ").
-  for (const name of twoWord) {
-    const keys = new Set(phoneticKeys(name.replace(/\s+/g, "")));
-    out = out.replace(/([\u0900-\u0963\u0970-\u097f]+)\s+([\u0900-\u0963\u0970-\u097f]+)/g, (pair, a, b) =>
-      phoneticKeys(wordToLatin(a) + wordToLatin(b)).some(k => keys.has(k) && index.get(k) !== null) ? name : pair);
+  // Two-word names first ("मिस्टर स्मिथ"), trying every pair of neighbouring words ("सैम मिस्टर स्मिथ को").
+  if (twoWord.length) {
+    const nameKeys = twoWord.map(name => [name, new Set(phoneticKeys(name.replace(/\s+/g, "")))]);
+    const pairName = (a, b) => {
+      const keys = phoneticKeys(wordToLatin(a) + wordToLatin(b));
+      return nameKeys.find(([, own]) => keys.some(k => own.has(k) && index.get(k) !== null))?.[0] || null;
+    };
+    const runs = [...out.matchAll(/[\u0900-\u0963\u0970-\u097f]+/g)];
+    let rebuilt = "", last = 0;
+    for (let i = 0; i < runs.length; i += 1) {
+      const a = runs[i], b = runs[i + 1];
+      const name = b && /^\s+$/.test(out.slice(a.index + a[0].length, b.index)) ? pairName(a[0], b[0]) : null;
+      if (!name) continue;
+      rebuilt += out.slice(last, a.index) + name;
+      last = b.index + b[0].length;
+      i += 1;
+    }
+    out = rebuilt + out.slice(last);
   }
   return out.replace(/[\u0900-\u0963\u0970-\u097f]+/g, word => {
     const latin = wordToLatin(word);
@@ -255,13 +283,22 @@ const HUNDRED = new Set(["sau"]), THOUSAND = new Set(["hazar", "hajar"]);
 const FRACTIONS = { dedh: 1.5, ded: 1.5, dhai: 2.5 };
 const ADJUST = { sadhe: 0.5, sade: 0.5, sava: 0.25, sawa: 0.25, paune: -0.25, pone: -0.25 };
 
-/** "do sau" → 200, "dhai sau" → 250, "saade teen sau" → 350, "ek hazaar do sau pachaas" → 1250, "pachaas" → 50. */
-export function hindiNumbers(text) {
+// Words that give: "do sau do" is "give 200", and "do sau do do" is "give 202".
+const GIVING = new Set(["do", "de", "dedo", "dena", "dene", "dega", "degi", "denge", "diye", "diya", "di", "die", "dijiye", "dijie"]);
+
+/**
+ * "do sau" → 200, "dhai sau" → 250, "saade teen sau" → 350, "ek hazaar do sau pachaas" → 1250, "pachaas" → 50.
+ * names: the players' names, in lower case: a player called Das is not ten.
+ */
+export function hindiNumbers(text, names = []) {
   const words = String(text ?? "").split(" ");
   const at = k => fold(words[k] || "");
+  const named = new Set(names.flatMap(n => String(n).toLowerCase().split(/\s+/)).filter(Boolean).flatMap(n => [n, fold(n)]));
+  const scale = w => HUNDRED.has(w) || THOUSAND.has(w);
   const count = k => {
     const w = at(k);
     if (/^\d+$/.test(w)) return [Number(w), k + 1];
+    if ((named.has(words[k]) || named.has(w)) && !scale(at(k + 1))) return null;
     if (w in UNITS) return [UNITS[w], k + 1];
     if (w in TENS) return [TENS[w], k + 1];
     return null;
@@ -289,13 +326,15 @@ export function hindiNumbers(text) {
     if (hundreds) { total += hundreds[0]; next = hundreds[1]; }
     if (next > k) {
       const rest = count(next);
-      if (rest && rest[0] < 100) { total += rest[0]; next = rest[1]; }
+      // A "do" ending an amount is the verb ("Sam ko do sau do", give Sam 200), unless a verb of giving follows it.
+      const verb = at(next) === "do" && !GIVING.has(at(next + 1));
+      if (rest && rest[0] < 100 && !verb) { total += rest[0]; next = rest[1]; }
       out.push(String(Math.round(total)));
       k = next;
       continue;
     }
     const w = at(k);
-    out.push(ALONE.has(w) ? String(TENS[w]) : words[k]);
+    out.push(ALONE.has(w) && !named.has(words[k]) && !named.has(w) ? String(TENS[w]) : words[k]);
     k += 1;
   }
   return out.join(" ");

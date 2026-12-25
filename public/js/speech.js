@@ -29,24 +29,41 @@ const setSpeaking = delta => {
 
 export const canSpeak = () => Boolean(nativeTts() || globalThis.speechSynthesis);
 
+// Speech in progress: each resolves its speak() call. stopSpeaking() settles them all, so a voice engine
+// that never reports the end can't keep the table listener paused.
+const inFlight = new Set();
+function settle(promise, ms) {
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); inFlight.delete(done); resolve(); };
+    const timer = setTimeout(done, ms);
+    inFlight.add(done);
+    Promise.resolve(promise).then(done, done);
+  });
+}
+
 /** Say something aloud. Resolves when it has been spoken (or could not be). */
 export async function speak(text, { lang = "en-US", rate = 1.05, interrupt = false } = {}) {
   const clean = String(text || "").replace(/\s+/g, " ").trim().slice(0, 500);
   if (!clean || !canSpeak()) return;
   setSpeaking(1);
+  // Longer than the slowest voice takes to say it.
+  const longest = 8000 + clean.length * 120;
   try {
     const tts = nativeTts();
-    if (tts) { await tts.speak({ text: clean, lang, rate, queueStrategy: interrupt ? 0 : 1 }); return; }
+    if (tts) { await settle(tts.speak({ text: clean, lang, rate, queueStrategy: interrupt ? 0 : 1 }), longest); return; }
     const synth = globalThis.speechSynthesis;
     if (interrupt) synth.cancel();
-    await new Promise(resolve => {
+    await settle(new Promise(resolve => {
       const utterance = new SpeechSynthesisUtterance(clean);
       utterance.lang = lang;
       utterance.rate = rate;
-      utterance.onend = utterance.onerror = resolve;
+      let fallback = null;
+      const done = () => { clearTimeout(fallback); resolve(); };
+      utterance.onend = utterance.onerror = done;
+      // Some engines never fire onend: a fallback that starts with the words (queued words wait their turn).
+      utterance.onstart = () => { clearTimeout(fallback); fallback = setTimeout(done, 4000 + clean.length * 90); };
       synth.speak(utterance);
-      setTimeout(resolve, 4000 + clean.length * 90); // some engines never fire onend
-    });
+    }), longest + 30_000);
   } catch (error) {
     console.warn("Speech output", error);
   } finally {
@@ -57,6 +74,7 @@ export async function speak(text, { lang = "en-US", rate = 1.05, interrupt = fal
 export function stopSpeaking() {
   nativeTts()?.stop().catch(() => {});
   try { globalThis.speechSynthesis?.cancel(); } catch { /* not supported */ }
+  for (const done of [...inFlight]) done();
 }
 
 /* ------------------------------------------------------------------ push to talk ------------------------------------------------------------------ */
@@ -81,28 +99,38 @@ export function canListen(mode = "auto") {
 export function listen({ mode = "auto", language = "en", locale = "", names = [], onState = () => {} } = {}) {
   const e = voiceEngines();
   const lang = languageId(language), tag = locale || recognizerLocale(lang);
-  if ((mode === "device" || mode === "auto") && nativeSpeech()) return nativeListen(tag, onState);
+  if ((mode === "device" || mode === "auto") && nativeSpeech()) return nativeListen(tag, onState, mode === "auto" && e.cloud ? () => recordAndTranscribe(lang, onState, names) : null);
   if ((mode === "device" || mode === "auto") && BrowserRecognition()) return browserListen(tag, onState);
   if (mode !== "device" && e.cloud) return recordAndTranscribe(lang, onState, names);
   throw new Error(mode === "cloud" ? "Cloud voice needs an OpenRouter key and microphone access." : "Voice input is not available here. Add an OpenRouter key in Settings to use cloud voice.");
 }
 
-function nativeListen(language, onState) {
+function nativeListen(language, onState, fallback = null) {
   const sr = nativeSpeech();
-  let stopped = false;
+  let stopped = false, inner = null;
   const result = (async () => {
     const available = await sr.available().catch(() => ({ available: false }));
-    if (!available.available) throw new Error("This device has no speech recognizer. Switch voice to Cloud in Settings.");
+    if (stopped) return "";
+    if (!available.available) {
+      // Auto mode with a key: record and transcribe in the cloud instead.
+      if (fallback) { inner = fallback(); return inner.result; }
+      throw new Error("This device has no speech recognizer. Switch voice to Cloud in Settings.");
+    }
     const perm = await sr.checkPermissions().catch(() => ({}));
     if (perm.speechRecognition !== "granted") {
       const asked = await sr.requestPermissions();
       if (asked.speechRecognition !== "granted") throw new Error("Microphone permission was denied.");
     }
+    if (stopped) return "";
     onState("listening");
     const out = await sr.start({ language, maxResults: 1, partialResults: false, popup: false });
     return (out?.matches?.[0] || "").trim();
   })();
-  return { engine: "device", result: result.finally(() => onState("idle")), stop: () => { if (!stopped) { stopped = true; sr.stop().catch(() => {}); } } };
+  return {
+    get engine() { return inner?.engine || "device"; },
+    result: result.finally(() => onState("idle")),
+    stop: () => { if (stopped) return; stopped = true; if (inner) inner.stop(); else sr.stop().catch(() => {}); }
+  };
 }
 
 function browserListen(language, onState) {

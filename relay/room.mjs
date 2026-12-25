@@ -8,7 +8,7 @@
  * host's latest snapshot for late joiners and passes messages on. Viewers' text is checked
  * for size and rate only; the host app treats everything it receives as untrusted.
  */
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 export const LIMITS = Object.freeze({
   maxMessageBytes: 512 * 1024, // a snapshot with a trimmed ledger is ~20–80 KB
   maxViewers: 40,

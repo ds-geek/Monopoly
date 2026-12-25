@@ -413,13 +413,14 @@ test("the jackpot tax runs from 10% to 110%, and its brackets contradict each ot
   assert.equal(E.jackpotTax(100000).net, 0, "never below nothing");
   let s = game({ jackpotTax: true });
   s = E.transfer(s, "P2", "POT", 500);
+  s = E.moveTo(s, "P1", 20, { collectGo: false }); // Sam lands on Free Parking
   const before = cash(s, "P1"), bank = s.bank.cash;
   s = E.collectPot(s, "P1");
   assert.equal(cash(s, "P1") - before, 310);
   assert.equal(s.pot, 0);
   assert.equal(s.bank.cash - bank, 190, "the tax goes to the bank");
   assert.match(s.ledger.at(-1).text, /\$500, less \$190 jackpot tax, so \$310 collected/);
-  let off = E.transfer(game(), "P2", "POT", 500);
+  let off = E.moveTo(E.transfer(game(), "P2", "POT", 500), "P1", 20, { collectGo: false });
   assert.equal(cash(E.collectPot(off, "P1"), "P1") - cash(off, "P1"), 500, "games without the rule pay the whole pot");
 });
 
@@ -497,6 +498,7 @@ test("rolls, jackpots and jail only touch the player whose turn it is", () => {
   assert.equal(s.turn.landing.done, false, "jailing someone else leaves Sam's square open");
   assert.throws(() => E.goToJail(s, "P3"), /already in Jail/);
   s = E.transfer(s, "P2", E.POT, 50);
+  s = E.moveTo(s, "P2", 20, { collectGo: false }); // Alex stands on Free Parking (moved by hand)
   s = E.collectPot(s, "P2");
   assert.equal(s.turn.landing.done, false);
   assert.equal(s.pot, 0);

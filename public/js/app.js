@@ -53,7 +53,13 @@ let voiceSession = null;
 
 /* ------------------------------------------------------------------ state changes ------------------------------------------------------------------ */
 
-function persist() { saveGame(game, undo); }
+let saveWarned = "";
+function persist() {
+  const status = saveGame(game, undo);
+  // Said once a session: a game that can't be saved is lost when the app closes.
+  if (status === "failed" && saveWarned !== "failed") { saveWarned = "failed"; setTimeout(() => toast(isNative() ? "This phone's browser storage is full: the game is kept in the app's backup only. Export it from the menu to be safe." : "This browser's storage is full, so the game isn't being saved. Export it from the menu to keep it.", { kind: "warn", ms: 9000 }), 0); }
+  else if (status === "short" && !saveWarned) { saveWarned = "short"; setTimeout(() => toast("Storage is nearly full: only the last few moves can be undone after the app restarts.", { kind: "warn" }), 0); }
+}
 
 /** A fresh table: drop messages and toasts that belong to the previous game. */
 function resetTable() {
@@ -61,6 +67,8 @@ function resetTable() {
   ui.toast = null; clearTimeout(toastTimer);
   ui.heard = []; table.samples = []; table.lines = []; table.caption = null;
   ui.remote = { claims: [], asks: [] }; live.grants.clear();
+  // Questions waiting for the clerk were about the old game.
+  clerkQueue.length = 0;
 }
 
 /** Keep a new game state as one undo step. Starting a round also writes its (local) headlines. */
@@ -137,27 +145,32 @@ function doUndo() {
 function afterCommit() {
   if (!game) return;
   for (const f of game.filings.filter(x => x.status === "awaiting_condition")) {
-    if (pendingConditions.has(f.id)) continue;
-    pendingConditions.add(f.id);
-    const id = f.id;
-    const apply = condition => quietly(g => (g.filings.find(x => x.id === id)?.status === "awaiting_condition" ? E.setCondition(g, id, condition) : g));
+    // Keyed by game: a new game numbers its filings from 1 again, and a late answer is for the old one.
+    const id = f.id, gid = game.id, jobKey = `${gid}:${id}`;
+    if (pendingConditions.has(jobKey)) continue;
+    pendingConditions.add(jobKey);
+    const apply = condition => quietly(g => (g?.id === gid && g.filings.find(x => x.id === id)?.status === "awaiting_condition" ? E.setCondition(g, id, condition) : g));
     // Without a key, or when the wording leaves out the cost, the regulator's plain house wording is used.
-    const house = () => E.houseCondition(game, game.filings.find(x => x.id === id) || f);
+    const house = () => (game?.id === gid ? E.houseCondition(game, game.filings.find(x => x.id === id) || f) : null);
     const job = AI.aiReady() ? C.writeCondition(game, f).catch(house) : Promise.resolve(house());
-    job.then(condition => { apply(condition); sound("stamp"); }).finally(() => pendingConditions.delete(id));
+    job.then(condition => { if (condition && game?.id === gid) { apply(condition); sound("stamp"); } })
+      .catch(error => console.warn("Regulator's condition", error?.message || error))
+      .finally(() => pendingConditions.delete(jobKey));
   }
   keepAwake(prefs.keepAwake && !game.ended);
 }
 
 function upgradeHeadlines(round) {
-  if (!AI.aiReady() || !AI.aiSettings().headlines || pendingHeadlines.has(round)) return;
-  pendingHeadlines.add(round);
+  const gid = game?.id, key = `${gid}:${round}`;
+  if (!gid || !AI.aiReady() || !AI.aiSettings().headlines || pendingHeadlines.has(key)) return;
+  pendingHeadlines.add(key);
   setTimeout(() => {
-    const moves = game?.lastMoves?.round === round ? game.lastMoves.moves : null;
+    const moves = game?.id === gid && game.lastMoves?.round === round ? game.lastMoves.moves : null;
     if (!moves) return;
     // One call: the analysts' read nudges each close (at most 5%) and the headlines replace the house ones.
     C.readMarket(game, moves).then(({ headlines, readings }) => {
       quietly(g => {
+        if (g?.id !== gid) return g;
         let next = g;
         if (readings.length && next.lastMoves?.round === round && !next.lastMoves.reacted) next = E.marketReaction(next, round, readings);
         if (headlines.length && next.news.some(n => n.round === round)) next = E.addNews(next, round, headlines);
@@ -201,7 +214,10 @@ async function clerkSend(raw, { by = null, voice = false, remote = false, typed 
     // answers in the language it was asked in (Devanagari when the answer will be read aloud).
     const spoken = voice || prefs.speakClerk === "always";
     const language = L.speaksHindi(prefs.language) ? L.replyInstruction(prefs.language, text, { spoken }) : "";
+    const gid = game.id;
     const r = await C.askClerk(game, by ? `${by} says: ${text}` : text, { language });
+    // A new game started while the clerk was thinking: the answer was about the old one.
+    if (game?.id !== gid) return;
     const nothing = !r.reply && !r.question && !r.actions.length && !r.ruling;
     clerkReplied(nothing
       ? { role: "clerk", text: "I couldn't turn that into anything. Try rephrasing.", error: true }
@@ -225,7 +241,8 @@ function clerkReplied(message, { ask, by, voice, remote }) {
     actions: (message.actions || []).map(a => C.describeAction(game, a)), ruling: message.ruling?.verdict || "", error: Boolean(message.error)
   });
   if (prefs.speakClerk === "always" || (prefs.speakClerk !== "off" && voice)) say(spokenReply(message));
-  if (message.actions?.length && voice && table.listener) monitor.expectAnswer(15_000);
+  // A bare "yes" in the next few seconds answers this question: the clerk's plan, not a card heard before it.
+  if (message.actions?.length && voice && table.listener) { monitor.expectAnswer(15_000); table.clerkAskedAt = Date.now(); }
   if ((voice || remote) && ui.sheet?.type !== "clerk") {
     if (!ui.sheet) openSheet("clerk");
     else toast(`The clerk answered${by ? ` ${by}` : ""}.`, { action: { label: "Open", act: "open-sheet", data: { sheet: "clerk" } } });
@@ -334,8 +351,15 @@ const monitor = createMonitor({
     else console.warn("Table monitor:", error?.message || error);
   }
 });
+// Reasons the table listener is paused: the app talking, a voice sample being recorded. It listens
+// again only when none is left (the app finishing a sentence mid-sample must not reopen the mic).
+const listenerHolds = new Set();
+function holdListener(reason, on) {
+  if (on) listenerHolds.add(reason); else listenerHolds.delete(reason);
+  table.listener?.pause(listenerHolds.size > 0);
+}
 // The app must not transcribe its own voice.
-onSpeaking(on => table.listener?.pause(on));
+onSpeaking(on => holdListener("speaking", on));
 
 function startTableListening() {
   if (table.token || !game) return;
@@ -358,6 +382,7 @@ function startTableListening() {
     samples: () => table.samples,
     canSpend: listenBudgetLeft
   });
+  if (listenerHolds.size) table.listener.pause(true);
   sound("tap"); haptic("medium");
   render();
 }
@@ -410,7 +435,7 @@ function heardLine(line) {
 function addHeard(p) {
   if (!game || game.ended) return;
   const item = { id: (heardSeq += 1), actions: p.actions, quote: p.text, summary: p.summary, speaker: p.speaker, at: Date.now() };
-  ui.heard = [item, ...ui.heard].slice(0, 2);
+  ui.heard = [item, ...ui.heard].slice(0, 5);
   sound("tap"); haptic("light");
   liveEvent("heard", { text: item.summary || item.actions.map(a => C.describeAction(game, a)).join(", then "), quote: item.quote || "" });
   refreshHeard();
@@ -447,13 +472,16 @@ function voiceCommand(kind, line) {
     paintListenState();
     setTimeout(paintListenState, 8100);
   } else if (kind === "apply") {
-    if (ui.heard.length) { applyHeard(ui.heard[0].id, { spoken: true }); return; }
+    // The newest question wins: the clerk's spoken plan when it asked after the last card was heard.
+    const clerkFirst = pendingClerkMessage() >= 0 && (table.clerkAskedAt || 0) > (ui.heard[0]?.at || 0) && Date.now() - table.clerkAskedAt < 20_000;
+    if (ui.heard.length && !clerkFirst) { applyHeard(ui.heard[0].id, { spoken: true }); return; }
     const k = pendingClerkMessage();
     if (k < 0) { sayPhrase("nothingToApply"); return; }
     const ok = applyClerk(k);
     if (!ok) sayPhrase("failed"); else if (!prefs.announce) sayPhrase("done");
   } else if (kind === "dismiss") {
-    if (ui.heard.length) { ui.heard.shift(); refreshHeard(); }
+    const clerkFirst = pendingClerkMessage() >= 0 && (table.clerkAskedAt || 0) > (ui.heard[0]?.at || 0) && Date.now() - table.clerkAskedAt < 20_000;
+    if (ui.heard.length && !clerkFirst) { ui.heard.shift(); refreshHeard(); }
     else { const k = pendingClerkMessage(); if (k >= 0) actions["clerk-dismiss"]({ msg: k }); }
     sayPhrase("okay");
   } else if (kind === "undo") {
@@ -466,7 +494,7 @@ async function recordVoiceSample(playerId) {
   const p = game && E.getPlayer(game, playerId);
   if (!p || table.recording) return;
   table.recording = p.id;
-  table.listener?.pause(true);
+  holdListener("sample", true);
   render();
   try {
     toast(`${p.name}: say a sentence now…`, { ms: 3500 });
@@ -478,7 +506,7 @@ async function recordVoiceSample(playerId) {
     toast(error.message, { kind: "warn" });
   } finally {
     table.recording = null;
-    table.listener?.pause(false);
+    holdListener("sample", false);
     render();
   }
 }
@@ -568,25 +596,41 @@ function cleanPeers(list) {
 /** Who a remote message is from: the seat the host let that device into, else its display name. */
 function remoteSpeaker(msg) {
   const seat = seatOf(msg.from);
-  return { seat, name: seat ? E.nameOf(game, seat) : cleanLine(msg.name, 24) || "Guest" };
+  const named = cleanLine(msg.name, 24);
+  return { seat, name: seat ? E.nameOf(game, seat) : named && named.toLowerCase() !== "guest" ? `Guest (${named})` : "Guest" };
 }
 
-function notify(peerId, text) {
-  if (typeof peerId === "string") live.conn?.send({ t: "direct", to: peerId, body: { t: "notice", text } });
+// Clerk questions from players' devices, per device: a few seconds apart, and a cap every five minutes
+// (lower for a device not in a seat). Each question is a paid model call on this device's key.
+const remoteAsks = new Map();
+function askRefusal(peer, seated) {
+  const now = Date.now(), recent = (remoteAsks.get(peer) || []).filter(at => now - at < 300_000);
+  remoteAsks.set(peer, recent);
+  if (recent.length && now - recent[recent.length - 1] < 5000) return "Give the clerk a few seconds between questions.";
+  if (recent.length >= (seated ? 15 : 4)) return seated ? "The clerk has had a lot of questions from this device: try again in a few minutes." : "Take your seat to ask the clerk more.";
+  recent.push(now);
+  return "";
+}
+
+function notify(peerId, text, { clerk = false } = {}) {
+  if (typeof peerId === "string") live.conn?.send({ t: "direct", to: peerId, body: { t: "notice", text, ...(clerk ? { clerk: true } : {}) } });
 }
 
 function remoteSay(msg) {
   const text = cleanLine(msg.text, 400);
   if (!text) return;
-  const { name } = remoteSpeaker(msg);
+  const { seat, name } = remoteSpeaker(msg);
   if (msg.clerk) {
-    if (!game) { notify(msg.from, "The clerk is available once the game starts."); return; }
+    if (!game) { notify(msg.from, "The clerk is available once the game starts.", { clerk: true }); return; }
+    const refusal = askRefusal(msg.from, Boolean(seat));
+    if (refusal) { notify(msg.from, refusal, { clerk: true }); return; }
     clerkSend(text, { by: name, remote: true });
     return;
   }
   if (msg.live) {
-    // A remote player's live microphone: part of the table talk while this device listens.
-    if (table.token) heardLine({ text, speaker: name, source: "remote" });
+    // A player's live microphone: part of the table talk while this device listens. A device not in
+    // a seat is a spectator: its talk isn't the table's.
+    if (table.token && seat) heardLine({ text, speaker: name, source: "remote" });
     return;
   }
   liveEvent("say", { name, text });
@@ -606,9 +650,8 @@ function remoteRoll(msg) {
   if (!seat) { notify(msg.from, "Pick your seat first: the host lets each device into its seat once."); return; }
   if (seat !== p.id) { notify(msg.from, `It's ${p.name}'s turn.`); return; }
   if (!t.canRoll || (t.landing && !t.landing.done)) { notify(msg.from, "Settle the current square first."); return; }
-  const [a, b] = E.rollTwoDice();
   ui.rollFx = true; ui.realDice = null;
-  run(`roll (${name}, remote)`, g => E.rollDice(g, a, b), { fx: "dice", close: false });
+  run(`roll (${name}, remote)`, g => E.rollTableDice(g), { fx: "dice", close: false });
   ui.rollFx = false;
 }
 
@@ -721,10 +764,11 @@ function remoteJoin(msg) {
 function seatJoiners() {
   for (const [peer, name] of live.joins) {
     const p = game.players.find(x => x.name.toLowerCase() === name.toLowerCase());
-    if (p && !E.isBot(p)) grantSeat(peer, p.id);
-    else if (p) direct(peer, { t: "denied", seat: p.id, text: `The host gave ${p.name} to the app's AI. Pick another seat, or ask the host for it.` });
+    if (p && E.isBot(p)) direct(peer, { t: "denied", seat: p.id, text: `The host gave ${p.name} to the app's AI. Pick another seat, or ask the host for it.` });
+    else if (p) grantSeat(peer, p.id);
   }
   live.joins.clear();
+  ui.setup.joined = [];
 }
 
 /** A move from a player's own device: checked here, then applied (or held for the host when it asks first). */
@@ -733,11 +777,12 @@ function remoteAct(msg) {
   const reply = (ok, text) => direct(msg.from, { t: "done", id, ok, text });
   if (!game) { reply(false, "No game is running."); return; }
   const seat = seatOf(msg.from);
-  if (!seat || seatTokens()[seat] !== msg.token) { reply(false, "This device isn't in a seat: pick yours again and the host will let you in."); return; }
+  // The device asks for its seat again on this answer (the host may have restarted and forgotten it).
+  if (!seat || seatTokens()[seat] !== msg.token) { direct(msg.from, { t: "done", id, ok: false, code: "unseated", text: "This device isn't in a seat: asking the host to let you back in." }); return; }
   const move = R.normalizeMove(msg.move);
   try { R.authorize(game, seat, move, { roll: prefs.liveRoll !== false }); }
   catch (error) { reply(false, error.message); return; }
-  const why = R.needsHost(game, seat, move);
+  const why = R.needsHost(game, seat, move, { roll: prefs.liveRoll !== false, cards: ui.cardMode });
   if ((prefs.liveMoves === "ask" && move.type !== "roll") || why) {
     const key = `ask${(askSeq += 1)}`;
     ui.remote.asks = [...ui.remote.asks, { key, peer: msg.from, id, seat, move, text: `${R.describeMove(game, seat, move)}${why ? ` (${why})` : ""}` }].slice(-12);
@@ -836,7 +881,7 @@ const BOT_FX = { roll: "dice", end_turn: "turn", collect_pot: "jackpot", auction
 function playBot(bot, move) {
   const before = game;
   let next;
-  try { next = B.applyBotMove(game, bot.id, move, Math.random); }
+  try { next = B.applyBotMove(game, bot.id, move); }
   catch (error) {
     if (!(error instanceof E.GameError)) {
       console.error(error);
@@ -878,7 +923,9 @@ function closeQuietAuction() {
   let soonest = Infinity;
   for (const a of B.closableAuctions(game)) {
     const mark = bots.quiet.get(a.id);
-    if (!mark || mark.seq !== a.seq) { bots.quiet.set(a.id, { seq: a.seq, since: now }); }
+    // A device's bid waiting for the host's yes is a bid: the auction stays open, and the quiet starts over.
+    const waiting = ui.remote.asks.some(x => x.move?.type === "bid" && x.move.auction === a.id);
+    if (!mark || mark.seq !== a.seq || waiting) { bots.quiet.set(a.id, { seq: a.seq, since: now }); }
     const since = bots.quiet.get(a.id).since;
     const people = E.activePlayers(game).some(p => !E.isBot(p) && p.id !== a.sellerId);
     const wait = Math.round((people ? AUCTION_QUIET_MS : 1200) * botFactor());
@@ -927,6 +974,7 @@ function showBotLine(bot, text, speakNow = false) {
 /** With "fresh lines" on and a key, a model writes the line for the moment; the canned one is said if it is slow or fails. */
 async function aiBotLine(bot, moment, what, fallback) {
   bots.lastAi = Date.now(); bots.lastLine = Date.now();
+  const gid = game?.id;
   let line = "";
   const lang = prefs.language === "hi" ? "Write it in Hindi, in Devanagari, keeping names and property names in English letters and amounts as $ figures."
     : prefs.language === "mixed" ? "Write it in Hinglish, Hindi and English mixed as typed in chats: the Hindi words in English letters, amounts as $ figures." : "Write it in English.";
@@ -938,7 +986,7 @@ async function aiBotLine(bot, moment, what, fallback) {
     });
     line = cleanLine(out?.data?.line, 140).replace(/^["“]|["”]$/g, "");
   } catch (error) { console.warn("AI player's line:", error?.message || error); }
-  if (!game || !game.players.some(p => p.id === bot.id)) return;
+  if (!game || game.id !== gid || !game.players.some(p => p.id === bot.id)) return;
   showBotLine(bot, line || fallback, true);
   if (ui.tab === "play" && !ui.sheet) render();
 }
@@ -1147,7 +1195,7 @@ const actions = {
     } catch (error) { failed(error); }
   },
   import: () => $("import-file").click(),
-  "import-confirm": () => { const next = ui.pendingImport; ui.pendingImport = null; if (!next) return; undo = []; game = null; resetTable(); resetBots(); commit(next, "import", { undoable: false }); ui.sheet = null; ui.tab = "play"; toast(`Loaded “${next.name}”, round ${next.round}.`); render(); },
+  "import-confirm": () => { const next = ui.pendingImport; ui.pendingImport = null; if (!next) return; undo = []; game = null; resetTable(); resetBots(); commit(next, "import", { undoable: false }); seatJoiners(); ui.sheet = null; ui.tab = "play"; toast(`Loaded “${next.name}”, round ${next.round}.`); render(); },
   export: async () => {
     if (!game) return;
     try {
@@ -1173,7 +1221,8 @@ const actions = {
   "review-ended": () => { ui.reviewEnded = true; render(); },
 
   // turn
-  roll: () => { const [a, b] = E.rollTwoDice(); ui.rollFx = true; ui.realDice = null; run("roll", g => E.rollDice(g, a, b), { fx: "dice" }); ui.rollFx = false; },
+  // The app's dice come from the table's own draws (R-06): undo and roll again gives the same dice.
+  roll: () => { ui.rollFx = true; ui.realDice = null; run("roll", g => E.rollTableDice(g), { fx: "dice" }); ui.rollFx = false; },
   "toggle-real-dice": () => { ui.realDice = ui.realDice ? null : [0, 0]; render(); },
   "pick-die": d => { ui.realDice[Number(d.die)] = Number(d.n); haptic("light"); render(); },
   "roll-real": () => { const [a, b] = ui.realDice || []; if (!a || !b) return; ui.realDice = null; run("roll", g => E.rollDice(g, a, b), { fx: "dice" }); },
@@ -1187,7 +1236,7 @@ const actions = {
   "collect-pot": d => run("jackpot", g => E.collectPot(g, d.id || g.turn.playerId), { fx: "jackpot" }),
   "card-amount": d => { ui.cardAmount = d.n; render(); },
   "card-mode": () => { ui.cardMode = ui.cardMode === "physical" ? "app" : "physical"; },
-  "draw-card": () => run("card", g => E.drawCard(g, Math.random), { fx: "stamp" }),
+  "draw-card": () => run("card", g => E.drawCard(g), { fx: "stamp" }),
   card: d => {
     const amount = n(val("card-amount") ?? ui.cardAmount);
     if (["collect", "pay", "collect_each", "pay_each"].includes(d.type) && !(amount > 0)) { toast("Enter the amount on the card first.", { kind: "warn" }); document.querySelector('[name="card-amount"]')?.focus(); return; }
@@ -1232,10 +1281,14 @@ const actions = {
   "close-auction": d => {
     const a = game.auctions.find(x => x.id === d.id);
     if (!a) return;
-    const name = E.prop(game, a.propertyId).name, top = E.highBid(a);
-    const text = !a.bids.length ? `Nobody has bid on ${esc(name)}: it stays with ${esc(E.nameOf(game, a.sellerId))}.`
-      : a.mode === "public" ? `Sell ${esc(name)} to ${esc(E.nameOf(game, top.playerId))} for ${E.money(top.amount)}? The bank keeps ${E.money(Math.round(top.amount * E.AUCTION_FEES.public))}.`
-        : `Open the ${E.rankedBids(a).length} sealed bids and sell ${esc(name)} to the best one its bidder can pay? The bank keeps 20%.`;
+    const deed = E.prop(game, a.propertyId), name = deed.name, top = E.highBid(a);
+    // The bank's own auction pays the bank the whole price; an owner's pays the bank its fee (5% or 20%).
+    const bank = a.sellerId === E.BANK, fee = E.auctionFee(a);
+    const cut = bank ? " The price goes to the bank." : "";
+    const interest = !bank && deed.mortgaged ? ` The buyer also pays the bank 10% mortgage interest.` : "";
+    const text = !a.bids.length ? `Nobody has bid on ${esc(name)}: it stays with ${bank ? "the bank" : esc(E.nameOf(game, a.sellerId))}.`
+      : a.mode === "public" ? `Sell ${esc(name)} to ${esc(E.nameOf(game, top.playerId))} for ${E.money(top.amount)}?${cut || ` The bank keeps ${E.money(Math.round(top.amount * fee))}.`}${interest}`
+        : `Open the ${E.rankedBids(a).length} sealed bids and sell ${esc(name)} to the best one its bidder can pay?${cut || ` The bank keeps ${Math.round(fee * 100)}%.`}${interest}`;
     confirmSheet("Close the auction?", text, "close-auction-force", { confirm: a.bids.length ? "Sold!" : "Close", data: { id: a.id } });
   },
   "close-auction-force": d => run("auction", g => E.closeAuction(g, d.id), { fx: "stamp" }),
@@ -1303,7 +1356,7 @@ const actions = {
   "board-filter": d => { ui.boardFilter = d.id; render(); },
   "board-mode": d => { ui.boardMode = d.id; render(); },
   "log-tab": d => { ui.logTab = d.id; render(); },
-  "add-note": () => { const text = val("note-text"); if (run("note", g => E.addNote(g, text))) toast("Note added."); },
+  "add-note": () => { const text = val("note-text"); if (run("note", g => E.addNote(g, text))) { ui.noteDraft = ""; drawn.delete("view"); render(); toast("Note added."); } },
   appeal: d => run(`appeal ${d.outcome}`, g => E.appealRuling(g, d.id, d.outcome)),
 
   // clerk
@@ -1439,6 +1492,7 @@ document.addEventListener("input", event => {
   if (name === "card-amount") { ui.cardAmount = el.value; return; }
   if (name.startsWith("bid-amount-")) { const id = name.slice(11); ui.bids[id] = { ...ui.bids[id], amount: el.value }; return; }
   if (name === "log-query") { ui.logQuery = el.value; render(); return; }
+  if (name === "note-text") { ui.noteDraft = el.value; return; }
   if (name.startsWith("setup-name-")) { ui.setup.names[Number(name.slice(11))] = el.value; return; }
   if (ui.sheet && el.closest("#sheet")) {
     ui.sheet.draft[name] = el.type === "checkbox" ? el.checked : el.value;
@@ -1463,11 +1517,12 @@ document.addEventListener("change", event => {
   if (name === "setup-breaking-news") { ui.setup.breakingNews = el.checked; return; }
   if (name === "card-square") { ui.cardSquare = Number(el.value); return; }
   if (name.startsWith("bidder-") && !el.closest("#sheet")) { const id = name.slice(7); ui.bids[id] = { ...ui.bids[id], bidder: el.value }; render(); return; }
+  // The bidder chosen on an auction card, in the page or a sheet: kept, so a redraw doesn't put the bid in someone else's name.
+  if (name.startsWith("bidder-")) { const id = name.slice(7); ui.bids[id] = { ...ui.bids[id], bidder: el.value }; }
   if (!ui.sheet || !el.closest("#sheet")) return;
   const d = ui.sheet.draft;
   d[name] = el.type === "checkbox" ? el.checked : el.value;
   if (name === "auction-mode") { d.mode = el.value; render(); return; }
-  if (name.startsWith("bidder-")) { const id = name.slice(7); ui.bids[id] = { ...ui.bids[id], bidder: el.value }; }
   if (name === "a") { d.givesA = []; if (d.b === d.a) { d.b = otherThan(d.a); d.givesB = []; } d.adding = null; }
   if (name === "b") { d.givesB = []; d.adding = null; }
   if (name === "acquirer" && d.target === d.acquirer) d.target = otherThan(d.acquirer);
@@ -1486,7 +1541,7 @@ document.addEventListener("keydown", event => {
   if (event.key === "Enter" && !event.shiftKey && event.target.name === "clerk-text") { event.preventDefault(); clerkSend(event.target.value, { typed: true }); }
   if (event.key === "Enter" && event.target.name === "live-server") { event.preventDefault(); actions[live.status === "off" || live.status === "failed" ? "live-start" : "live-server-save"](); }
   if (event.key === "Enter" && event.target.name === "new-name") { event.preventDefault(); actions["add-player"](); }
-  if (event.key === "Escape" && ui.sheet) { ui.sheet = null; render(); }
+  if (event.key === "Escape" && ui.sheet) actions["close-sheet"]();
   if ((event.ctrlKey || event.metaKey) && event.key === "z" && !/INPUT|TEXTAREA/.test(event.target.tagName)) { event.preventDefault(); doUndo(); }
 });
 
@@ -1552,60 +1607,122 @@ function mainView() {
 }
 
 function renderHeard() {
-  const box = $("heard");
-  if (box) box.innerHTML = remoteCards(game, ui.remote) + heardTray(game, ui.heard, table.caption);
+  paint("heard", remoteCards(game, ui.remote) + heardTray(game, ui.heard, table.caption), personsOwn());
 }
 /** Heard proposals changed: the clerk shows them while it is open, the floating tray otherwise. */
 function refreshHeard() { if (ui.sheet?.type === "clerk") render(); else renderHeard(); }
 
 function renderToast() {
   const t = ui.toast;
-  $("toast").innerHTML = t ? `<div class="toast ${t.kind}" role="status">${esc(t.text)}${t.action ? `<button type="button" class="btn sm" data-act="${t.action.act}"${Object.entries(t.action.data || {}).map(([k, v]) => ` data-${k}="${esc(v)}"`).join("")}>${esc(t.action.label)}</button>` : ""}</div>` : "";
+  paint("toast", t ? `<div class="toast ${t.kind}" role="status">${esc(t.text)}${t.action ? `<button type="button" class="btn sm" data-act="${t.action.act}"${Object.entries(t.action.data || {}).map(([k, v]) => ` data-${k}="${esc(v)}"`).join("")}>${esc(t.action.label)}</button>` : ""}</div>` : "", true);
 }
 
-/** With many players the strip scrolls sideways: keep its position across renders and the player up in view. */
-function keepStripInView(previous) {
+/**
+ * With many players the strip scrolls sideways: a redrawn strip keeps its position, and comes to the player
+ * up only when the turn passes (someone looking along the strip isn't pulled back on every move).
+ */
+let stripTurn = "";
+function keepStripInView(previous, redrawn) {
   const strip = document.querySelector(".strip");
   if (!strip) return;
-  strip.scrollLeft = previous;
+  if (redrawn) strip.scrollLeft = previous;
+  const turn = game ? `${game.id}:${game.round}:${game.turn.playerId}` : "";
+  if (turn === stripTurn) return;
+  stripTurn = turn;
   const current = strip.querySelector(".pchip.current");
   if (!current) return;
   const box = strip.getBoundingClientRect(), chip = current.getBoundingClientRect();
   if (chip.left < box.left || chip.right > box.right) strip.scrollLeft = Math.max(0, strip.scrollLeft + chip.left - box.left - 12);
 }
 
+/*
+ * Drawing without getting in the way. AI players and devices change the game every second or so, and each
+ * change draws the screen again: a part is redrawn only when its HTML changed (or a control in it was used
+ * since), never while a finger or the mouse is down (the tap would land on a replaced button), and, for a
+ * change the person didn't make, not while they are in a menu or typing in that part. It catches up as
+ * soon as they let go.
+ */
+const drawn = new Map();
+let pointerHeld = false, deferred = false, catchUpTimer = null;
+/** A render inside a person's own input event (a tap, a key, a choice): theirs, so it may redraw what they're using. */
+const personsOwn = () => { const type = globalThis.event?.type; return Boolean(type) && /^(click|input|change|submit|keydown|keyup|pointerup)$/.test(type); };
+function catchUp(ms) {
+  if (!deferred || catchUpTimer) return;
+  catchUpTimer = setTimeout(() => { catchUpTimer = null; if (deferred && !pointerHeld) render(); }, ms);
+}
+document.addEventListener("pointerdown", () => { pointerHeld = true; }, true);
+for (const type of ["pointerup", "pointercancel"]) document.addEventListener(type, () => { pointerHeld = false; catchUp(120); }, true);
+// Moving off a field catches up a moment later, after the tap that moved focus has landed.
+document.addEventListener("focusout", () => catchUp(180), true);
+// A control used since its part was drawn: the next render draws that part again, even with the same HTML.
+for (const type of ["input", "change"]) document.addEventListener(type, event => { const box = event.target?.closest?.("#top, #view, #tabs, #sheet, #heard"); if (box) drawn.delete(box.id); }, true);
+
+const TYPING = new Set(["text", "search", "number", "tel", "email", "url", "password", ""]);
+/** A control the person is using in `box` that a redraw would close or interrupt. */
+function inUse(box) {
+  const el = document.activeElement;
+  if (!el || el === document.body || !box.contains(el)) return false;
+  if (el.tagName === "SELECT") return true;
+  // The clerk's composer stays live (its draft is kept): the reply has to show while it keeps focus.
+  if (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && TYPING.has(el.type))) return el.name !== "clerk-text";
+  return false;
+}
+/** Draw `html` in the part `id` when it changed; false when nothing was drawn. */
+function paint(id, html, own) {
+  const box = $(id);
+  if (!box || drawn.get(id) === html) return false;
+  if (!own && inUse(box)) { deferred = true; return false; }
+  box.innerHTML = html;
+  drawn.set(id, html);
+  return true;
+}
+
 let lastSheetKey = null;
 function render() {
+  const own = personsOwn();
+  if (pointerHeld && !own) { deferred = true; liveSync(); return; }
+  deferred = false;
   const active = document.activeElement;
   const focusName = active?.name && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") ? active.name : null;
+  const focusBox = focusName ? active.closest("#view, #sheet, #top")?.id : null;
   const selection = focusName && typeof active.selectionStart === "number" ? [active.selectionStart, active.selectionEnd] : null;
   const sheetKey = ui.sheet ? `${ui.sheet.type}:${ui.sheet.id || ""}` : null;
   const sheetScroll = sheetKey === lastSheetKey ? document.querySelector("#sheet .sheet-body")?.scrollTop : 0;
+  const chatBefore = $("chat");
+  const chatAtEnd = !chatBefore || chatBefore.scrollHeight - chatBefore.scrollTop - chatBefore.clientHeight < 40;
+  const chatTop = chatBefore?.scrollTop || 0;
   const stripScroll = document.querySelector(".strip")?.scrollLeft || 0;
 
   // A new line from an AI player animates in once, not on every render after.
   ui.bots = { paused: bots.paused, why: bots.why, said: bots.said, fresh: Boolean(bots.said && !bots.said.drawn), speed: prefs.botSpeed || "normal" };
-  if (bots.said) bots.said.drawn = true;
-  $("top").innerHTML = topBar();
-  $("view").innerHTML = mainView();
+  const top = paint("top", topBar(), own);
+  const view = paint("view", mainView(), own);
+  if (view && bots.said) bots.said.drawn = true;
   $("view").className = `view tab-${game ? ui.tab : "setup"}`;
-  $("tabs").innerHTML = tabBar();
-  $("sheet").innerHTML = ui.sheet ? renderSheet(game, ui, { hasKey: AI.aiReady(), canVoice: canListen(AI.aiSettings().voice) || Boolean(table.token), prefs, version: VERSION, live: liveInfo(), table: tableInfo(), canSpeak: canSpeak() }) : "";
-  document.body.classList.toggle("sheet-open", Boolean(ui.sheet));
-  document.body.classList.toggle("no-tabs", !tabBar());
+  const tabs = tabBar();
+  paint("tabs", tabs, own);
+  const sheet = paint("sheet", ui.sheet ? renderSheet(game, ui, { hasKey: AI.aiReady(), canVoice: canListen(AI.aiSettings().voice) || Boolean(table.token), prefs, version: VERSION, live: liveInfo(), table: tableInfo(), canSpeak: canSpeak() }) : "", own);
+  // What is drawn decides the page's state: a sheet still on screen (its redraw waits) keeps it open.
+  document.body.classList.toggle("sheet-open", Boolean($("sheet").firstElementChild));
+  document.body.classList.toggle("no-tabs", !tabs);
   renderToast();
   renderHeard();
   paintListenState();
   liveSync();
 
-  // The same sheet drawn again (an update arrived) stays put: no slide-up, same scroll.
-  if (sheetKey && sheetKey === lastSheetKey) for (const el of document.querySelectorAll("#sheet .sheet, #sheet .backdrop")) el.classList.add("still");
-  const body = document.querySelector("#sheet .sheet-body");
-  if (body && sheetScroll) body.scrollTop = sheetScroll;
-  keepStripInView(stripScroll);
-  lastSheetKey = sheetKey;
-  if (focusName) {
-    const el = document.querySelector(`[name="${focusName}"]`);
+  if (sheet) {
+    // The same sheet drawn again (an update arrived) stays put: no slide-up, same scroll, the chat where it was.
+    if (sheetKey && sheetKey === lastSheetKey) for (const el of document.querySelectorAll("#sheet .sheet, #sheet .backdrop")) el.classList.add("still");
+    const body = document.querySelector("#sheet .sheet-body");
+    if (body && sheetScroll) body.scrollTop = sheetScroll;
+    const chat = $("chat");
+    if (chat) chat.scrollTop = chatAtEnd ? chat.scrollHeight : chatTop;
+    lastSheetKey = sheetKey;
+  }
+  keepStripInView(stripScroll, view);
+  // Focus goes back to the field it was in, in the same part of the screen (a sheet and the page can share a name).
+  if (focusName && ((focusBox === "view" && view) || (focusBox === "sheet" && sheet) || (focusBox === "top" && top))) {
+    const el = $(focusBox)?.querySelector(`[name="${focusName}"]`);
     if (el) { el.focus({ preventScroll: true }); if (selection && el.setSelectionRange) try { el.setSelectionRange(...selection); } catch { /* not a text input */ } }
   }
   const composer = document.querySelector('[name="clerk-text"]');
@@ -1617,7 +1734,7 @@ function render() {
 
 initNative({
   onBack: () => {
-    if (ui.sheet) { ui.sheet = null; render(); return true; }
+    if (ui.sheet) { actions["close-sheet"](); return true; }
     if (game && ui.tab !== "play") { ui.tab = "play"; render(); return true; }
     return false;
   },
@@ -1632,7 +1749,8 @@ document.addEventListener("visibilitychange", () => {
 if (isNative()) $("import-file")?.removeAttribute("accept"); // Android's picker greys out .json files saved by other apps.
 if (!game && isNative()) loadNativeBackup().then(saved => { if (saved && !game) { game = saved; undo = []; persist(); afterCommit(); render(); } });
 if (!isNative() && "serviceWorker" in navigator && location.protocol.startsWith("http")) {
-  window.addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
+  const registerWorker = () => navigator.serviceWorker.register("./sw.js").catch(() => {});
+  if (document.readyState === "complete") registerWorker(); else window.addEventListener("load", registerWorker);
 }
 
 if (game) afterCommit();

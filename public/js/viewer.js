@@ -114,8 +114,14 @@ function message(msg) {
     case "peers": v.peers = cleanPeers(msg.list); v.hostOnline = v.peers.some(p => p.role === "host"); break;
     case "host":
       v.hostOnline = Boolean(msg.online);
-      // A host that went away may have restarted and forgotten this device: ask for the seat again.
-      if (v.hostOnline) { v.claimedFor = ""; v.grant = null; reclaim(); }
+      // A host that went away may have restarted and forgotten this device: ask for the seat again, and
+      // for a place on the setup list. Moves it was holding for approval went with it.
+      if (v.hostOnline) {
+        v.claimedFor = ""; v.grant = null; reclaim();
+        if (v.moves.some(m => m.waiting)) showToast("The host came back: send any move still waiting again.");
+        v.moves = [];
+        if (!v.game && v.joined && devices()) link?.send({ t: "join", name: v.joined });
+      }
       break;
     case "state": receiveState(msg); return;
     case "events": v.feed = (Array.isArray(msg.list) ? msg.list : []).map(cleanEvent).filter(Boolean).slice(-60); break;
@@ -132,6 +138,8 @@ function message(msg) {
       const text = cleanLine(msg.text, 200);
       if (!text) return;
       v.feed.push({ kind: "notice", at: Date.now(), text });
+      // The host turned a clerk question away: it is no longer waiting.
+      if (msg.clerk === true) v.pending.pop();
       showToast(text);
       break;
     }
@@ -263,8 +271,14 @@ function cleanEvent(e) {
 function receiveState(msg) {
   let game = null;
   if (msg.game) {
-    try { game = E.importGame(msg.game); }
-    catch (error) { console.warn("Live table: ignored an update that is not a valid game.", error.message); return; }
+    try { game = E.importGame(msg.game); v.badStates = 0; }
+    catch (error) {
+      console.warn("Live table: ignored an update that is not a valid game.", error.message);
+      // Every update failing is a version mismatch, not a glitch: say so instead of freezing.
+      v.badStates = (v.badStates || 0) + 1;
+      if (v.badStates === 2) showToast("The host's game won't load on this page: reload it to get the latest version.", { ms: 15000 });
+      return;
+    }
   }
   const before = v.game;
   const hostTab = v.view?.tab;
@@ -276,8 +290,8 @@ function receiveState(msg) {
   v.settings = cleanSettings(msg.settings);
   // The host changed the table's language: a live mic that follows it starts again in the new one.
   if (v.liveMic && myLanguage() !== spoke) { stopLiveMic(); toggleLiveMic(); }
-  v.hostOnline = true;
-  // A different game (or the host back in setup): seats are chosen afresh.
+  // A different game (or the host back in setup): seats are chosen afresh. (A state can come from the relay's
+  // copy while the host is away, so it says nothing about whether the host is online.)
   if (!game || (before && before.id !== game.id)) { v.grant = null; v.claim = null; v.seat = null; v.chose = false; v.moves = []; }
   if (game) {
     if (v.grant && !game.players.some(p => p.id === v.grant.seat && E.isActive(p))) {
@@ -338,6 +352,8 @@ function moveDone(msg) {
   const text = cleanLine(msg.text, 220);
   if (msg.ok === null) { if (m) m.waiting = true; if (text) showToast(text); render(); return; }
   v.moves = v.moves.filter(x => x.id !== id);
+  // The host doesn't know this device's seat (it restarted, or let someone else in): ask for it again.
+  if (msg.code === "unseated") { v.grant = null; v.claimedFor = ""; reclaim(); }
   if (msg.ok === false) showToast(text || "The host's device refused that move.");
   else if (text && m?.label !== "quiet") showToast(text);
   render();
@@ -405,6 +421,7 @@ async function pushToTalk() {
 /** The live microphone: everything this player says becomes part of the table talk the host's clerk follows. */
 function toggleLiveMic() {
   if (v.liveMic) { stopLiveMic(); renderComposer(); return; }
+  if (!v.grant) { showToast("Take your seat first: the live mic is for the players at the table."); return; }
   try {
     v.liveMic = startListening({
       engine: "device",
@@ -1169,11 +1186,11 @@ function renderSheetLayer() {
   document.body.classList.toggle("sheet-open", Boolean(html));
 }
 
-function showToast(text) {
+function showToast(text, { ms = 4500 } = {}) {
   if (!text) return;
   v.toast = text;
   clearTimeout(v.toastTimer);
-  v.toastTimer = setTimeout(() => { v.toast = null; $("toast").innerHTML = ""; }, 4500);
+  v.toastTimer = setTimeout(() => { v.toast = null; $("toast").innerHTML = ""; }, ms);
   $("toast").innerHTML = `<div class="toast" role="status">${esc(text)}</div>`;
 }
 
